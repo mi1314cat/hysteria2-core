@@ -2876,7 +2876,7 @@ shunt_menu() {
 shunt_show() {
     local nf="$1"
     python3 - "$nf" <<'PYEOF'
-import sys
+import re, sys
 t=open(sys.argv[1]).read()
 m=re.search(r"^outbounds:\n(?:[\t ].*\n)+", t, flags=re.M)
 if not m:
