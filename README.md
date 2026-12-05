@@ -1,42 +1,99 @@
-# hysteria2-core一键脚本
+# hysteria2-core 一键脚本
 
+Hysteria 2 服务端多节点面板 + 客户端面板 + 快速安装脚本。
 
-## hysteria2 带面板脚本（v2.1.6 多节点版）
+## 两个面板版本（先看这个）
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `hy2-panel-b.sh` | **现行版（v2.1.6，唯一迭代版本）** | 多节点 / 分流 / 客户端面板 / 状态诊断 / 带宽默认值 |
+| `hy2-panel.sh` | **legacy（停止迭代）** | 仅保留给存量机器上仍指向它的 `catmihy2` / 手写快捷方式；新装机不要再用 |
+
+上一版快捷方式指向的是 legacy 文件，现已改为指向 `hy2-panel-b.sh`（重跑一次面板会自动覆盖
+`/usr/local/bin/catmihy2`）。两个文件都保留，**不会因为合并而删除 `hy2-panel.sh`**。
+
+## 入口
+
 ```bash
+# 主菜单（交互，和以前一样）
 bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
+
+# 按角色直达（PCC / 快捷方式用：不再二次选择"服务端 / 客户端"）
+bash hy2-panel-b.sh server   # 直接进服务端菜单 server_menu
+bash hy2-panel-b.sh client   # 直接进客户端面板 client_dashboard
+bash hy2-panel-b.sh          # 无参数 / 未知参数 → 主菜单（旧行为不变）
 ```
-## hysteria2 快速脚本
+
+装过面板的机器上会有 `catmihy2` 快捷方式，它**透传参数**：`catmihy2 server` / `catmihy2 client`
+同样直达；`catmihy2` 无参数仍是主菜单。
+
+> 角色直达进入的菜单按 `0` 返回即退出面板（服务端/客户端菜单自身是循环体）。
+
+## 统一 CLI（kctl.sh，供 PCC 等外部调用方使用）
+
+`kctl.sh` 是薄适配层：不实现配置生成，写命令转交面板既有函数（独立进程机器入口，不弹菜单）。
+输出统一单行 JSON，退出码 `0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 1 内部`。
+
 ```bash
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/fast-hy2.sh)
+bash kctl.sh version|capabilities|status|service status [--json]
+
+# 服务端节点（只读）
+bash kctl.sh server nodes --json
+# {"data":{"count":2,"nodes":[{"name":"default","listen":":443","sni":"bing.com",
+#   "protocol":"hysteria2","active":true,"state":"active","unit":"hysteria-server.service"}, ...]}}
+
+# 新增节点（写入 /etc/hysteria/<name>.yaml；复用面板 create_server_config，创建后不启停服务）
+bash kctl.sh server node create --name n1 --port 24443 --domain bing.com \
+     [--obfs <密码>] [--bandwidth 100mbps:200mbps]
+bash kctl.sh server node create --name n2 --port 24444 --cert /path/a.crt --key /path/a.key
+
+# 删除节点（幂等；先备份到 /tmp/hy2-node-del-bak 再删；default 节点拒绝）
+bash kctl.sh server node delete --name n1 --json     # remove 是 delete 的别名
+
+# 配置校验（包装面板 validate_node_cfg；返回 {ok, errors[]}）
+bash kctl.sh server config validate --name n1 --json
 ```
-### 添加日志
-#### hysteria2日志
+
+写命令（create / delete / validate）**需要 root**，非 root 返回 `exit 6`；客户端与
+服务启停仍为 `UNSUPPORTED`。`capabilities` 里会给出 `entrypoints`、每条能力的
+`supported` 与 `isolated:false`（HY2 没有来源概念）。
+
+## 其他脚本
+
+- `fast-hy2.sh`：快速安装（不装面板）。
+- `log.sh` / `unlog.sh`：给服务端加日志（systemd drop-in + 日志清理 cron）/ 撤销这套配置
+  （幂等；不删历史日志）。
+- `hy2-panel.sh`：legacy 面板，见上表。
+
+## 卸载前必读
+
+面板「系统与内核 / 卸载」会**删除 `/etc/hysteria` 整目录**——包括所有节点配置、
+**自签证书与私钥**、ECH 密钥，以及 `/root/catmi/hy2` 下的导出产物。证书删掉后无法恢复，
+客户端需要重新导入。卸载前请先手工备份：
+
 ```bash
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/log.sh)
-```
-# hysteria2服务管理
-## 编辑配置文件
-```
-nano /etc/hysteria/config.yaml
-```
-## 服务管理
-### 设置开机自启， 并立即启动服务
-
-```
-systemctl enable --now hysteria-server.service
-```
-### 重启服务， 通常在修改配置文件后执行
-```
-systemctl restart hysteria-server.service
-```
-### 查询服务状态
-```
-systemctl status hysteria-server.service
-```
-查询服务端日志
-```
-journalctl --no-pager -e -u hysteria-server.service
+tar -czf /root/hy2-uninstall-backup.tar.gz /etc/hysteria /root/catmi/hy2
 ```
 
+手工删除时也请注意：只删 `hysteria-server@<name>.service` 对应的
+`/etc/hysteria/<name>.yaml` 与 `server-<name>.crt/.key` 是"删一个节点"，
+而 `rm -rf /etc/hysteria` 是"删掉全部节点和证书"。
 
+## 服务管理（手工）
 
+```bash
+systemctl status  hysteria-server.service          # default 节点
+systemctl restart hysteria-server.service          # 改完 /etc/hysteria/config.yaml 后
+journalctl -u hysteria-server.service --no-pager   # 服务端日志
+systemctl restart hysteria-server@<name>.service   # 多节点中的某个节点
+```
+
+## 目录约定（生产机不要改）
+
+- 节点配置：`/etc/hysteria/config.yaml`（default）+ `/etc/hysteria/<name>.yaml`
+- 单元：`hysteria-server.service` / 安装包提供的 `hysteria-server@.service` 模板实例
+- 导出产物：`/root/catmi/hy2/nodes/<name>/{client.yaml,share.txt}`、带宽默认值 `bw.env`
+- 快捷方式：`/usr/local/bin/catmihy2`
+
+> 这些路径被 systemd 单元、快捷方式、卸载流程共同约定；不要为了"目录好看"把脚本或节点
+> 配置搬进 `src/`（`src/` 目前只是占位说明，见 `src/README.md`）。

@@ -15,7 +15,16 @@ SYSTEM_NAME=$(grep -i pretty_name /etc/os-release | cut -d \" -f2)
 CORE_ARCH=$(arch)
 
 # 配置目录 (在 /root/catmi 下为本脚本单独建立)
-INSTALL_DIR="/root/catmi/hy2"
+# 允许外部覆盖: kctl.sh 用 HY2_ROOT 做伪根回归测试时把产物也收进伪根, 生产环境不设置=原值。
+INSTALL_DIR="${INSTALL_DIR:-/root/catmi/hy2}"
+
+# =========================================================
+# 节点配置目录 (生产固定 /etc/hysteria, 与 systemd 单元 hysteria-server@.service 的约定)
+# HY2_ETC 只作为可测试性挂钩: 手工/生产不设置 → /etc/hysteria (行为与旧版完全一致);
+# kctl.sh 在 HY2_ROOT 伪根下调用机器入口时把它指向 $HY2_ROOT/etc/hysteria。
+# ★ 不允许把生产节点搬到别的目录: catmihy2 / 包提供的 @ 模板 / 卸载流程都写死 /etc/hysteria。
+# =========================================================
+HY2_ETC="${HY2_ETC:-/etc/hysteria}"
 
 # =========================================================
 # 带宽参数 (唯一持久化默认值源; 单位 Mbps, 数值型)
@@ -795,7 +804,8 @@ CERT_PATH="/etc/hysteria/server.crt"; KEY_PATH="/etc/hysteria/server.key"
 create_shortcut() {
     cat > /usr/local/bin/catmihy2 << 'EOF'
 #!/bin/bash
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
+# 透传参数: catmihy2 server|client 直接进对应菜单 (无参数=主菜单)
+bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh) "$@"
 EOF
     chmod +x /usr/local/bin/catmihy2
     print_info "快捷方式 'catmihy2' 已创建，可使用 'catmihy2' 命令运行脚本"
@@ -933,7 +943,10 @@ install_hysteria() {
 }
 
 # 创建服务端配置
+# create_server_config [输出文件]  —— 不传参数时写 $HY2_ETC/config.yaml (与旧版一致);
+# kctl 的非交互建节点复用它, 传入 $HY2_ETC/<name>.yaml (不重新实现配置生成)。
 create_server_config() {
+    local _out="${1:-${HY2_ETC}/config.yaml}"
     # 端口跳跃: hysteria 原生端口区间监听 (开启时 listen=:起始-结束)
     local HY2_LISTEN=":$PORT"
     [[ -n "$HOP_RANGE" ]] && HY2_LISTEN=":${HOP_RANGE}"
@@ -950,7 +963,7 @@ create_server_config() {
     [[ "$ECH_ENABLED" == "true" && -n "$ECH_PEM" && -f "$ECH_PEM" ]] && ECH_BLOCK="ech:
   keyPath: $ECH_PEM"
 
-   cat << EOF > /etc/hysteria/config.yaml
+   cat << EOF > "$_out"
 listen: "${HY2_LISTEN}"
 
 tls:
@@ -1060,7 +1073,7 @@ EOF
 NODES_OUT_DIR="${INSTALL_DIR}/nodes"
 
 ensure_node_dirs() {
-    mkdir -p "$NODES_OUT_DIR" "$INSTALL_DIR/out"
+    mkdir -p "$NODES_OUT_DIR" "$INSTALL_DIR/out" "$HY2_ETC"
 }
 
 sanitize_node_name() {
@@ -1077,10 +1090,10 @@ sanitize_node_name() {
 # 节点名列表 (default 恒在首位)
 scan_nodes() {
     NODE_NAMES=()
-    [[ -f /etc/hysteria/config.yaml ]] && NODE_NAMES+=("default")
+    [[ -f "${HY2_ETC}/config.yaml" ]] && NODE_NAMES+=("default")
     local f
     shopt -s nullglob
-    for f in /etc/hysteria/*.yaml; do
+    for f in "${HY2_ETC}"/*.yaml; do
         local b=$(basename "$f" .yaml)
         [[ "$b" == config ]] && continue      # default 节点单独注册
         NODE_NAMES+=("$b")
@@ -1089,7 +1102,7 @@ scan_nodes() {
 }
 
 node_file() {
-    [[ "$1" == "default" ]] && echo "/etc/hysteria/config.yaml" || echo "/etc/hysteria/$1.yaml"
+    [[ "$1" == "default" ]] && echo "${HY2_ETC}/config.yaml" || echo "${HY2_ETC}/$1.yaml"
 }
 
 # 从节点 yaml 提取元素 (本脚本生成的固定结构可安全 awk)
@@ -1307,6 +1320,22 @@ node_export_all() {
 # =====================================================================
 # 新增节点 (多节点流程, 复用单节点交互组件; official @ systemd 模板)
 # =====================================================================
+
+# 生成某节点专属自签证书 (CN/SAN = 域名, 每节点独立一张)
+# 输出: NODE_CERT / NODE_KEY (路径一律落在 $HY2_ETC, 与 node_add / 机器入口共用)
+gen_node_selfsigned_cert() {  # $1=节点名 $2=域名
+    local n="$1" dom="$2"
+    NODE_CERT="${HY2_ETC}/server-${n}.crt"
+    NODE_KEY="${HY2_ETC}/server-${n}.key"
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "$NODE_KEY" -out "$NODE_CERT" \
+        -subj "/CN=${dom}" -addext "subjectAltName=DNS:${dom}" -days 36500 >/dev/null 2>&1 || return 1
+    chown hysteria "$NODE_CERT" "$NODE_KEY" 2>/dev/null
+    chmod 644 "$NODE_CERT" 2>/dev/null
+    chmod 640 "$NODE_KEY" 2>/dev/null
+    return 0
+}
+
 node_add() {
     ensure_node_dirs
     printf "节点名称 (默认 hnode%s): " "$(date +%H%M)"
@@ -1322,13 +1351,9 @@ node_add() {
     ask_cert "$MASQ_DOMAIN"
     local ncert="$CERT_PATH" nkey="$KEY_PATH"
     if [[ "$CERT_TRUSTED" != "true" ]]; then
-        ncert="/etc/hysteria/server-${name}.crt"
-        nkey="/etc/hysteria/server-${name}.key"
-        openssl req -x509 -nodes -newkey rsa:2048 \
-            -keyout "$nkey" -out "$ncert" \
-            -subj "/CN=${CERT_DOMAIN}" -addext "subjectAltName=DNS:${CERT_DOMAIN}" -days 36500 >/dev/null 2>&1
-        chown hysteria "$ncert" "$nkey"
-        chmod 644 "$ncert"; chmod 640 "$nkey"
+        ncert="${HY2_ETC}/server-${name}.crt"
+        nkey="${HY2_ETC}/server-${name}.key"
+        gen_node_selfsigned_cert "$name" "$CERT_DOMAIN" || { print_error "自签证书生成失败: $ncert"; return 1; }
         CERT_PATH="$ncert"; KEY_PATH="$nkey"; CERT_TRUSTED=false
     fi
 
@@ -1357,7 +1382,7 @@ node_add() {
 
     local nech_pem=""
     if [[ "$ECH_ENABLED" == "true" ]]; then
-        nech_pem="/etc/hysteria/ech-${name}.pem"
+        nech_pem="${HY2_ETC}/ech-${name}.pem"
         print_info "生成 ECH 密钥 (public-name=$ECH_PUBLIC_NAME)..."
         hysteria ech --public-name "$ECH_PUBLIC_NAME" -o "$nech_pem" --overwrite 2>&1 | tail -1
         chown hysteria "$nech_pem" 2>/dev/null
@@ -1429,6 +1454,123 @@ EOF
 }
 # (配置/链接路径在 validate 失败时已单独提示错误; 不静默覆盖)
 
+# =====================================================================
+# 非交互新增节点 (kctl.sh `server node create` 的唯一实现)
+#   与 node_add 的区别: 不读任何 stdin, 参数由 argv 给出; 配置生成复用 create_server_config。
+#   $1=name $2=domain $3=cert $4=key $5=port $6=obfs_password $7=bandwidth(up:down)
+#   成功: 返回 0, 输出 NI_FILE/NI_CERT/NI_KEY/NI_SNI/NI_UNIT/NI_UNIT_TEMPLATE/NI_CLIENT/NI_BW
+#   失败: 返回 1(内部/校验) 2(参数) 5(已存在), 原因写 NI_ERR, 校验错误逐行写 NI_ERRORS
+#   行为: 预检失败会回滚本次新建的 yaml/自签证书/导出目录 (不留半成品, 不伪造成功)
+# =====================================================================
+node_add_noninteractive() {
+    local name="${1:-}" domain="${2:-}" cert="${3:-}" key="${4:-}" port="${5:-}" obfs_pw="${6:-}" bw="${7:-}"
+    NI_ERR=""; NI_ERRORS=""; NI_FILE=""; NI_CERT=""; NI_KEY=""; NI_SNI=""
+    NI_UNIT=""; NI_UNIT_TEMPLATE=false; NI_CLIENT=""; NI_BW=""; NI_GENERATED_CERT=false
+    local sname; sname=$(sanitize_node_name "$name")
+    if [[ -z "$name" || "$sname" == "__illegal__" || "$sname" != "$name" ]]; then
+        NI_ERR="节点名非法: '$name' (只允许 a-z0-9_- , 1-24 位, 且不能是 default/config/hysteria/server)"
+        return 2
+    fi
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        NI_ERR="端口非法: '$port' (应为 1-65535)"; return 2
+    fi
+    # 域名字符集 (避免换行/冒号等把值注入到生成的 YAML)
+    if [[ -n "$domain" && ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        NI_ERR="域名非法: '$domain' (只允许字母/数字/./-)"; return 2
+    fi
+    # obfs 密码将原样写入 yaml 的 password 字段: 只收 URL-safe 字符
+    if [[ -n "$obfs_pw" && ! "$obfs_pw" =~ ^[A-Za-z0-9._~+/=-]{1,128}$ ]]; then
+        NI_ERR="obfs 密码非法 (只允许 A-Za-z0-9 . _ ~ + / = -, 1-128 位)"; return 2
+    fi
+    # 证书路径不允许空白/控制字符 (会破坏 yaml 标量)
+    if [[ "$cert" == *[[:space:]]* || "$key" == *[[:space:]]* ]]; then
+        NI_ERR="证书/私钥路径不能含空白字符: '$cert' / '$key'"; return 2
+    fi
+
+    ensure_node_dirs
+    local sf; sf=$(node_file "$sname")
+    [[ -f "$sf" ]] && { NI_ERR="节点已存在: $sf"; return 5; }
+
+    # —— 证书: 外部真证书 (复制副本) 或 自签 (每节点独立一张) ——
+    if [[ -n "$cert" || -n "$key" ]]; then
+        [[ -n "$cert" && -n "$key" ]] || { NI_ERR="--cert 与 --key 必须同时提供"; return 2; }
+        [[ -f "$cert" && -f "$key" ]] || { NI_ERR="证书/私钥不存在: $cert / $key"; return 2; }
+        cert_not_expired "$cert" || { NI_ERR="证书已过期或不可读: $cert"; return 2; }
+        CERT_DOMAIN=$(extract_cert_domain "$cert")
+        CERT_TRUSTED=false; cert_is_trusted "$cert" && CERT_TRUSTED=true
+        if [[ "$cert" != "${HY2_ETC}/"* || "$key" != "${HY2_ETC}/"* ]]; then
+            # hysteria-server 以 hysteria 用户运行, /root 等路径不可读 → 复制到 $HY2_ETC
+            cp -f "$cert" "${HY2_ETC}/cert-${CERT_DOMAIN}.crt" 2>/dev/null || { NI_ERR="证书复制失败: $cert"; return 1; }
+            cp -f "$key" "${HY2_ETC}/key-${CERT_DOMAIN}.key" 2>/dev/null || { NI_ERR="私钥复制失败: $key"; return 1; }
+            chown hysteria "${HY2_ETC}/cert-${CERT_DOMAIN}.crt" "${HY2_ETC}/key-${CERT_DOMAIN}.key" 2>/dev/null
+            CERT_PATH="${HY2_ETC}/cert-${CERT_DOMAIN}.crt"
+            KEY_PATH="${HY2_ETC}/key-${CERT_DOMAIN}.key"
+        else
+            CERT_PATH="$cert"; KEY_PATH="$key"
+        fi
+    else
+        [[ -n "$domain" ]] || { NI_ERR="缺少证书: 用 --domain 生成自签证书, 或 --cert/--key 指定已有证书"; return 2; }
+        CERT_DOMAIN="$domain"; CERT_TRUSTED=false
+        gen_node_selfsigned_cert "$sname" "$CERT_DOMAIN" || { NI_ERR="自签证书生成失败: ${HY2_ETC}/server-${sname}.crt"; return 1; }
+        CERT_PATH="$NODE_CERT"; KEY_PATH="$NODE_KEY"; NI_GENERATED_CERT=true
+    fi
+
+    # —— create_server_config 的输入全局 (与 install_hysteria 的调用约定一致) ——
+    MASQ_DOMAIN="${domain:-$CERT_DOMAIN}"
+    PORT="$port"
+    HOP_RANGE=""
+    AUTH_PASSWORD=$(openssl rand -base64 16)
+    OBFS_PASSWORD="$obfs_pw"
+    ECH_ENABLED=false; ECH_PEM=""
+    SRV_CONGESTION="default"; SRV_BBR_PROFILE=""
+    SRV_BW_UP=""; SRV_BW_DOWN=""; SRV_IGNORE_CBW=false; SRV_DISABLE_LOSSCOMP=false
+    if [[ -n "$bw" ]]; then
+        local bup="${bw%%:*}" bdn="${bw#*:}"
+        if [[ "$bw" != *:* || -z "$bup" || -z "$bdn" ]]; then
+            NI_ERR="--bandwidth 格式应为 up:down (如 100mbps:200mbps)"; return 2
+        fi
+        [[ "$bup" =~ ^[0-9.]+$ ]] && bup="${bup} mbps"
+        [[ "$bdn" =~ ^[0-9.]+$ ]] && bdn="${bdn} mbps"
+        if ! [[ "$bup" =~ ^[0-9.]+[[:space:]]*(bps|kbps|mbps|gbps)$ && "$bdn" =~ ^[0-9.]+[[:space:]]*(bps|kbps|mbps|gbps)$ ]]; then
+            NI_ERR="--bandwidth 单位非法: '$bw' (bps/kbps/mbps/gbps)"; return 2
+        fi
+        SRV_BW_UP="$bup"; SRV_BW_DOWN="$bdn"; NI_BW="${bup}/${bdn}"
+    fi
+
+    # —— 复用既有配置生成器写节点 yaml (唯一实现, 不重复拼配置) ——
+    create_server_config "$sf" || { NI_ERR="配置写入失败: $sf"; return 1; }
+    NI_FILE="$sf"; NI_CERT="$CERT_PATH"; NI_KEY="$KEY_PATH"
+    NI_SNI=$(extract_cert_domain "$CERT_PATH")
+    [[ "$NI_SNI" == *.* ]] || NI_SNI="$MASQ_DOMAIN"
+    NI_UNIT="hysteria-server@${sname}.service"
+    # 非 default 节点的单元由安装包提供的 hysteria-server@.service 模板实例化
+    # (node_add 同样不生成单元文件); 这里只如实探测模板是否存在, 不动 systemd。
+    local f
+    for f in /etc/systemd/system/hysteria-server@.service /usr/lib/systemd/system/hysteria-server@.service /lib/systemd/system/hysteria-server@.service; do
+        [[ -f "$f" ]] && { NI_UNIT_TEMPLATE=true; break; }
+    done
+
+    # —— 预检: 与交互流程一致 (validate_node_cfg), 失败即回滚本次新建 ——
+    local vout vrc
+    vout=$(validate_node_cfg "$sf" 2>&1); vrc=$?
+    NI_ERRORS="$vout"
+    if (( vrc != 0 )); then
+        rm -f "$sf"
+        rm -rf "${NODES_OUT_DIR:?}/${sname}" 2>/dev/null
+        if [[ "$NI_GENERATED_CERT" == "true" ]]; then
+            rm -f "${HY2_ETC}/server-${sname}.crt" "${HY2_ETC}/server-${sname}.key"
+        fi
+        NI_ERR="配置预检未通过, 已回滚本次新建 (节点未创建)"
+        return 1
+    fi
+
+    # —— 客户端产物 (client.yaml / share.txt); 失败不影响节点本身 ——
+    if node_export_client "$sname" >/dev/null 2>&1; then
+        NI_CLIENT="${NODES_OUT_DIR}/${sname}/client.yaml"
+    fi
+    return 0
+}
+
 node_list() {
     scan_nodes
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "未发现节点 (请先执行 '1 服务端→1 安装' 或 '→2 多节点管理→2 新增节点')"; return; }
@@ -1499,6 +1641,58 @@ node_show_client() {
     fi
 }
 
+# =====================================================================
+# 删除节点核心 (非交互; 供 多节点管理→4 与 kctl 机器入口共用, 唯一删除路径)
+#   备份目录固定 /tmp/hy2-node-del-bak (与旧菜单一致); 幂等: 不存在不算错误
+#   $1=节点名
+#   输出全局: HY2_DEL_EXISTED(true|false) HY2_DEL_BACKUP(备份|空) HY2_DEL_FILES(逗号分隔)
+#   退出码: 0=已删除或本就不存在 / 1=备份失败(拒绝删除) / 2=节点名非法 / 4=default 不走这里
+# =====================================================================
+node_delete_core() {
+    local n="${1:-}"
+    HY2_DEL_EXISTED=false; HY2_DEL_BACKUP=""; HY2_DEL_FILES=""
+    [[ "$n" == "default" ]] && return 4
+    n=$(sanitize_node_name "$n")
+    [[ "$n" == "__illegal__" ]] && return 2
+
+    local -a pres=()
+    local f
+    for f in "${HY2_ETC}/${n}.yaml" "${HY2_ETC}/hy2-${n}.yaml" \
+             "${HY2_ETC}/server-${n}.crt" "${HY2_ETC}/server-${n}.key" "${HY2_ETC}/ech-${n}.pem"; do
+        [[ -e "$f" ]] && pres+=("$f")
+    done
+    [[ -d "${NODES_OUT_DIR}/${n}" ]] && pres+=("${NODES_OUT_DIR}/${n}")
+    ((${#pres[@]} == 0)) && return 0        # 幂等: 没有任何残留 → 什么都不做
+
+    HY2_DEL_EXISTED=true
+    mkdir -p /tmp/hy2-node-del-bak
+    # 只把 $HY2_ETC 下的配置/证书/ECH 打进备份 (导出目录可再生, 不入包)
+    local -a rel=()
+    for f in "${pres[@]}"; do
+        case "$f" in "${HY2_ETC}"/*) rel+=("${f#"${HY2_ETC}"/}") ;; esac
+    done
+    if ((${#rel[@]})); then
+        local bak="/tmp/hy2-node-del-bak/node-${n}-$(date +%m%d%H%M%S).tar.gz"
+        tar -czf "$bak" -C "$HY2_ETC" "${rel[@]}" 2>/dev/null && HY2_DEL_BACKUP="$bak"
+        # 无备份不删除 (旧菜单也是先打包再删)
+        [[ -z "$HY2_DEL_BACKUP" ]] && { HY2_DEL_EXISTED=false; return 1; }
+    fi
+
+    # 系统单元操作只对真机 /etc/hysteria 生效; 伪根 (kctl 回归测试) 不碰 systemd
+    if [[ "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop "hysteria-server@${n}.service" 2>/dev/null
+        systemctl disable "hysteria-server@${n}.service" 2>/dev/null
+    fi
+    rm -f "${HY2_ETC}/${n}.yaml" "${HY2_ETC}/hy2-${n}.yaml" \
+          "${HY2_ETC}/server-${n}.crt" "${HY2_ETC}/server-${n}.key" "${HY2_ETC}/ech-${n}.pem"
+    rm -rf "${NODES_OUT_DIR:?}/${n}"
+    if [[ "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null
+    fi
+    HY2_DEL_FILES=$(printf '%s,' "${pres[@]}"); HY2_DEL_FILES="${HY2_DEL_FILES%,}"
+    return 0
+}
+
 node_menu() {
     while true; do
         echo -e "
@@ -1550,14 +1744,19 @@ node_menu() {
                 printf "确认删除节点 %s? 输入大写 DEL 确认: " "$n"
                 read -r dc || dc=""
                 if [[ "$dc" == "DEL" ]]; then
-                    mkdir -p /tmp/hy2-node-del-bak
-                    tar -czf "/tmp/hy2-node-del-bak/node-${n}-$(date +%m%d%H%M).tar.gz" -C /etc/hysteria "${n}.yaml" 2>/dev/null && print_info "已把该节点配置备份到 /tmp/hy2-node-del-bak/ (防止误删后找不回)"
-                    systemctl stop "hysteria-server@${n}.service" 2>/dev/null
-                    systemctl disable "hysteria-server@${n}.service" 2>/dev/null
-                    rm -f /etc/hysteria/${n}.yaml /etc/hysteria/hy2-${n}.yaml /etc/hysteria/server-${n}.crt /etc/hysteria/server-${n}.key /etc/hysteria/ech-${n}.pem
-                    rm -rf "${NODES_OUT_DIR:?}/${n}"
-                    systemctl daemon-reload 2>/dev/null
-                    print_ok "节点 $n 已删除 (配置已备份到 /tmp/hy2-node-del-bak/)"
+                    node_delete_core "$n"
+                    case $? in
+                        0)
+                            if [[ "$HY2_DEL_EXISTED" == "true" ]]; then
+                                print_info "已把该节点配置备份到 ${HY2_DEL_BACKUP} (防止误删后找不回)"
+                                print_ok "节点 $n 已删除 (配置已备份到 /tmp/hy2-node-del-bak/)"
+                            else
+                                print_warning "节点 $n 不存在 (可能已被删除), 无需操作"
+                            fi ;;
+                        1) print_error "备份失败, 已中止删除 (先检查 /tmp/hy2-node-del-bak 可写)" ;;
+                        2) print_error "节点名非法: $n" ;;
+                        *) print_error "删除节点 $n 失败" ;;
+                    esac
                 fi ;;
             5)
                 ensure_node_dirs
@@ -1626,7 +1825,7 @@ validate_node_cfg() {
             local norm=$(echo "$ul" | sed 's/[": ]//g')
             [[ -z "$norm" || "$norm" == "$clean" ]] && continue
             other_used+=" $norm "
-        done < <(grep -h '^listen:' /etc/hysteria/*.yaml 2>/dev/null | sed 's/^listen: *//')
+        done < <(grep -h '^listen:' "${HY2_ETC}"/*.yaml 2>/dev/null | sed 's/^listen: *//')
         for up in $other_used; do
             local us="${up%%-*}" ue="${up##*-}"
             (( sp <= ue && ${ep:-$sp} >= us )) && { clash+=" hy节点$us"; }
@@ -2843,8 +3042,7 @@ diag_menu() {
 shunt_menu() {
     local sn; sn=$(node_pick) || { print_warning "无节点"; return; }
     SHUNT_NODE="$sn"
-    local nf="/etc/hysteria/${sn}.yaml"
-    [[ "$sn" == "default" ]] && nf="/etc/hysteria/config.yaml"
+    local nf; nf=$(node_file "$sn")
     while true; do
         echo -e "
   ${GREEN}分流管理${PLAIN} (节点: $sn)
@@ -3522,20 +3720,173 @@ show_menu() {
     echo && read -p "按回车键继续..." && echo
 }
 
+# =====================================================================
+# 机器入口 (kctl.sh 专用; 非交互, 不进任何菜单)
+#   形式: hy2-panel-b.sh __node_create|__node_delete|__config_validate [选项]
+#   约定: stdout 只输出一行 "__HY2_JSON__<payload>"; 人类日志/错误一律 stderr;
+#         退出码交给 kctl.sh 映射 (0 OK / 1 内部或校验 / 2 参数 / 4 不存在 / 5 冲突)
+# =====================================================================
+hy2_json_str() {  # 任意文本 → 安全 JSON 字符串 (带引号)
+    python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1], ensure_ascii=False))' "$1"
+}
+hy2_json_list() {  # 换行分隔文本 → JSON 数组
+    python3 -c 'import json,sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l.strip()], ensure_ascii=False))'
+}
+hy2_machine_emit() {  # $1=payload(JSON 文本)
+    printf '__HY2_JSON__%s\n' "$1"
+}
+hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组]
+    local code="$1" msg="$2" rc="${3:-1}" errs="${4:-[]}"
+    printf '__HY2_JSON__{"ok":false,"code":%s,"message":%s,"errors":%s}\n' \
+        "$(hy2_json_str "$code")" "$(hy2_json_str "$msg")" "$errs"
+    return "$rc"
+}
+
+hy2_machine_node_create() {
+    local name="" domain="" cert="" key="" port="" obfs="" bw=""
+    while (($#)); do
+        case "$1" in
+            --name|--domain|--cert|--key|--port|--obfs|--bandwidth)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --name) name="$2" ;; --domain) domain="$2" ;; --cert) cert="$2" ;;
+                    --key) key="$2" ;; --port) port="$2" ;; --obfs) obfs="$2" ;; --bandwidth) bw="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    # 名称严格校验 (与 sanitize_node_name 一致但不做静默改写)
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+        hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name' (只允许 a-z0-9_- , 1-24 位, 首字符不得为 -)" 2; return 2
+    fi
+    node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw"
+    local rc=$?
+    if (( rc != 0 )); then
+        local errs="[]"
+        [[ -n "${NI_ERRORS:-}" ]] && errs=$(printf '%s\n' "$NI_ERRORS" | hy2_json_list)
+        local code="INTERNAL"
+        (( rc == 2 )) && code="INVALID_ARGUMENT"
+        (( rc == 5 )) && code="CONFLICT"
+        if (( rc == 1 )) && [[ -n "${NI_ERRORS:-}" ]]; then code="VALIDATION_FAILED"; fi
+        hy2_machine_emit "{\"ok\":false,\"code\":$(hy2_json_str "$code"),\"message\":$(hy2_json_str "${NI_ERR:-创建失败}"),\"name\":$(hy2_json_str "$name"),\"errors\":$errs}"
+        return "$rc"
+    fi
+    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
+    return 0
+}
+
+hy2_machine_node_delete() {
+    local name=""
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+        hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2
+    fi
+    [[ "$name" == "default" ]] && { hy2_machine_err CONFLICT "default 节点不通过 kctl 删除 (走面板卸载流程)" 5; return 5; }
+
+    node_delete_core "$name"
+    local rc=$?
+    case "$rc" in
+        0)
+            if [[ "$HY2_DEL_EXISTED" == "true" ]]; then
+                hy2_machine_emit "{\"ok\":true,\"removed\":true,\"name\":$(hy2_json_str "$name"),\"backup\":$(hy2_json_str "$HY2_DEL_BACKUP"),\"backup_dir\":\"/tmp/hy2-node-del-bak\",\"unit\":$(hy2_json_str "hysteria-server@${name}.service"),\"removed_paths\":$(printf '%s' "$HY2_DEL_FILES" | tr ',' '\n' | hy2_json_list)}"
+            else
+                hy2_machine_emit "{\"ok\":true,\"removed\":false,\"name\":$(hy2_json_str "$name"),\"reason\":\"not_found\"}"
+            fi ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2 ;;
+        4) hy2_machine_err CONFLICT "default 节点不通过 kctl 删除" 5 ;;
+        *) hy2_machine_err INTERNAL "删除失败 (备份失败或无权限)" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_config_validate() {
+    local name=""
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+        hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2
+    fi
+    local f; f=$(node_file "$name")
+    [[ -f "$f" ]] || { hy2_machine_err NOT_FOUND "节点不存在: $f" 4; return 4; }
+
+    local out rc errs
+    out=$(validate_node_cfg "$f" 2>&1); rc=$?
+    errs=$(printf '%s\n' "$out" | hy2_json_list)
+    hy2_machine_emit "{\"ok\":$([[ $rc -eq 0 ]] && echo true || echo false),\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"errors\":$errs}"
+    return 0
+}
+
+_hy2_machine_dispatch() {
+    local sub="${1:-}"; (($#)) && shift
+    case "$sub" in
+        __node_create)     hy2_machine_node_create "$@" ;;
+        __node_delete)     hy2_machine_node_delete "$@" ;;
+        __config_validate) hy2_machine_config_validate "$@" ;;
+        *) hy2_machine_err INVALID_ARGUMENT "未知机器子命令: $sub" 2 ;;
+    esac
+}
+
 # 主程序
 main() {
+    # ---- 入口角色: 支持按角色直达 (PCC 从内核入口一键进面板, 不再二次选择) ----
+    #   bash hy2-panel-b.sh server  → 服务端菜单 server_menu
+    #   bash hy2-panel-b.sh client  → 客户端面板 client_dashboard
+    #   无参数 / 未知参数            → 主菜单 show_menu (与旧行为一致)
+    #   __node_*|__config_validate   → kctl.sh 机器入口 (非交互, 无 banner/快捷方式)
+    local _role="menu" _machine=""
+    # >>> HY2_ARGV_PARSE_BEGIN
+    case "${1:-}" in
+        server)        _role="server" ;;
+        client)        _role="client" ;;
+        __node_create|__node_delete|__config_validate) _machine="$1" ;;
+        *)             _role="menu" ;;
+    esac
+    # <<< HY2_ARGV_PARSE_END
+
     # 并发保护: 同一时刻只允许一个面板
-    local lockf="${HY2_PANEL_LOCK:-/tmp/hy2-panel.lock}"
+    # 机器入口用独立锁: PCC 的写操作不应被 SSH 上已打开的交互面板挡死
+    local lockf
+    if [[ -n "$_machine" ]]; then
+        lockf="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
+    else
+        lockf="${HY2_PANEL_LOCK:-/tmp/hy2-panel.lock}"
+    fi
     exec 9>"$lockf"
     if ! flock -n 9 2>/dev/null; then
         echo "另一个 hy2 管理面板正在运行 ($lockf), 请先关闭它再操作。"; exit 1
     fi
     load_bw_env
+
+    # 机器入口: 不打印 banner / 不写 catmihy2 快捷方式 / 不进交互菜单
+    if [[ -n "$_machine" ]]; then
+        _hy2_machine_dispatch "$@"
+        return $?
+    fi
+
     show_banner
     create_shortcut
-    while true; do
-        show_menu
-    done
+
+    # >>> HY2_ARGV_ROUTE_BEGIN
+    case "$_role" in
+        server) server_menu ;;   # 自带 while 循环; 返回即退出面板
+        client) client_dashboard ;;
+        *)      while true; do show_menu; done ;;
+    esac
+    # <<< HY2_ARGV_ROUTE_END
 }
 
 main "$@"

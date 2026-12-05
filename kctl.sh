@@ -3,10 +3,12 @@
 #
 # 设计约束（严格遵守）：
 #   * 本文件**不实现**任何配置生成 / 证书 / 服务控制逻辑；
-#   * HY2 已被产品决策排除在 PCC 完整管理之外：仅只读查询；
-#   * 只做三件事：参数校验 → 读本项目已有产物/系统状态 → 输出 JSON；
-#   * 绝不 source hy2-panel*.sh / fast-hy2.sh（它们末尾直接 main "$@"）；
-#   * 写操作一律返回 UNSUPPORTED。
+#   * 只做三件事：参数校验 → 读本项目已有产物/系统状态（写命令转交面板既有函数）→ 输出 JSON；
+#   * 绝不 source hy2-panel*.sh / fast-hy2.sh（它们末尾直接 main "$@"）：
+#     写命令以**独立进程 + 机器入口**调用 `hy2-panel-b.sh __node_create|__node_delete|__config_validate`
+#     （机器入口不打印 banner、不写 catmihy2、不进交互菜单，复用 create_server_config /
+#      node_delete_core / validate_node_cfg 等既有实现）；
+#   * HY2 只有服务端写能力（节点级）；客户端 / 服务控制仍为 UNSUPPORTED。
 #
 # ★ 可 source 约束（V-66 / V-67 / V-68）：
 #   本文件允许被外部脚本 source 后调用 main()，因此必须做到
@@ -23,8 +25,15 @@
 #   kctl.sh capabilities [--json]
 #   kctl.sh status [--json]
 #   kctl.sh service status [--json]
-#   kctl.sh service start|stop|restart   -> UNSUPPORTED
-#   kctl.sh client * / server nodes|node -> UNSUPPORTED
+#   kctl.sh service start|stop|restart          -> UNSUPPORTED
+#   kctl.sh server nodes [--json]               -> 节点列表 (只读)
+#   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down] [--json]
+#   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
+#   kctl.sh server node remove --name N [--json]        （delete 的别名）
+#   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
+#   kctl.sh client *                            -> UNSUPPORTED
+#
+# 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
 
@@ -145,18 +154,51 @@ _kctl_cmd_capabilities() {
   _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" <<'PY'
 import json, sys
 schema = int(sys.argv[1]); reason = sys.argv[2]
+ro = {"supported": False, "reason": reason, "isolated": False}
+iso = "HY2 没有来源/订阅概念：节点就是 /etc/hysteria/<name>.yaml，不按来源隔离（isolated 恒为 false）"
 cmds = {
     "version": {"supported": True, "since": 1},
     "status": {"supported": True, "since": 1},
     "capabilities": {"supported": True, "since": 1},
     "service.status": {"supported": True, "since": 1},
+    "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso},
+    "server.node.create": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name", "--domain", "--cert", "--key", "--port",
+                    "--obfs", "--bandwidth"],
+        "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务",
+    },
+    "server.node.delete": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "idempotent": True,
+        "note": "复用 node_delete_core；先备份到 /tmp/hy2-node-del-bak 再删",
+    },
+    "server.node.remove": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "alias_of": "server.node.delete",
+    },
+    "server.config.validate": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "note": "包装 validate_node_cfg，返回 {ok, errors[]}",
+    },
+    "service.start": ro, "service.stop": ro, "service.restart": ro,
+    "client.list": ro, "client.import": ro, "client.remove": ro,
+    "client.check": ro, "client.apply": ro,
+    # 旧版泛化键：不再单独支持，保留键位以兼容只读方
+    "server.node": {"supported": False, "isolated": False,
+                    "reason": "请用 server nodes / server node create|delete / server config validate"},
 }
-for k in ["service.start", "service.stop", "service.restart",
-          "client.list", "client.import", "client.remove", "client.check", "client.apply",
-          "server.nodes", "server.node", "server.node.create", "server.node.remove"]:
-    cmds[k] = {"supported": False, "reason": reason}
-# role 是统一契约的必填项：HY2 没有 PCC 侧的客户端管理，固定 server。
-print(json.dumps({"schema": schema, "role": "server", "commands": cmds}, ensure_ascii=False))
+print(json.dumps({
+    "schema": schema, "role": "server",
+    # 面板入口：无参数=主菜单，带角色参数直达（PCC 从内核入口点进来不再二次选择）
+    "entrypoints": {
+        "menu": "hy2-panel-b.sh",
+        "server": "hy2-panel-b.sh server",
+        "client": "hy2-panel-b.sh client",
+        "shortcut": "catmihy2 [server|client]",
+    },
+    "commands": cmds,
+}, ensure_ascii=False))
 PY
 )" "ok"
 }
@@ -323,6 +365,303 @@ _kctl_cmd_service() {
   esac
 }
 
+# ------------------------------------------------------------------ server (只读 + 节点写)
+# 节点目录: 生产 /etc/hysteria；设置 HY2_ROOT 时映射为 $HY2_ROOT/etc/hysteria（伪根测试）
+_kctl_etc_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/etc/hysteria' "$HY2_ROOT"; else printf '/etc/hysteria'; fi
+}
+
+_kctl_cmd_server_nodes() {
+  local etc; etc="$(_kctl_etc_dir)"
+  _kctl_emit "$(python3 - "$etc" <<'PY'
+import glob, json, os, subprocess, sys
+
+etc = sys.argv[1]
+
+def run(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+def cert_domain(crt):
+    if not crt or not os.path.isfile(crt):
+        return ""
+    out = run(["openssl", "x509", "-in", crt, "-noout", "-ext", "subjectAltName"])
+    for part in out.replace("\n", ",").split(","):
+        part = part.strip()
+        if part.startswith("DNS:"):
+            return part[4:].strip().lower()
+    out = run(["openssl", "x509", "-in", crt, "-noout", "-subject"])
+    if "CN" in out:
+        cn = out.split("CN", 1)[1].lstrip(" =").split(",")[0].strip()
+        if cn:
+            return cn.lower()
+    return ""
+
+nodes = []
+for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
+    base = os.path.basename(path)[:-5]
+    name = "default" if base == "config" else base
+    listen = sni = cert = ""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception:
+        text = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("listen:") and not listen:
+            listen = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("sni:") and not sni:
+            sni = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("cert:") and not cert:
+            cert = s.split(":", 1)[1].strip().strip('"').strip("'")
+    if not sni:
+        sni = cert_domain(cert)
+    unit = "hysteria-server.service" if name == "default" else "hysteria-server@%s.service" % name
+    state = run(["systemctl", "is-active", unit]) or "unknown"
+    if state not in ("active", "inactive", "failed", "activating", "deactivating"):
+        state = "unknown"
+    nodes.append({
+        "name": name,
+        "file": path,
+        "listen": listen,
+        "sni": sni,
+        "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
+        "state": state,
+        "active": state == "active",
+        "unit": unit,
+    })
+nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))   # default 恒在首位（与面板一致）
+print(json.dumps({"count": len(nodes), "nodes": nodes}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+_kctl_require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    _json_fail PERMISSION "该命令需要 root 权限（HY2 节点写在 /etc/hysteria）" "null" 6
+    return 6
+  fi
+  return 0
+}
+
+# 写命令的前置: 本机必须已安装 HY2（有内核或 /etc/hysteria/*.yaml），否则拒绝。
+# 伪根（HY2_ROOT，回归测试）放行。这样在"没装 HY2 的机器"上 kctl 写命令
+# 直接 exit 7，不会去拉起面板脚本。
+_kctl_require_installed() {
+  if [[ -n "${HY2_ROOT:-}" ]] || _kctl_is_installed; then return 0; fi
+  _json_fail MISSING_DEPENDENCY "本机未检测到 HY2 安装（无 hysteria 二进制且 /etc/hysteria/*.yaml 不存在）" "null" 7
+  return 7
+}
+
+# 调用面板的机器入口: $1=__子命令, 其余=选项
+#   结果: _HY2_PAYLOAD(最后一行 JSON) / _HY2_RC / _HY2_ERRLOG(面板 stderr 尾部)
+_hy2_machine_call() {
+  local sub="$1"; shift
+  _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
+
+  local panel="${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh"
+  if [[ ! -f "$panel" ]]; then
+    _HY2_ERRLOG="缺少 hy2-panel-b.sh (应在 ${_KCTL_SCRIPT_DIR:-.}/)"
+    return 7
+  fi
+  # 版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式）。
+  # 先静态确认机器入口存在，绝不把老面板拉起来。
+  if ! grep -q '__HY2_JSON__' "$panel" 2>/dev/null; then
+    _HY2_ERRLOG="hy2-panel-b.sh 版本过旧: 不支持机器入口（需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
+    return 7
+  fi
+  local errf out rc
+  errf="$(mktemp 2>/dev/null || printf '/tmp/.kctl-hy2-%s.err' "$$")"
+  # 超时保护: 有 coreutils timeout 就限 120s，避免面板异常时挂住 PCC
+  local -a _pre=()
+  command -v timeout >/dev/null 2>&1 && _pre=(timeout 120)
+  # HY2_ETC / INSTALL_DIR 为空时面板用生产默认值（/etc/hysteria、/root/catmi/hy2）
+  out=$(HY2_ETC="${_HY2_ETC:-}" \
+        INSTALL_DIR="${_HY2_INSTALL_DIR:-}" \
+        HY2_PANEL_LOCK="${_HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}" \
+        "${_pre[@]}" bash "$panel" "$sub" "$@" 2>"$errf"); rc=$?
+  _HY2_RC="$rc"
+  _HY2_ERRLOG="$(tail -n 6 "$errf" 2>/dev/null)"
+  [[ $rc -eq 124 ]] && _HY2_ERRLOG="面板机器入口执行超时(120s); stderr 尾部: ${_HY2_ERRLOG}"
+  rm -f "$errf"
+  _HY2_PAYLOAD="$(printf '%s\n' "$out" | grep -F '__HY2_JSON__' | tail -1 | sed 's/^.*__HY2_JSON__//')"
+  return 0
+}
+
+_hy2_payload_field() {  # $1=字段名 → 字符串 (JSON 里没有则空)
+  printf '%s' "${_HY2_PAYLOAD:-}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(sys.argv[1])
+print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))' "$1"
+}
+
+_kctl_cmd_node_create() {
+  local name="" domain="" cert="" key="" port="" obfs="" bw=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --domain)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--domain 缺少取值" "null" 2; return 2; }; domain="$2"; shift 2 ;;
+      --cert)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert 缺少取值" "null" 2; return 2; }; cert="$2"; shift 2 ;;
+      --key)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--key 缺少取值" "null" 2; return 2; }; key="$2"; shift 2 ;;
+      --port)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --obfs)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs 缺少取值" "null" 2; return 2; }; obfs="$2"; shift 2 ;;
+      --bandwidth) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bandwidth 缺少取值" "null" 2; return 2; }; bw="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name' (a-z0-9_- , 1-24 位)" "null" 2; return 2; }
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port'" "null" 2; return 2; }
+  if [[ -n "$cert" || -n "$key" ]]; then
+    [[ -n "$cert" && -n "$key" ]] || { _json_fail INVALID_ARGUMENT "--cert 与 --key 必须同时提供" "null" 2; return 2; }
+    [[ -z "$domain" ]] || { _json_fail INVALID_ARGUMENT "--domain 与 --cert/--key 二选一" "null" 2; return 2; }
+  elif [[ -z "$domain" ]]; then
+    _json_fail INVALID_ARGUMENT "需要 --domain（自签证书）或 --cert/--key（已有证书）" "null" 2; return 2
+  fi
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+
+  # 用数组传参: 避免 ${x:+--opt "$x"} 展开后被空白二次分词
+  local -a _hargs=(__node_create --name "$name" --port "$port")
+  [[ -n "$domain" ]] && _hargs+=(--domain "$domain")
+  [[ -n "$cert" ]] && _hargs+=(--cert "$cert" --key "$key")
+  [[ -n "$obfs" ]] && _hargs+=(--obfs "$obfs")
+  [[ -n "$bw" ]] && _hargs+=(--bandwidth "$bw")
+  _hy2_machine_call "${_hargs[@]}"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"
+    [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    # 面板 rc: 1 校验/内部, 2 参数, 5 冲突 → 与 kctl 退出码一致
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "created"
+}
+
+_kctl_cmd_node_delete() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  [[ "$name" == "default" ]] && { _json_fail CONFLICT "default 节点不通过 kctl 删除（走面板卸载流程）" "null" 5; return 5; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_call __node_delete --name "$name"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "deleted"   # 幂等: removed:false 也是 OK/exit 0
+}
+
+_kctl_cmd_config_validate() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_call __config_validate --name "$name"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "ok"     # data.ok = 配置是否合法; 命令本身成功即 exit 0
+}
+
+_kctl_server() {
+  local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    nodes)  _kctl_cmd_server_nodes ;;
+    node)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        create)         _kctl_cmd_node_create "$@" ;;
+        delete|remove)  _kctl_cmd_node_delete "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete)" "null" 2 ;;
+      esac ;;
+    config)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        validate) _kctl_cmd_config_validate "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server config {validate}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server config $op (validate)" "null" 2 ;;
+      esac ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|node|config}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|node|config)" "null" 2 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ 分发
 main() {
   # ---- 保存调用方 shell 选项：source 后调用 main 不得污染调用方 ----
@@ -337,6 +676,16 @@ main() {
   local _KCTL_SCRIPT_DIR
   _KCTL_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" \
     || _KCTL_SCRIPT_DIR="$PWD"
+
+  # ---- 伪根/测试挂钩（HY2_ROOT）：同时映射节点目录与产物目录，交给面板机器入口 ----
+  #   生产不设置 HY2_ROOT 时三者均为空 → 面板用 /etc/hysteria、/root/catmi/hy2 默认值。
+  local _HY2_ETC="" _HY2_INSTALL_DIR="" _HY2_PANEL_LOCK=""
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    _HY2_ETC="$HY2_ROOT/etc/hysteria"
+    _HY2_INSTALL_DIR="$HY2_ROOT/root/catmi/hy2"
+    _HY2_PANEL_LOCK="$HY2_ROOT/tmp/hy2-panel-machine.lock"
+    mkdir -p "$HY2_ROOT/tmp" 2>/dev/null || true
+  fi
 
   set -u
   set -o pipefail
@@ -362,14 +711,13 @@ main() {
       _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3
       _rc=$? ;;
     server)
-      local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (server${sub:+ $sub})" "null" 3
-      _rc=$? ;;
+      _kctl_server "$@"; _rc=$? ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      echo "      kctl.sh server {nodes|node create|node delete|config validate} ..." >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
       else
