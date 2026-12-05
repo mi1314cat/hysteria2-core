@@ -1,9 +1,9 @@
 # hysteria2-core一键脚本
 
 
-## hysteria2 带面板脚本
+## hysteria2 带面板脚本（v2.1.6 多节点版）
 ```bash
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel.sh)
+bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
 ```
 ## hysteria2 快速脚本
 ```bash

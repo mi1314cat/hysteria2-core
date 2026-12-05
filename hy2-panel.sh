@@ -101,6 +101,12 @@ gen_selfsigned_cert() {
 
 # 创建快捷方式
 create_shortcut() {
+    # 若快捷方式已指向新版面板 hy2-panel-b.sh，则保持不动：
+    # 避免本旧版脚本把入口抢回去，让用户永远进旧版。
+    if [[ -f /usr/local/bin/catmihy2 ]] && grep -q 'hy2-panel-b\.sh' /usr/local/bin/catmihy2 2>/dev/null; then
+        print_info "快捷方式 'catmihy2' 已指向新版面板 hy2-panel-b.sh，保持不动"
+        return 0
+    fi
     cat > /usr/local/bin/catmihy2 << 'EOF'
 #!/bin/bash
 bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel.sh)

@@ -791,11 +791,11 @@ CERT_PATH="/etc/hysteria/server.crt"; KEY_PATH="/etc/hysteria/server.key"
     print_info "已生成自签证书 (CN=${domain})"
 }
 
-# 创建快捷方式
+# 创建快捷方式 (必须指向本脚本 hy2-panel-b.sh —— 旧版 hy2-panel.sh 已停止迭代)
 create_shortcut() {
     cat > /usr/local/bin/catmihy2 << 'EOF'
 #!/bin/bash
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel.sh)
+bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
 EOF
     chmod +x /usr/local/bin/catmihy2
     print_info "快捷方式 'catmihy2' 已创建，可使用 'catmihy2' 命令运行脚本"
