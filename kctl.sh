@@ -18,19 +18,13 @@
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
 
-set -u
-set -o pipefail
-
 SCHEMA=1
 PROJECT="hysteria2"
 
-# ★ --json 必须在任何可能失败的逻辑**之前**解析
+# ★ --json 在 main() 内、任何可能失败的逻辑**之前**解析。
+# ★ set -u / set -o pipefail 也只在 main() 内开启：本文件允许被外部脚本 source，
+#   若放在顶层会把 shell 选项泄漏给调用方，顶层 dispatch 更会在 source 时 exit 掉调用方。
 JSON=0
-_args=()
-for _a in "$@"; do
-  if [[ "$_a" == "--json" ]]; then JSON=1; else _args+=("$_a"); fi
-done
-set -- ${_args[@]+"${_args[@]}"}
 
 # ------------------------------------------------------------------ 输出
 _json_fail() {  # $1=code $2=message $3=data(json或空) $4=exit
@@ -324,22 +318,42 @@ cmd_service() {
 }
 
 # ------------------------------------------------------------------ 分发
-CMD="${1:-}"; shift || true
+main() {
+  set -u
+  set -o pipefail
 
-case "$CMD" in
-  version)      cmd_version ;;
-  capabilities) cmd_capabilities ;;
-  status)       cmd_status ;;
-  client)
-    sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-    _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3 ;;
-  server)
-    sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-    _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (server${sub:+ $sub})" "null" 3 ;;
-  service)      op="${1:-status}"; shift || true; cmd_service "$op" ;;
-  ""|"-h"|"--help")
-    echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-    [[ "$JSON" == "1" ]] && _json_fail INVALID_ARGUMENT "缺少命令" "null" 2
-    exit 2 ;;
-  *) _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3 ;;
-esac
+  # ★ --json 必须在任何可能失败的逻辑**之前**解析
+  local _a _rest=()
+  for _a in "$@"; do
+    if [[ "$_a" == "--json" ]]; then JSON=1; else _rest+=("$_a"); fi
+  done
+  set -- ${_rest[@]+"${_rest[@]}"}
+
+  local CMD="${1:-}"
+  shift || true
+
+  case "$CMD" in
+    version)      cmd_version ;;
+    capabilities) cmd_capabilities ;;
+    status)       cmd_status ;;
+    client)
+      local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3 ;;
+    server)
+      local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (server${sub:+ $sub})" "null" 3 ;;
+    service)
+      local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
+      cmd_service "$op" ;;
+    ""|"-h"|"--help")
+      echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      [[ "$JSON" == "1" ]] && _json_fail INVALID_ARGUMENT "缺少命令" "null" 2
+      exit 2 ;;
+    *) _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3 ;;
+  esac
+}
+
+# 只有被直接执行时才进入 dispatch；被 source 时仅定义函数，不改变调用方状态。
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
