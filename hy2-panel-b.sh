@@ -3051,20 +3051,633 @@ else:
 PYEOF
 }
 
+# =====================================================================
+# 分流写入核心 (非交互): 交互菜单 与 kctl 机器入口 的**唯一共用实现**
+#   kctl: `server shunt outbound add | rule add | rule delete | apply | clear`
+#         全部以独立进程调 hy2-panel-b.sh __shunt_* 机器入口 → 落到下面这几个函数;
+#   菜单: `1 服务端 → 5 分流管理` 只负责 read 输入 + 打印, 不再自己拼 yaml。
+#   返回码: 0 成功 / 1 备份·写入·校验·重启失败 / 2 参数非法 / 4 目标不存在 / 5 冲突
+#   输出全局: SHUNT_BAK_FILE(备份路径) SHUNT_ERR(错误文本) SHUNT_ERRORS(校验错误多行)
+#             SHUNT_RESULT_JSON(核心结果) SHUNT_UNIT(重启目标单元)
+# =====================================================================
+SHUNT_BAK_DIR="${SHUNT_BAK_DIR:-/tmp/hy2-shunt-bak}"
+
+shunt_backup_core() {
+    # $1=节点标签 $2=节点 yaml → 0 成功(SHUNT_BAK_FILE=备份路径) / 1 失败(fail-closed)
+    # 唯一备份实现: 所有分流写命令(菜单 / kctl)都经过这里, 备份失败一律拒绝写。
+    local node="$1" f="$2" bak i=1 ts
+    SHUNT_BAK_FILE=""
+    [[ -f "$f" ]] || { SHUNT_ERR="节点文件不存在, 拒绝写入: $f"; return 1; }
+    mkdir -p "$SHUNT_BAK_DIR" 2>/dev/null || { SHUNT_ERR="无法创建备份目录: $SHUNT_BAK_DIR"; return 1; }
+    ts=$(date +%Y%m%d-%H%M%S)
+    bak="${SHUNT_BAK_DIR}/${node}-${ts}.yaml"
+    while [[ -e "$bak" ]]; do
+        bak="${SHUNT_BAK_DIR}/${node}-${ts}-${i}.yaml"
+        i=$((i + 1))
+    done
+    # 无备份不改配置: 备份失败/备份为空一律拒绝写入
+    cp -p -- "$f" "$bak" 2>/dev/null || { rm -f -- "$bak"; SHUNT_ERR="备份失败, 拒绝写入: $f"; return 1; }
+    [[ -s "$bak" ]] || { rm -f -- "$bak"; SHUNT_ERR="备份为空, 拒绝写入: $f"; return 1; }
+    SHUNT_BAK_FILE="$bak"
+    return 0
+}
+
+shunt_node_label() {  # $1=节点 yaml 路径 → 节点标签 (default 节点的文件名是 config.yaml)
+    local b; b=$(basename -- "$1" 2>/dev/null)
+    b="${b%.yaml}"
+    [[ "$b" == "config" ]] && b="default"
+    printf '%s' "${b:-unknown}"
+}
+
+_shunt_result_field() {  # $1=JSON 文本 $2=字段名
+    python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+v = d.get(sys.argv[2])
+if isinstance(v, bool):
+    print("true" if v else "false")
+elif v is None:
+    print("")
+elif isinstance(v, (list, dict)):
+    print(json.dumps(v, ensure_ascii=False))
+else:
+    print(v)' "$1" "$2" 2>/dev/null
+}
+
+_shunt_yaml_edit() {
+    # $1=mode
+    #   check_outbound_add | check_rule_add | check_rule_del | check_clear  (只读, 写前预检)
+    #   outbound_add | rule_add | rule_del | clear                          (真正写 yaml)
+    # 其余=参数。stdout: 一行 JSON（成功=结果 / 失败={"err":...}）; 退出码 0/2/4/5
+    # 写模式一律「临时文件 + os.replace」原子替换, 且写前用 yaml.safe_load 自检新内容。
+    python3 - "$@" <<'PYEOF'
+import json, os, re, sys, tempfile
+from urllib.parse import quote
+
+mode, args = sys.argv[1], sys.argv[2:]
+
+
+def emit(doc, rc=0):
+    sys.stdout.write(json.dumps(doc, ensure_ascii=False) + "\n")
+    raise SystemExit(rc)
+
+
+def fail(msg, rc=1):
+    emit({"err": msg}, rc)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except Exception as e:
+        fail("读取节点配置失败: %s" % e, 4)
+
+
+def yaml_state(text):
+    """None=无 pyyaml 无法判断; True/False=能否被 yaml.safe_load 解析"""
+    try:
+        import yaml
+    except Exception:
+        return None
+    try:
+        yaml.safe_load(text)
+        return True
+    except Exception:
+        return False
+
+
+def tidy(text):
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.rstrip("\n") + "\n"
+
+
+def commit(path, original, text):
+    # 写前自检: 原文件本来合法 → 新内容也必须能被 YAML 解析, 否则放弃写入
+    if yaml_state(original) is True and yaml_state(text) is not True:
+        fail("生成的 YAML 无法解析, 已放弃写入 (原文件未改)", 1)
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".shunt-", suffix=".yaml", dir=d)
+    except Exception as e:
+        fail("创建临时文件失败: %s" % e, 1)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        except Exception:
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)   # 原子替换: 不会留下半截文件
+    except Exception as e:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        fail("写入失败: %s" % e, 1)
+
+
+def indent(s):
+    return len(s) - len(s.lstrip(" \t"))
+
+
+def block_end(lines, header_idx):
+    """段尾插入位置: 最后一条属于该段的非空行之后 (跳过段内/段后空行)"""
+    base = indent(lines[header_idx])
+    end = header_idx + 1
+    j = header_idx + 1
+    while j < len(lines):
+        s = lines[j]
+        if s.strip() == "":
+            j += 1
+            continue
+        if indent(s) > base:
+            end = j + 1
+            j += 1
+            continue
+        break
+    return end
+
+
+def section(lines, key):
+    for idx, ln in enumerate(lines):
+        if re.match(r"^" + re.escape(key) + r":[ \t]*(#.*)?$", ln.rstrip("\n")):
+            return idx, block_end(lines, idx)
+    return None
+
+
+def unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except Exception:
+            return v[1:-1]
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+
+def scalar(v):
+    """YAML 标量: 安全就裸写(与面板旧风格一致), 否则 JSON 双引号转义"""
+    v = str(v)
+    plain = (
+        v != ""
+        and v == v.strip()
+        and not re.search(r"[\x00-\x1f\x7f]", v)
+        and ": " not in v
+        and " #" not in v
+        and " " not in v
+        and not v.endswith(":")
+        and v[0] not in "-?:,[]{}#&*!|>'\"%@`"
+    )
+    return v if plain else json.dumps(v, ensure_ascii=False)
+
+
+def outbound_items(lines):
+    sec = section(lines, "outbounds")
+    if not sec:
+        return None, []
+    start, end = sec
+    items = []
+    for j in range(start + 1, end):
+        m = re.match(r"[ \t]*-[ \t]+name:[ \t]*(.+?)[ \t]*$", lines[j].rstrip("\n"))
+        if m:
+            items.append(unquote(m.group(1)))
+    return sec, items
+
+
+def acl_items(lines):
+    """返回 (acl 段, inline 行号, [(start, end, raw_rule_text)])"""
+    sec = section(lines, "acl")
+    if not sec:
+        return None, None, []
+    start, end = sec
+    inline = None
+    for j in range(start + 1, end):
+        if re.match(r"^[ \t]+inline:[ \t]*(#.*)?$", lines[j].rstrip("\n")):
+            inline = j
+            break
+    if inline is None:
+        return sec, None, []
+    base = indent(lines[inline])
+    items = []
+    j = inline + 1
+    while j < len(lines):
+        s = lines[j]
+        if s.strip() == "":
+            j += 1
+            continue
+        if indent(s) <= base:
+            break
+        if re.match(r"^[ \t]*-[ \t]+", s):
+            start = j
+            end = j + 1
+            k = j + 1
+            while k < len(lines):
+                t = lines[k]
+                if t.strip() == "":
+                    k += 1
+                    continue
+                if indent(t) > base and not re.match(r"^[ \t]*-[ \t]+", t):
+                    end = k + 1
+                    k += 1
+                    continue
+                break
+            items.append((start, end, unquote(s.strip()[1:].strip())))
+            j = end
+            continue
+        j += 1
+    return sec, inline, items
+
+
+def build_rule(tag, match, value):
+    # all 是唯一不需要参数的匹配器 (reject(all)); 其余一律 匹配器:表达式
+    return "%s(all)" % tag if match == "all" else "%s(%s:%s)" % (tag, match, value)
+
+
+def pick_rule(items, index, value):
+    """按编号或表达式挑一条规则; 失败直接 fail(2/4)"""
+    if index:
+        try:
+            n = int(index)
+        except Exception:
+            fail("规则编号非法: %s" % index, 2)
+        if n < 1 or n > len(items):
+            fail("规则编号越界: %d (共 %d 条)" % (n, len(items)), 4)
+        return items[n - 1], n
+    want = (value or "").strip()
+    if not want:
+        fail("需要规则编号或表达式", 2)
+    cands = []
+    for it in items:
+        text = it[2]
+        if text == want:
+            cands.append(it)
+            continue
+        m = re.match(r"^[^(]*\((.*)\)$", text)
+        if m and (m.group(1) == want or m.group(1).split(":", 1)[-1] == want):
+            cands.append(it)
+    if not cands:
+        fail("未找到匹配的规则: %s" % want, 4)
+    target = cands[0]
+    return target, items.index(target) + 1
+
+
+def mode_check_outbound_add(path, tag):
+    original = read(path)
+    _sec, names = outbound_items(original.splitlines(keepends=True))
+    emit({"exists": tag in names, "names": names})
+
+
+def mode_check_rule_add(path, match, value, tag):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    _sec, names = outbound_items(lines)
+    # direct / reject 是内核内建出口, 不用在 outbounds 里显式定义
+    if tag not in names and tag not in ("direct", "reject"):
+        fail("出站不存在: %s (现有: %s; 内建: direct, reject)" % (tag, ", ".join(names) or "无"), 4)
+    rule = build_rule(tag, match, value)
+    _acl, _inline, items = acl_items(lines)
+    for _s, _e, text in items:
+        if text == rule:
+            emit({"exists": True, "added": False, "duplicate": True, "rule": rule, "index": len(items)})
+    emit({"exists": False, "rule": rule, "index": len(items) + 1})
+
+
+def mode_check_rule_del(path, index, value):
+    original = read(path)
+    _acl, _inline, items = acl_items(original.splitlines(keepends=True))
+    if not items:
+        fail("该节点没有可删除的 inline 分流规则", 4)
+    target, n = pick_rule(items, index, value)
+    emit({"found": True, "rule": target[2], "index": n, "remaining": len(items) - 1})
+
+
+def mode_check_clear(path):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    emit({"removed_acl": section(lines, "acl") is not None,
+          "removed_outbounds": section(lines, "outbounds") is not None})
+
+
+def mode_outbound_add(path, tag, typ, addr, port, usr, pwd):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    sec, names = outbound_items(lines)
+    if tag in names:
+        fail("出站名已存在: %s" % tag, 5)
+
+    block = ["  - name: %s\n" % scalar(tag), "    type: %s\n" % scalar(typ), "    %s:\n" % typ]
+    if typ == "socks5":
+        host = addr
+        if host.count(":") >= 2 and not host.startswith("["):
+            host = "[%s]" % host
+        block.append("      addr: %s\n" % scalar("%s:%s" % (host, port)))
+        if usr:
+            block.append("      username: %s\n" % scalar(usr))
+        if pwd:
+            block.append("      password: %s\n" % scalar(pwd))
+    else:
+        if "://" in addr:
+            url = addr
+        else:
+            auth = ""
+            if usr:
+                auth = quote(usr, safe="")
+                if pwd:
+                    auth += ":" + quote(pwd, safe="")
+                auth += "@"
+            host = addr
+            if host.count(":") >= 2 and not host.startswith("["):
+                host = "[%s]" % host
+            url = "http://%s%s:%s" % (auth, host, port)
+        block.append("      url: %s\n" % scalar(url))
+
+    if sec is None:
+        text = original.rstrip("\n") + "\n\noutbounds:\n" + "".join(block)
+    else:
+        pos = sec[1]
+        lines[pos:pos] = block
+        text = "".join(lines)
+    commit(path, original, tidy(text))
+    emit({"added": True, "tag": tag, "type": typ})
+
+
+def mode_rule_add(path, match, value, tag):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    _sec, names = outbound_items(lines)
+    if tag not in names and tag not in ("direct", "reject"):
+        fail("出站不存在: %s (现有: %s; 内建: direct, reject)" % (tag, ", ".join(names) or "无"), 4)
+
+    rule = build_rule(tag, match, value)
+    acl_sec, inline, items = acl_items(lines)
+    for _s, _e, text in items:
+        if text == rule:
+            emit({"added": False, "duplicate": True, "rule": rule, "index": len(items)})
+
+    new_line = "    - %s\n" % scalar(rule)
+    if acl_sec is None:
+        text = original.rstrip("\n") + "\n\nacl:\n  inline:\n" + new_line
+    elif inline is None:
+        pos = acl_sec[1]
+        lines.insert(pos, "  inline:\n")
+        lines.insert(pos + 1, new_line)
+        text = "".join(lines)
+    else:
+        pos = block_end(lines, inline)
+        lines.insert(pos, new_line)
+        text = "".join(lines)
+    commit(path, original, tidy(text))
+    emit({"added": True, "duplicate": False, "rule": rule, "index": len(items) + 1})
+
+
+def mode_rule_del(path, index, value):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    _acl, _inline, items = acl_items(lines)
+    if not items:
+        fail("该节点没有可删除的 inline 分流规则", 4)
+    target, n = pick_rule(items, index, value)
+
+    del lines[target[0]:target[1]]
+    # 删空后若 acl 段只剩 `inline:` 空壳, 整段删掉 (回到 direct 默认)
+    sec2, _inline2, items2 = acl_items(lines)
+    if sec2 is not None and not items2:
+        leftover = [ln for ln in lines[sec2[0] + 1:sec2[1]] if ln.strip()]
+        if all(re.match(r"^[ \t]*inline:[ \t]*$", ln.rstrip("\n")) for ln in leftover):
+            del lines[sec2[0]:sec2[1]]
+    commit(path, original, tidy("".join(lines)))
+    emit({"removed": True, "rule": target[2], "index": n, "remaining": len(items2)})
+
+
+def mode_clear(path):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    had = {"acl": False, "outbounds": False}
+    # 先删后面的段, 避免行号错位
+    for key in ("outbounds", "acl"):
+        sec = section(lines, key)
+        if sec:
+            had[key] = True
+            del lines[sec[0]:sec[1]]
+    commit(path, original, tidy("".join(lines)))
+    emit({"cleared": True, "removed_acl": had["acl"], "removed_outbounds": had["outbounds"]})
+
+
+path = args[0] if args else ""
+if mode == "check_outbound_add":
+    mode_check_outbound_add(path, args[1])
+elif mode == "check_rule_add":
+    mode_check_rule_add(path, args[1], args[2], args[3])
+elif mode == "check_rule_del":
+    mode_check_rule_del(path, args[1], args[2])
+elif mode == "check_clear":
+    mode_check_clear(path)
+elif mode == "outbound_add":
+    mode_outbound_add(path, *args[1:7])
+elif mode == "rule_add":
+    mode_rule_add(path, args[1], args[2], args[3])
+elif mode == "rule_del":
+    mode_rule_del(path, args[1], args[2])
+elif mode == "clear":
+    mode_clear(path)
+else:
+    fail("未知编辑模式: %s" % mode, 2)
+PYEOF
+}
+
+# 分流写核心: 预检(只读) → 备份(fail-closed) → 写入(原子替换 + YAML 自检)
+# 预检保证「重复 / 越界」这类请求不产生写入, 也不留无意义的备份。
+
+shunt_outbound_add_core() {
+    # $1=yaml $2=tag $3=type(socks5|http) $4=addr $5=port $6=user $7=pass
+    # http 类型允许 $4 直接给完整 URL (面板菜单的输入形态); kctl 传 host+port 由核心拼 URL
+    local f="$1" tag="$2" typ="$3" addr="$4" port="$5" usr="${6:-}" pwd="${7:-}"
+    SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
+    [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { SHUNT_ERR="出站名非法: '$tag' (只允许字母数字_- , 1-32 位)"; return 2; }
+    if [[ "$tag" == "direct" || "$tag" == "reject" ]]; then
+        SHUNT_ERR="出站名 '$tag' 是内核保留字, 请换一个"; return 2
+    fi
+    case "$typ" in socks5|http) ;; *) SHUNT_ERR="出站类型只支持 socks5|http: '$typ'"; return 2 ;; esac
+    [[ -n "$addr" ]] || { SHUNT_ERR="出站地址不能为空"; return 2; }
+    if [[ "$typ" != "http" || "$addr" != *"://"* ]]; then
+        [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) \
+            || { SHUNT_ERR="端口非法: '${port}' (应为 1-65535)"; return 2; }
+    fi
+
+    local chk rc
+    chk="$(_shunt_yaml_edit check_outbound_add "$f" "$tag")"; rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$chk" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="读取节点配置失败 (rc=$rc)"
+        return "$rc"
+    fi
+    if [[ "$(_shunt_result_field "$chk" exists)" == "true" ]]; then
+        SHUNT_ERR="出站名已存在: $tag"; return 5
+    fi
+
+    shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
+    SHUNT_RESULT_JSON="$(_shunt_yaml_edit outbound_add "$f" "$tag" "$typ" "$addr" "$port" "$usr" "$pwd")"
+    rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="写入出站失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
+
+shunt_rule_add_core() {
+    # $1=yaml $2=match(domain|suffix|keyword|ip|regexp|geoip|geosite|all) $3=value $4=outbound
+    local f="$1" match="$2" value="$3" tag="$4"
+    SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
+    [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    case "$match" in
+        domain|suffix|keyword|ip|regexp|geoip|geosite|all) ;;
+        *) SHUNT_ERR="匹配类型不支持: '$match'"; return 2 ;;
+    esac
+    if [[ "$match" != "all" && -z "$value" ]]; then SHUNT_ERR="表达式不能为空"; return 2; fi
+    case "$value" in
+        # 值里允许括号: idiomatic 正则 ^ads\.(x|y)$ 必须带括号, 而 hysteria 用「第一个 ( 到
+        # 最后一个 )」定界 (实测 reject(regexp:^ads\.(x|y)$) 可正常加载)。只挡换行, 防注入。
+        *$'\n'*|*$'\r'*) SHUNT_ERR="表达式里不能有换行: '$value'"; return 2 ;;
+    esac
+    [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { SHUNT_ERR="出站名非法: '$tag'"; return 2; }
+
+    local chk rc
+    chk="$(_shunt_yaml_edit check_rule_add "$f" "$match" "$value" "$tag")"; rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$chk" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="读取节点配置失败 (rc=$rc)"
+        return "$rc"
+    fi
+    if [[ "$(_shunt_result_field "$chk" exists)" == "true" ]]; then
+        # 幂等: 同一条规则重复添加 → 不写、不备份, 直接返回 added:false
+        SHUNT_RESULT_JSON="$chk"
+        return 0
+    fi
+
+    shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
+    SHUNT_RESULT_JSON="$(_shunt_yaml_edit rule_add "$f" "$match" "$value" "$tag")"
+    rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="写入规则失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
+
+shunt_rule_del_core() {
+    # $1=yaml $2=编号(可空) $3=表达式(可空); 二选一
+    local f="$1" index="${2:-}" value="${3:-}"
+    SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
+    [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    if [[ -z "$index" && -z "$value" ]]; then SHUNT_ERR="需要规则编号或表达式"; return 2; fi
+    if [[ -n "$index" && -n "$value" ]]; then SHUNT_ERR="编号与表达式只能二选一"; return 2; fi
+    if [[ -n "$index" ]]; then
+        [[ "$index" =~ ^[0-9]{1,6}$ ]] && (( 10#$index >= 1 )) \
+            || { SHUNT_ERR="规则编号非法: '$index'"; return 2; }
+    fi
+
+    local chk rc
+    chk="$(_shunt_yaml_edit check_rule_del "$f" "$index" "$value")"; rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$chk" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="读取节点配置失败 (rc=$rc)"
+        return "$rc"
+    fi
+
+    shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
+    SHUNT_RESULT_JSON="$(_shunt_yaml_edit rule_del "$f" "$index" "$value")"
+    rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="删除规则失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
+
+shunt_clear_core() {
+    # $1=yaml → 删除 acl + outbounds 两段 (保留 listen/cert/masquerade 等其它配置)
+    local f="$1"
+    SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
+    [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+
+    local chk rc
+    chk="$(_shunt_yaml_edit check_clear "$f")"; rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$chk" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="读取节点配置失败 (rc=$rc)"
+        return "$rc"
+    fi
+    if [[ "$(_shunt_result_field "$chk" removed_acl)" == "false" \
+       && "$(_shunt_result_field "$chk" removed_outbounds)" == "false" ]]; then
+        # 已经是纯 direct: 幂等返回, 不写不备份
+        SHUNT_RESULT_JSON='{"cleared":true,"removed_acl":false,"removed_outbounds":false}'
+        return 0
+    fi
+
+    shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
+    SHUNT_RESULT_JSON="$(_shunt_yaml_edit clear "$f")"
+    rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="清空分流失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
+
+shunt_apply_core() {
+    # $1=yaml $2=节点名 → 0 已重启 / 1 校验失败或重启失败(不重启) / 4 文件不存在
+    local f="$1" node="$2" out unit
+    SHUNT_ERR=""; SHUNT_ERRORS=""; SHUNT_UNIT=""
+    [[ -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    [[ -n "$node" ]] || { SHUNT_ERR="缺少节点名"; return 2; }
+    unit="hysteria-server@${node}.service"
+    [[ "$node" == "default" ]] && unit="hysteria-server.service"
+    SHUNT_UNIT="$unit"
+
+    # 校验不通过绝不重启: 半截配置 + 重启 = 直接断流
+    if ! out=$(validate_node_cfg "$f" 2>&1); then
+        SHUNT_ERRORS="$out"
+        SHUNT_ERR="配置校验失败, 未重启 $unit"
+        return 1
+    fi
+    if ! out=$(systemctl restart "$unit" 2>&1); then
+        SHUNT_ERR="重启失败: ${out:-systemctl restart $unit}"
+        return 1
+    fi
+    return 0
+}
+
+# ---------- 交互菜单 (只做 read 输入 + 打印; 配置生成一律走上面的 core) ----------
 shunt_add_outbound() {
     # $1=yaml  $2=type(socks5/http)
-    local nf="$1" typ="$2" name addr usr pwd url
+    local nf="$1" typ="$2" name addr usr pwd url host port
     if [[ "$typ" == "socks5" ]]; then
         print_info "预设 socks01: 127.0.0.1:33934 用户 DfD42wmG (直接回车即用此预设)"
     fi
     printf "出口名称: "
     read -r name || return 130
     name=$(echo "$name" | xargs)
-    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { print_error "名称只能用字母数字_-"; return; }
     if [[ "$typ" == "socks5" ]]; then
         printf "SOCKS 服务地址 (回车=默认 127.0.0.1:33934): "
         read -r addr || return 130
         addr=$(echo "${addr:-127.0.0.1:33934}" | xargs)
+        host="${addr%:*}"
+        port="${addr##*:}"
+        if [[ "$addr" != *:* || -z "$host" || ! "$port" =~ ^[0-9]+$ ]]; then
+            print_error "地址格式应为 host:port"; return
+        fi
         printf "用户名: "
         read -r usr || return 130
         printf "密码: "
@@ -3072,64 +3685,61 @@ shunt_add_outbound() {
     else
         printf "HTTP 代理 URL (例: http://user:pass@1.2.3.4:8080): "
         read -r url || return 130
-        url=$(echo "$url" | xargs)
+        addr=$(echo "$url" | xargs)
+        # http 形态: core 的 addr 参数就是完整 URL (由 core 原样写入 url:), 不需要 host/port
+        host="$addr"; port=""
     fi
-    python3 - "$nf" "$name" "$typ" "$addr" "$usr" "$pwd" "$url" <<'PYEOF'
-import re, sys
-p,name,typ = sys.argv[1:4]
-addr,usr,pwd,url = sys.argv[4:8]
-t=open(p).read()
-lines=[]
-lines.append(f"  - name: {name}")
-lines.append(f"    type: {typ}")
-lines.append(f"    {typ}:")
-if typ=="socks5":
-    lines.append(f"      addr: {addr}")
-    if usr: lines.append(f"      username: {usr}")
-    if pwd: lines.append(f"      password: {pwd}")
-else:
-    lines.append(f"      url: {url}")
-block="\n".join(lines)+"\n"
-m=re.search(r"^outbounds:\n(?:[\t ].*\n)+", t, flags=re.M)
-if m:
-    t=t[:m.end()] + block + t[m.end():]
-else:
-    t=t.rstrip()+"\n\noutbounds:\n"+block
-open(p,"w").write(t)
-PYEOF
-    print_ok "✓ 已写入出站 $name ($typ)"
+    if ! shunt_outbound_add_core "$nf" "$name" "$typ" "$host" "$port" "${usr:-}" "${pwd:-}"; then
+        print_error "✗ 写入失败: ${SHUNT_ERR:-未知错误}"
+        return 1
+    fi
+    print_ok "✓ 已写入出站 $name ($typ; 备份: ${SHUNT_BAK_FILE:-无})"
     print_info "⚠ 没有分流到该出口的请求统一走第一个 outbounds 列表项作为默认;"
     print_info "  若只想分流部分站点而剩余直连, 请在规则里加一行 direct(all) 且放在其它规则之后"
     shunt_apply "$nf"
 }
 
 shunt_add_rule() {
-    local nf="$1" rule sr1
+    local nf="$1" sr1 mt match value tag
     echo "  1) reject(geoip:cn)        拒绝中国 IP"
     echo "  2) direct(geoip:cn)        中国 IP 直连"
-    echo "  3) 自由填写 (例: socks01(suffix:example.com))"
+    echo "  3) 自由填写 (匹配类型 + 表达式 + 出口)"
     read -p "选择: " sr1 || return 130
     case "$sr1" in
-        1) rule='reject(geoip:cn)' ;;
-        2) rule='direct(geoip:cn)' ;;
-        3) read -r -p "规则: " rule || return 130 ;;
+        1) match="geoip"; value="cn"; tag="reject" ;;
+        2) match="geoip"; value="cn"; tag="direct" ;;
+        3)
+            echo "  匹配类型: 1)domain 2)suffix 3)keyword 4)regexp 5)ip 6)geoip 7)geosite 8)all"
+            read -r -p "选择: " mt || return 130
+            case "$mt" in
+                1) match="domain" ;; 2) match="suffix" ;; 3) match="keyword" ;;
+                4) match="regexp" ;; 5) match="ip" ;; 6) match="geoip" ;;
+                7) match="geosite" ;; 8) match="all" ;;
+                *) print_error "无效的匹配类型"; return ;;
+            esac
+            if [[ "$match" == "all" ]]; then
+                value=""
+            else
+                read -r -p "表达式 (如 example.com / 1.2.3.0/24 / cn): " value || return 130
+                value=$(echo "$value" | xargs)
+            fi
+            read -r -p "出口 (出站名 / direct / reject): " tag || return 130
+            tag=$(echo "$tag" | xargs)
+            ;;
         *) print_error "无效"; return ;;
     esac
-    rule=$(echo "$rule" | xargs)
-    # 规则一律通过 argv 传给 python，不拼进 -c 源码：规则里出现 $ / ` / " 也不会被 shell 二次展开
-    # （旧写法把 "$rule" 内插进双引号字符串，反引号内容会被 root shell 执行）
-    python3 -c 'import re,sys; sys.exit(0 if re.fullmatch(r"[A-Za-z0-9_-]+\([^)]*\)", sys.argv[1]) else 1)' "$rule" || { print_error "规则格式不对, 应形如 出口(地址)"; return; }
-    python3 - "$nf" "$rule" <<'PYEOF'
-import re, sys
-p, rule = sys.argv[1:3]
-t=open(p).read()
-m=re.search(r"^(acl:\n(?:(?!  inline:).*\n)*  inline:\n)((?:[\t ]+.*\n)*)", t, flags=re.M|re.S)
-if m:
-    t=t[:m.end(2)] + f"    - {rule}\n" + t[m.end(2):]
-else:
-    t=t.rstrip()+"\n\nacl:\n  inline:\n"+f"    - {rule}\n"
-open(p,"w").write(t)
-PYEOF
+    if ! shunt_rule_add_core "$nf" "$match" "$value" "$tag"; then
+        print_error "✗ 写入失败: ${SHUNT_ERR:-未知错误}"
+        return 1
+    fi
+    local added rule
+    added="$(_shunt_result_field "$SHUNT_RESULT_JSON" added)"
+    rule="$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"
+    if [[ "$added" == "true" ]]; then
+        print_ok "✓ 已写入规则 $rule (备份: ${SHUNT_BAK_FILE:-无})"
+    else
+        print_warning "规则 $rule 已存在, 未重复写入 (幂等)"
+    fi
     shunt_apply "$nf"
 }
 
@@ -3137,48 +3747,34 @@ shunt_del_rule() {
     local nf="$1" dn
     read -p "要删除的规则编号: " dn || return 130
     [[ "$dn" =~ ^[0-9]+$ ]] || { print_error "编号必须是数字"; return; }
-    python3 - "$nf" "$dn" <<'PYEOF'
-import re, sys
-p, n = sys.argv[1:3]
-n=int(n)
-t=open(p).read()
-m=re.search(r"^acl:\n(?:[\t ].*\n)+", t, flags=re.M)
-rows=m.group(0).splitlines(keepends=True)
-i=0; kept=[]
-for ln in rows:
-    if ln.lstrip().startswith("- "):
-        i+=1
-        if i==n: continue
-    kept.append(ln)
-t=t.replace(m.group(0), "".join(kept))
-open(p,"w").write(t)
-PYEOF
+    if ! shunt_rule_del_core "$nf" "$dn" ""; then
+        print_error "✗ 删除失败: ${SHUNT_ERR:-未知错误}"
+        return 1
+    fi
+    print_ok "✓ 已删除规则 #$dn: $(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"
+    print_info "  剩余规则: $(_shunt_result_field "$SHUNT_RESULT_JSON" remaining) 条 (备份: ${SHUNT_BAK_FILE:-无})"
     shunt_apply "$nf"
 }
 
 shunt_apply() {
     local nf="$1" sn="${2:-$SHUNT_NODE}"
-    local un="hysteria-server@${sn}.service"; [[ "$sn" == "default" ]] && un="hysteria-server.service"
-    if validate_node_cfg "$nf"; then
-        systemctl restart "$un" && print_ok "✓ 已重启, 分流生效 (节点 $sn)"
+    if shunt_apply_core "$nf" "$sn"; then
+        print_ok "✓ 已重启, 分流生效 (节点 $sn)"
     else
-        print_error "✗ 配置验证失败, 未重启"
+        print_error "✗ ${SHUNT_ERR:-配置验证失败, 未重启}"
+        [[ -n "$SHUNT_ERRORS" ]] && printf '%s\n' "$SHUNT_ERRORS" | sed 's/^/    /'
     fi
+    return 0
 }
 
 shunt_clear() {
     local nf="$1" sn="$2"
-    python3 - "$nf" <<'PYEOF'
-import re, sys
-p=sys.argv[1]
-t=open(p).read()
-t=re.sub(r"^acl:\n(?:[\t ].*\n)+","",t,flags=re.M)
-t=re.sub(r"^outbounds:\n(?:[\t ].*\n)+","",t,flags=re.M)
-t=re.sub(r"\n\n\n","\n\n",t)
-open(p,"w").write(t.rstrip()+"\n")
-PYEOF
-    print_ok "✓ 已将节点 $sn 回到纯 direct 直连 (删了 acl + outbounds)"
-    shunt_apply "$nf"
+    if ! shunt_clear_core "$nf"; then
+        print_error "✗ 清空失败: ${SHUNT_ERR:-未知错误}"
+        return 1
+    fi
+    print_ok "✓ 已将节点 $sn 回到纯 direct 直连 (删了 acl + outbounds; 备份: ${SHUNT_BAK_FILE:-无})"
+    shunt_apply "$nf" "$sn"
 }
 
 # (sys_kernel_menu 在此之下)
@@ -3783,12 +4379,251 @@ hy2_machine_config_validate() {
     return 0
 }
 
+hy2_bool() {  # 非空 → true / 空 → false
+    [[ -n "${1:-}" ]] && printf 'true' || printf 'false'
+}
+
+# ---- 分流写命令机器入口 (kctl: server shunt outbound add / rule add / rule delete / apply / clear) ----
+#   本层只做参数解析 + JSON 输出 + 返回码映射；配置生成/校验/重启全部转交上文 shunt_*_core
+#   （与面板菜单『服务端 → 5 分流管理』同一实现，不存在第二份写 yaml 的代码）。
+_hy2_machine_require_root() {
+    [[ "${EUID:-$(id -u)}" -eq 0 ]] && return 0
+    hy2_machine_err PERMISSION "分流写命令需要 root 权限（节点配置在 /etc/hysteria）" 6
+    return 6
+}
+
+_hy2_machine_node_path() {
+    # $1=节点名 → 0 且输出 yaml 路径 / 2 名称非法 / 4 节点不存在
+    local name="$1" f
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || return 2
+    f=$(node_file "$name")
+    [[ -f "$f" ]] || return 4
+    printf '%s' "$f"
+    return 0
+}
+
+hy2_machine_shunt_outbound_add() {
+    local name="" tag="" typ="" addr="" port="" usr="" pwd=""
+    while (($#)); do
+        case "$1" in
+            --name|--tag|--type|--addr|--port|--user|--pass)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --name) name="$2" ;; --tag) tag="$2" ;; --type) typ="$2" ;;
+                    --addr) addr="$2" ;; --port) port="$2" ;;
+                    --user) usr="$2" ;; --pass) pwd="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    local f rc
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name' (只允许 a-z0-9_- , 1-24 位)" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+
+    shunt_outbound_add_core "$f" "$tag" "$typ" "$addr" "$port" "$usr" "$pwd"
+    rc=$?
+    case "$rc" in
+        0) hy2_machine_emit "{\"ok\":true,\"added\":true,\"name\":$(hy2_json_str "$name"),\"tag\":$(hy2_json_str "$tag"),\"type\":$(hy2_json_str "$typ"),\"addr\":$(hy2_json_str "$addr"),\"port\":$(hy2_json_str "$port"),\"has_user\":$(hy2_bool "$usr"),\"has_pass\":$(hy2_bool "$pwd"),\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2 ;;
+        4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-节点不存在}" 4 ;;
+        5) hy2_machine_err CONFLICT "${SHUNT_ERR:-出站名重复}" 5 ;;
+        1)
+            if [[ -z "${SHUNT_BAK_FILE:-}" ]]; then
+                hy2_machine_err BACKUP_FAILED "${SHUNT_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_shunt_rule_add() {
+    local name="" match="" value="" ob=""
+    while (($#)); do
+        case "$1" in
+            --name|--match|--value|--outbound)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --name) name="$2" ;; --match) match="$2" ;;
+                    --value) value="$2" ;; --outbound) ob="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    local f rc
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+
+    shunt_rule_add_core "$f" "$match" "$value" "$ob"
+    rc=$?
+    case "$rc" in
+        0)
+            local added idx
+            added=$(_shunt_result_field "$SHUNT_RESULT_JSON" added)
+            idx=$(_shunt_result_field "$SHUNT_RESULT_JSON" index)
+            hy2_machine_emit "{\"ok\":true,\"added\":$added,\"duplicate\":$([[ "$added" == "true" ]] && printf false || printf true),\"name\":$(hy2_json_str "$name"),\"rule\":$(hy2_json_str "$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"),\"match\":$(hy2_json_str "$match"),\"value\":$(hy2_json_str "$value"),\"outbound\":$(hy2_json_str "$ob"),\"index\":${idx:-0},\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2 ;;
+        4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-出站或节点不存在}" 4 ;;
+        1)
+            if [[ -z "${SHUNT_BAK_FILE:-}" ]]; then
+                hy2_machine_err BACKUP_FAILED "${SHUNT_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_shunt_rule_del() {
+    local name="" index="" value=""
+    while (($#)); do
+        case "$1" in
+            --name|--index|--value)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --name) name="$2" ;; --index) index="$2" ;; --value) value="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    if [[ -n "$index" && -n "$value" ]]; then
+        hy2_machine_err INVALID_ARGUMENT "--index 与 --value 只能二选一" 2; return 2
+    fi
+    local f rc
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+
+    shunt_rule_del_core "$f" "$index" "$value"
+    rc=$?
+    case "$rc" in
+        0)
+            hy2_machine_emit "{\"ok\":true,\"removed\":true,\"name\":$(hy2_json_str "$name"),\"rule\":$(hy2_json_str "$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"),\"index\":$(_shunt_result_field "$SHUNT_RESULT_JSON" index),\"remaining\":$(_shunt_result_field "$SHUNT_RESULT_JSON" remaining),\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2 ;;
+        4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-规则或节点不存在}" 4 ;;
+        1)
+            if [[ -z "${SHUNT_BAK_FILE:-}" ]]; then
+                hy2_machine_err BACKUP_FAILED "${SHUNT_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_shunt_apply() {
+    local name=""
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    local f rc unit
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+
+    shunt_apply_core "$f" "$name"
+    rc=$?
+    unit="${SHUNT_UNIT:-}"
+    case "$rc" in
+        0)
+            hy2_machine_emit "{\"ok\":true,\"applied\":true,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"unit\":$(hy2_json_str "$unit"),\"validated\":true,\"restarted\":true}" ;;
+        1)
+            local errs="[]"
+            [[ -n "${SHUNT_ERRORS:-}" ]] && errs=$(printf '%s\n' "$SHUNT_ERRORS" | hy2_json_list)
+            if [[ -n "${SHUNT_ERRORS:-}" ]]; then
+                printf '__HY2_JSON__{"ok":false,"code":"VALIDATION_FAILED","message":%s,"name":%s,"file":%s,"unit":%s,"validated":false,"restarted":false,"errors":%s}\n' \
+                    "$(hy2_json_str "配置校验失败, 未重启 ${unit}")" "$(hy2_json_str "$name")" \
+                    "$(hy2_json_str "$f")" "$(hy2_json_str "$unit")" "$errs"
+            else
+                printf '__HY2_JSON__{"ok":false,"code":"SYSTEMCTL_FAILED","message":%s,"name":%s,"file":%s,"unit":%s,"validated":true,"restarted":false,"errors":[]}\n' \
+                    "$(hy2_json_str "${SHUNT_ERR:-重启失败}")" "$(hy2_json_str "$name")" \
+                    "$(hy2_json_str "$f")" "$(hy2_json_str "$unit")"
+            fi ;;
+        *) hy2_machine_err INTERNAL "${SHUNT_ERR:-apply 失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_shunt_clear() {
+    local name="" guard=0
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            --yes-i-mean-it) guard=1; shift ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    # 清空是不可逆的破坏性操作: 机器入口自己也要护栏, 不依赖上层
+    (( guard == 1 )) || { hy2_machine_err INVALID_ARGUMENT "清空分流需要 --yes-i-mean-it" 2; return 2; }
+    local f rc
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+
+    shunt_clear_core "$f"
+    rc=$?
+    case "$rc" in
+        0)
+            hy2_machine_emit "{\"ok\":true,\"cleared\":true,\"name\":$(hy2_json_str "$name"),\"removed_acl\":$(_shunt_result_field "$SHUNT_RESULT_JSON" removed_acl),\"removed_outbounds\":$(_shunt_result_field "$SHUNT_RESULT_JSON" removed_outbounds),\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2 ;;
+        4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-节点不存在}" 4 ;;
+        1)
+            if [[ -z "${SHUNT_BAK_FILE:-}" ]]; then
+                hy2_machine_err BACKUP_FAILED "${SHUNT_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${SHUNT_ERR:-写入失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
 _hy2_machine_dispatch() {
     local sub="${1:-}"; (($#)) && shift
     case "$sub" in
         __node_create)     hy2_machine_node_create "$@" ;;
         __node_delete)     hy2_machine_node_delete "$@" ;;
         __config_validate) hy2_machine_config_validate "$@" ;;
+        __shunt_outbound_add) hy2_machine_shunt_outbound_add "$@" ;;
+        __shunt_rule_add)     hy2_machine_shunt_rule_add "$@" ;;
+        __shunt_rule_del)     hy2_machine_shunt_rule_del "$@" ;;
+        __shunt_apply)        hy2_machine_shunt_apply "$@" ;;
+        __shunt_clear)        hy2_machine_shunt_clear "$@" ;;
         *) hy2_machine_err INVALID_ARGUMENT "未知机器子命令: $sub" 2 ;;
     esac
 }
@@ -3805,7 +4640,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__config_validate) _machine="$1" ;;
+        __node_create|__node_delete|__config_validate|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

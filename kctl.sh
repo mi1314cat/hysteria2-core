@@ -33,6 +33,13 @@
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
 #   kctl.sh server relay list [--json]                  -> 中继配置结构 (只读, 非 root 可跑)
 #   kctl.sh server shunt show --name N [--json]         -> 该节点 ACL/outbounds 结构 (只读, 非 root 可跑)
+#   kctl.sh server shunt outbound add --name N --tag T --type socks5|http --addr H --port P
+#                                      [--user U] [--pass P] [--json]
+#   kctl.sh server shunt rule add --name N --match domain|keyword|ip|regexp \
+#                                      --value EXPR --outbound T [--json]     (重复=幂等)
+#   kctl.sh server shunt rule delete --name N (--index I | --value EXPR) [--json]
+#   kctl.sh server shunt apply --name N [--json]        -> validate_node_cfg 通过才重启该节点
+#   kctl.sh server shunt clear --name N --yes-i-mean-it [--json]
 #   kctl.sh client *                            -> UNSUPPORTED
 #
 # 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
@@ -124,6 +131,7 @@ _kctl_is_installed() {
   local b; b="$(_kctl_bin_path)"
   [[ -n "$b" ]] && return 0
   compgen -G "/etc/hysteria/*.yaml" >/dev/null 2>&1 && return 0
+  [[ -n "${HY2_ETC:-}" ]] && compgen -G "${HY2_ETC}/*.yaml" >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -216,9 +224,42 @@ cmds = {
         "reason": "加出站/加规则要交互输入代理地址与用户名密码，并需在写完后 systemctl restart 该节点才生效；"
                   "请在面板『服务端→5.分流管理』里做",
     },
+    # ---- 写: 分流 ACL + 出站 (全部复用面板 shunt_*_core, 唯一实现) ----
+    "server.shunt.outbound.add": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--tag", "--type", "--addr", "--port", "--user", "--pass"],
+        "root_required": True, "restarts_service": False,
+        "note": "复用面板 shunt_outbound_add_core（菜单与 kctl 同一实现）；写完不重启，"
+                "需另跑 server shunt apply 才生效；先备份到 /tmp/hy2-shunt-bak；"
+                "口令只回 has_user/has_pass，不回显明文",
+    },
+    "server.shunt.rule.add": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--match", "--value", "--outbound"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "note": "复用面板 shunt_rule_add_core；写 legacy inline 语法 出口(匹配器:值)；"
+                "--outbound 必须在节点 outbounds 里或为内建 direct/reject，否则 exit 4；"
+                "同一规则重复添加 → added:false + exit 0",
+    },
+    "server.shunt.rule.delete": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--index", "--value"],
+        "root_required": True, "restarts_service": False,
+        "note": "复用面板 shunt_rule_del_core；--index 与 --value 二选一；越界/找不到 → exit 4；"
+                "删掉最后一条规则时 acl 段整体移除（回到 direct）",
+    },
+    "server.shunt.apply": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "note": "复用面板 shunt_apply_core：validate_node_cfg 通过才 restart 该节点的 "
+                "hysteria-server@<name>（default → hysteria-server）；校验失败不重启并回 errors[]，exit 1",
+    },
     "server.shunt.clear": {
-        "supported": False, "isolated": False,
-        "reason": "清空会删除节点 yaml 的 acl+outbounds 并重启该节点（会短暂断流）；写+重启不在只读契约内",
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--yes-i-mean-it"], "root_required": True,
+        "restarts_service": False, "destructive": True,
+        "note": "复用面板 shunt_clear_core：删 acl + outbounds 两段（其余配置保留，默认回到 direct）；"
+                "必须带 --yes-i-mean-it，否则 exit 2；先备份到 /tmp/hy2-shunt-bak",
     },
     "service.start": ro, "service.stop": ro, "service.restart": ro,
     "client.list": ro, "client.import": ro, "client.remove": ro,
@@ -1043,6 +1084,175 @@ _kctl_cmd_config_validate() {
   _kctl_emit "$_HY2_PAYLOAD" "ok"     # data.ok = 配置是否合法; 命令本身成功即 exit 0
 }
 
+# ------------------------------------------------------------------ shunt 写命令
+# 分流写命令一律转交面板机器入口 (hy2-panel-b.sh __shunt_*)：
+#   配置生成 / 备份 / 校验 / 重启都只有面板那一份实现（shunt_*_core），
+#   kctl 只做参数校验 + 退出码映射 + 单行 JSON 包装。
+_kctl_shunt_machine() {  # $1=成功消息; 其余=机器入口参数
+  local okmsg="$1"; shift
+  _hy2_machine_call "$@"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7
+    return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code msg rc
+    code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "$okmsg"
+}
+
+_kctl_shunt_node_name_ok() {  # 与面板 sanitize_node_name 的合法集合一致
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]
+}
+
+_kctl_shunt_require_root_installed() {  # 写命令公共前置: root + 已安装
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  return 0
+}
+
+_kctl_cmd_shunt_outbound_add() {
+  local name="" tag="" typ="" addr="" port="" usr="" pwd=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --tag)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--tag 缺少取值" "null" 2; return 2; }; tag="$2"; shift 2 ;;
+      --type) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--type 缺少取值" "null" 2; return 2; }; typ="$2"; shift 2 ;;
+      --addr) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--addr 缺少取值" "null" 2; return 2; }; addr="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --user) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--user 缺少取值" "null" 2; return 2; }; usr="$2"; shift 2 ;;
+      --pass) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--pass 缺少取值" "null" 2; return 2; }; pwd="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  [[ -n "$tag" ]] || { _json_fail INVALID_ARGUMENT "缺少 --tag（出站名）" "null" 2; return 2; }
+  [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { _json_fail INVALID_ARGUMENT "出站名非法: '$tag'（只允许字母数字_- , 1-32 位）" "null" 2; return 2; }
+  if [[ "$tag" == "direct" || "$tag" == "reject" ]]; then
+    _json_fail INVALID_ARGUMENT "出站名 '$tag' 是内核保留字" "null" 2; return 2
+  fi
+  case "$typ" in
+    socks5|http) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --type（socks5|http）" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--type 只支持 socks5|http: '$typ'" "null" 2; return 2 ;;
+  esac
+  [[ -n "$addr" ]] || { _json_fail INVALID_ARGUMENT "缺少 --addr（代理主机名/IP）" "null" 2; return 2; }
+  if [[ "$addr" == *"://"* || "$addr" == *[[:space:]]* ]]; then
+    _json_fail INVALID_ARGUMENT "--addr 只写主机名/IP（不要协议前缀/空格；http 的 URL 由 user/pass 自动拼）: '$addr'" "null" 2
+    return 2
+  fi
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port'" "null" 2; return 2; }
+  (( 10#$port >= 1 && 10#$port <= 65535 )) || { _json_fail INVALID_ARGUMENT "--port 越界: $port（应为 1-65535）" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  local -a _hargs=(__shunt_outbound_add --name "$name" --tag "$tag" --type "$typ" --addr "$addr" --port "$port")
+  [[ -n "$usr" ]] && _hargs+=(--user "$usr")
+  [[ -n "$pwd" ]] && _hargs+=(--pass "$pwd")
+  _kctl_shunt_machine "added" "${_hargs[@]}"
+}
+
+_kctl_cmd_shunt_rule_add() {
+  local name="" match="" value="" ob=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)     [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --match)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--match 缺少取值" "null" 2; return 2; }; match="$2"; shift 2 ;;
+      --value)    [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--value 缺少取值" "null" 2; return 2; }; value="$2"; shift 2 ;;
+      --outbound) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--outbound 缺少取值" "null" 2; return 2; }; ob="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  case "$match" in
+    domain|keyword|ip|regexp) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --match（domain|keyword|ip|regexp）" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--match 只支持 domain|keyword|ip|regexp: '$match'" "null" 2; return 2 ;;
+  esac
+  [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（匹配表达式）" "null" 2; return 2; }
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { _json_fail INVALID_ARGUMENT "--value 不能含换行" "null" 2; return 2; }
+  [[ -n "$ob" ]] || { _json_fail INVALID_ARGUMENT "缺少 --outbound（出站名 / direct / reject）" "null" 2; return 2; }
+  [[ "$ob" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { _json_fail INVALID_ARGUMENT "出站名非法: '$ob'" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  _kctl_shunt_machine "added" __shunt_rule_add --name "$name" --match "$match" --value "$value" --outbound "$ob"
+}
+
+_kctl_cmd_shunt_rule_delete() {
+  local name="" index="" value="" has_index=0 has_value=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --index) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--index 缺少取值" "null" 2; return 2; }; index="$2"; has_index=1; shift 2 ;;
+      --value) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--value 缺少取值" "null" 2; return 2; }; value="$2"; has_value=1; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  (( has_index + has_value == 1 )) || { _json_fail INVALID_ARGUMENT "--index 与 --value 必须且只能给一个" "null" 2; return 2; }
+  if (( has_index )); then
+    [[ "$index" =~ ^[0-9]{1,6}$ ]] && (( 10#$index >= 1 )) \
+      || { _json_fail INVALID_ARGUMENT "--index 非法: '$index'（从 1 开始）" "null" 2; return 2; }
+  else
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "--value 不能为空" "null" 2; return 2; }
+  fi
+
+  _kctl_shunt_require_root_installed || return $?
+  local -a _hargs=(__shunt_rule_del --name "$name")
+  if (( has_index )); then _hargs+=(--index "$index"); else _hargs+=(--value "$value"); fi
+  _kctl_shunt_machine "removed" "${_hargs[@]}"
+}
+
+_kctl_cmd_shunt_apply() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  _kctl_shunt_machine "applied" __shunt_apply --name "$name"
+}
+
+_kctl_cmd_shunt_clear() {
+  local name="" guard=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --yes-i-mean-it) guard=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  # 清空不可逆: 必须显式带护栏参数
+  (( guard == 1 )) || { _json_fail INVALID_ARGUMENT "清空分流是不可逆操作, 必须带 --yes-i-mean-it" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  _kctl_shunt_machine "cleared" __shunt_clear --name "$name" --yes-i-mean-it
+}
+
 _kctl_server() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
@@ -1069,12 +1279,29 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (仅 list 只读; 增删/下发请在面板『客户端→9.中继管理』里做)" "null" 2 ;;
       esac ;;
-    shunt)   # 只读: 某节点的 ACL 规则 + outbounds 结构
+    shunt)   # 某节点的 ACL/outbounds: show 只读, 其余写命令转交面板 shunt_*_core
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
         show) _kctl_cmd_shunt_show "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (仅 show 只读; 增删规则请在面板『服务端→5.分流管理』里做)" "null" 2 ;;
+        outbound)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add) _kctl_cmd_shunt_outbound_add "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt outbound {add}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server shunt outbound $op2 (add)" "null" 2 ;;
+          esac ;;
+        rule)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add)           _kctl_cmd_shunt_rule_add "$@" ;;
+            delete|remove) _kctl_cmd_shunt_rule_delete "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt rule {add|delete}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server shunt rule $op2 (add|delete)" "null" 2 ;;
+          esac ;;
+        apply) _kctl_cmd_shunt_apply "$@" ;;
+        clear) _kctl_cmd_shunt_clear "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
     "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|node|config|relay|shunt}" "null" 2 ;;
     *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|node|config|relay|shunt)" "null" 2 ;;
@@ -1104,6 +1331,11 @@ main() {
     _HY2_INSTALL_DIR="$HY2_ROOT/root/catmi/hy2"
     _HY2_PANEL_LOCK="$HY2_ROOT/tmp/hy2-panel-machine.lock"
     mkdir -p "$HY2_ROOT/tmp" 2>/dev/null || true
+  elif [[ -n "${HY2_ETC:-}" ]]; then
+    # 与面板一致: HY2_ETC 本身也是可测试性挂钩 (伪根验证直接指到目录)
+    _HY2_ETC="$HY2_ETC"
+    _HY2_INSTALL_DIR="${INSTALL_DIR:-}"
+    _HY2_PANEL_LOCK="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
   fi
 
   set -u
@@ -1136,7 +1368,8 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|node create|node delete|config validate|relay list|shunt show} ..." >&2
+      echo "      kctl.sh server {nodes|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
       else

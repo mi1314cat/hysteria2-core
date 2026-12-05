@@ -52,7 +52,7 @@
 | 3.13 | `masquerade` 伪装反代 | ✅ 已实现 | 有人用浏览器打开你的域名，就把某个真网站原样反代给他看 | `hy2-panel-b.sh:979-984, 1412-1416, 3439-3450` |
 | 3.14 | **中转** `tcpForwarding`/`udpForwarding` | ✅ 已实现（客户端方向） | 本机开端口 → 经隧道 → 服务器网络里的某个地址 | `hy2-panel-b.sh:2694-2741, 2715-2739` |
 | 3.15 | `relay_*`（中继服务端/客户端/单元） | ✅ 已实现 | 中继的"配置文件 + 生成 + systemd 单元 + 启停"一整套 | `hy2-panel-b.sh:2629-2881` |
-| 3.16 | 分流 `acl` + `outbounds` | ✅ 已实现（只写 legacy inline 语法） | 按规则把流量分给 direct/reject/socks5/http 出站 | `hy2-panel-b.sh:2994-3194` |
+| 3.16 | 分流 `acl` + `outbounds` | ✅ 已实现（只写 legacy inline 语法） | 按规则把流量分给 direct/reject/socks5/http 出站 | `hy2-panel-b.sh:2994-3781` |
 | 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:1697, 1106-1134, 1466-1573` |
 | 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3216-3398` |
 | 3.19 | 日志注入与清理 | ✅ 已实现 | 把服务端日志落到文件并按天裁剪（`log.sh`/`unlog.sh`） | `log.sh:1-227, unlog.sh:1-177` |
@@ -63,7 +63,7 @@
 ## 2. 最值得先用的 3 个功能（给你的一句话建议）
 
 1. **先摸中继（§3.14）**——这是你问的那个"中转"。用一台能连服务器的客户端机器，就能把「服务器能看到、你本地看不到」的端口（比如服务器上的 `127.0.0.1:8080`、内网的 `10.0.0.6:6600`）搬到本地来用。入口在 **`2 客户端 → 9 中继管理`**，做完 5 步就能跑。
-2. **再摸分流（§3.16）**——想让"国内 IP 直连、Netflix 走另一个代理"就用它。入口在 **`1 服务端 → 5 分流管理`**。**注意它改完会重启该节点（断几秒），而且没有自动备份，先手工 `cp` 一份 yaml。**
+2. **再摸分流（§3.16）**——想让"国内 IP 直连、Netflix 走另一个代理"就用它。入口在 **`1 服务端 → 5 分流管理`**。**菜单里改完会重启该节点（断几秒）；菜单与 kctl 写操作都会先备份到 `/tmp/hy2-shunt-bak`，kctl 还能"先加规则、最后跑一次 apply"。**
 3. **端口跳跃（§3.2）**——如果你的端口经常被墙，这是最便宜的续命手段，装节点时顺手选上就行（**只能在交互菜单里开，kctl 建节点开不了**）。
 
 ---
@@ -317,11 +317,11 @@
   | 菜单项 | 做什么 | 代码 |
   |---|---|---|
   | 1 查看当前分流 | 打印出站列表 + 规则编号 | `shunt_show`，`3026-3052` |
-  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `3054-3105` |
-  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | 同上 |
-  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填 `出口(地址)` | `3106-3135` |
-  | 5 删规则 | 按编号删 | `3136-3158` |
-  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `3169-3183` |
+  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `shunt_add_outbound`，`3663-3701` |
+  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | `shunt_add_outbound`，`3663-3701` |
+  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填（匹配类型+表达式+出口） | `shunt_add_rule`，`3702-3745` |
+  | 5 删规则 | 按编号删 | `shunt_del_rule`，`3746-3758` |
+  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `shunt_clear`，`3770-3781` |
 - **写进去长什么样**：
 
   ```yaml
@@ -338,15 +338,26 @@
         password: yyy
   ```
 
-- **kctl（本次新增，只读）**：`kctl.sh server shunt show --name <节点> --json`，把 `acl`（`inline` 老语法 / `rules` 新语法 / `file` / `rulesFile` 都能读）和 `outbounds` 结构输出成 JSON，只报用户名密码"是否存在"，不回显明文。
+- **kctl（读 + 写）**：
+  - **只读**：`server shunt show --name <节点> --json`，把 `acl`（`inline` 老语法 / `rules` 新语法 / `file` / `rulesFile` 都能读）和 `outbounds` 结构输出成 JSON，只报用户名密码"是否存在"，不回显明文。
+  - **写**（5 条，全部转交面板同一份实现，kctl 自己**不生成**配置）：
+    | 命令 | 作用 | 关键契约 |
+    |---|---|---|
+    | `server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` | 加一条出站 | tag 重复 → `CONFLICT`/5；type/端口非法 → 2；写完**不重启**（`applied:false`） |
+    | `server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | 加一条 `T(match:EXPR)` 规则 | `--outbound` 不在 outbounds 里且不是内建 `direct`/`reject` → 4；同一条规则重复 → `added:false` + exit 0（幂等） |
+    | `server shunt rule delete --name N (--index I \| --value EXPR)` | 删一条规则 | 二选一；越界/找不到 → 4 |
+    | `server shunt apply --name N` | 让改动生效 | `validate_node_cfg` 通过才 `restart hysteria-server@N`（default → `hysteria-server`）；校验失败**不重启**、回 `errors[]`、exit 1 |
+    | `server shunt clear --name N --yes-i-mean-it` | 回到纯 direct | 必须带护栏参数（否则 exit 2），删 `acl`+`outbounds`，其余配置保留 |
+  - **写命令共同约定**：要 root（非 root → 6）；写前备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败就拒绝写**（fail-closed）；单行 JSON；口令只回 `has_user`/`has_pass`；写 yaml 用「临时文件 + 原子替换」，写前还用 `yaml.safe_load` 自检新内容。
+  - **唯一实现**：`hy2-panel-b.sh` 里 `shunt_backup_core`（`3065-3084`）、`_shunt_yaml_edit`（`3110-3496`）、`shunt_outbound_add_core`（`3497`）、`shunt_rule_add_core`（`3536`）、`shunt_rule_del_core`（`3577`）、`shunt_clear_core`（`3608`）、`shunt_apply_core`（`3639`）——菜单只读输入、kctl 机器入口只做参数解析，两边调的是同一批函数。
 - **风险（这块风险最高，请先备份）**：
-  1. **改完会自动重启该节点**（`shunt_apply`，`3159-3168`）= 断流几秒。
-  2. **没有自动备份**。删除节点有备份（`/tmp/hy2-node-del-bak`），分流编辑**没有**。改之前请 `cp /etc/hysteria/<节点>.yaml /root/<节点>.yaml.bak`。
+  1. **菜单里改完会自动重启该节点**（`shunt_apply` → `shunt_apply_core`，`3639-3662`）= 断流几秒；**kctl 的 outbound add / rule add / rule delete / clear 不自动重启**，要再跑 `server shunt apply`（或菜单里的"重启生效"）。这是为了让 PCC 能先攒一批改动再一次重启。
+  2. **有自动备份了**：所有分流写操作（菜单与 kctl）写前都把节点 yaml 复制到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败直接拒绝写**。注意 `/tmp` 重启就没，重要节点仍建议自己另存一份。
   3. **`validate_node_cfg` 不校验 ACL/出站语义**（它只查 YAML 语法、listen、证书、obfs、ECH、端口冲突，`1776-1849`）。所以"出站名字写错/规则语法错/geoip 数据库下载失败"这类问题**验证阶段发现不了**，重启时内核报错 → **节点直接起不来**。这是最容易把线上节点改挂的操作。
-  4. **加完出站一定要加规则**，否则所有流量都走第一个出站（面板有提示，`3101-3102`）。想把"剩下的直连"放最后，顺序不能反。
+  4. **加完出站一定要加规则**，否则所有流量都走第一个出站（面板有提示，`hy2-panel-b.sh:3697-3698`）。想把"剩下的直连"放最后，顺序不能反。
   5. **geoip/geosite 首次使用要联网下载** `.dat` 到工作目录；纯内网机器会失败。
-  6. **面板只写 legacy `inline` 语法**；新版 `acl.rules` 语法要手改（`kctl server shunt show` 能读出来，但面板改不了）。
-  7. **回滚**：菜单 `6 清空分流` 一键回直连；或还原备份 yaml 后 `systemctl restart hysteria-server@<节点>`。
+  6. **面板只写 legacy `inline` 语法**（kctl 的 `rule add` 也一样，`--match` 只给 `domain|keyword|ip|regexp` 四个，`suffix`/`geoip`/`geosite`/`all` 仍在菜单里）；新版 `acl.rules` 语法要手改（`kctl server shunt show` 能读出来，但写不了）。index 编号按 inline 规则计，与 `shunt show` 列出的顺序一致。
+  7. **回滚**：菜单 `6 清空分流` / `kctl server shunt clear --yes-i-mean-it` 一键回直连；或从 `/tmp/hy2-shunt-bak/` 取备份覆盖回去再 `systemctl restart hysteria-server@<节点>`。
   8. `http` 出站**不支持 UDP**，UDP 流量会被拒绝（官方限制）。
 
 ### 3.17 多节点（`hysteria-server@<名>`）
@@ -415,9 +426,19 @@
   | `kctl.sh server node delete/remove` | **写** | **是** | 删节点；幂等；先备份到 `/tmp/hy2-node-del-bak`；`default` 拒绝 |
   | `kctl.sh server config validate --name` | 读 | **是**（要读私钥权限） | 包装 `validate_node_cfg`，返回 `{ok, errors[]}` |
   | `kctl.sh server relay list [--json]` | 读 | **否** | 🆕 中继四个产物的结构化状态 |
-  | `kctl.sh server shunt show --name N [--json]` | 读 | **否** | 🆕 某节点的 ACL + outbounds 结构 |
+  | `kctl.sh server shunt show --name N [--json]` | 读 | **否** | 某节点的 ACL + outbounds 结构 |
+  | `kctl.sh server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` | **写** | **是** | 🆕 加出站；tag 重复→5；写完不重启（`applied:false`） |
+  | `kctl.sh server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | **写** | **是** | 🆕 加 `T(match:EXPR)` 规则；outbound 不存在→4；重复→幂等 0 |
+  | `kctl.sh server shunt rule delete --name N (--index I \| --value EXPR)` | **写** | **是** | 🆕 删规则；越界/找不到→4 |
+  | `kctl.sh server shunt apply --name N` | **写** | **是** | 🆕 校验通过才重启该节点；校验失败不重启、回 `errors[]`、exit 1 |
+  | `kctl.sh server shunt clear --name N --yes-i-mean-it` | **写** | **是** | 🆕 清空 ACL+出站；缺护栏参数→2 |
   | `kctl.sh client *` | — | — | ❌ `UNSUPPORTED`（exit 3） |
   | `kctl.sh service start\|stop\|restart` | — | — | ❌ `UNSUPPORTED`（exit 3） |
+- **分流写命令（本次新增 5 条）的共同点**：
+  - 走**机器入口** `hy2-panel-b.sh __shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear`，落到面板的 `shunt_*_core`（与菜单同一实现，kctl 里没有第二份配置生成代码）。
+  - 写前备份 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败就拒绝写**；写 yaml 是「临时文件 + `os.replace`」原子替换，且写前用 `yaml.safe_load` 自检（原文件本来合法才做这个检查）。
+  - 返回 `data.applied:false`（除 `apply` 外都不重启）；`has_user`/`has_pass` 只报存在性，**不回显口令**；`http` 出站的 URL 由 `--user/--pass` 按 RFC3986 转义后拼成。
+  - **唯一实现证据**（行号见 §3.16）：`shunt_backup_core` / `_shunt_yaml_edit` / `shunt_outbound_add_core` / `shunt_rule_add_core` / `shunt_rule_del_core` / `shunt_clear_core` / `shunt_apply_core`。kctl 侧只有 `_kctl_shunt_machine`（`1091-1118`）+ 5 个参数解析函数（`1129-1255`）。
 - **本次新增的两条只读命令**（§3.14 / §3.16 已讲用途）：
   - `server relay list`：输出 `relay.mappings[]`（含 `index`=面板编号、`line`=物理行号、`proto/listen/remote`）、`server`（`addr`/`auth_set`/`sni`/`source`）、`client_config`（`tcp_forwarding`/`udp_forwarding` 计数）、`service`（单元文件是否存在 + active/enabled）、以及 `ready`（映射非空且服务端信息齐全）。
   - `server shunt show --name`：输出 `mode`（`direct`/`acl`/`outbounds`/`acl+outbounds`）、`acl.rules[]`（inline）/`acl.rule_objects[]`（新语法）/`acl.file`/`acl.rules_file`、`outbounds.items[]`（`name/type/addr/url`）+ `default`（第一项）。
@@ -438,12 +459,13 @@
 | **在线连接数 / 实时流量查看** | ❌ 不存在 | 没有采集，只有 `journalctl` 日志。 |
 | **订阅链接 / 机场式节点下发** | ❌ 不存在 | 只有"导出 client.yaml + 分享链接"到 `nodes/<名>/`，要自己拷。kctl 里 `isolated` 恒为 `false` 也是这个原因。 |
 | **ACME 自动申请/续期证书** | ❌ 不存在 | `scan_certs` 只会**扫描**已有证书（`/etc/letsencrypt`、`/root/.acme.sh` 等，`hy2-panel-b.sh:290-390`），不申请。 |
-| **HY2 原生出站（链式套娃）** | ❌ 不存在 | 分流出站只有 `direct`/`socks5`/`http`（`hy2-panel-b.sh:2993`）。要套 HY2 就在下游跑一个 hysteria client，拿它的 socks5 当出站。 |
+| **HY2 原生出站（链式套娃）** | ❌ 不存在 | 分流出站只有 `direct`/`socks5`/`http`（`hy2-panel-b.sh:2993`、`shunt_outbound_add_core` `3497`）。要套 HY2 就在下游跑一个 hysteria client，拿它的 socks5 当出站。 |
 | **TUN 模式** | ❌ 不存在 | `grep -i tun:` 全仓无。面板只有 socks5 + http 入站。 |
 | **Realm（NAT 打洞）** | ❌ 不存在 | 全仓无 `realm`。 |
 | **服务端 HTTP/3 之外的入站协议** | ❌ 不存在 | 单协议：只有 `hysteria2`（`kctl.sh` 里 `protocol` 字段恒为 `hysteria2`）。 |
 | **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:806-815`），所以"更新面板"= 改仓库文件。 |
-| **中继/分流的自动备份与回滚** | ❌ 不存在 | 只有删节点有 `/tmp` 备份。 |
+| **中继的自动备份与回滚** | ❌ 不存在 | 中继仍只有手改 `relay.conf`；**分流已补上**自动备份（见上一条）。 |
+| **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:3497-3781`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；`apply` 校验不过不重启。**未在真机 systemd 上验证重启行为**（伪根 + 桩 systemctl 验证）。 |
 
 ---
 
@@ -452,7 +474,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | `congestion.profile` 字段名错 | ✅ **已修** | 内核认 `bbrProfile`，旧代码写 `profile`，被 viper **静默忽略** → 选项等于没生效。证据：`app/cmd/server.go: malformed mapstructure:"bbrProfile"`、`normalizeBBRProfile` 只接受 standard/conservative/aggressive。修正点 `hy2-panel-b.sh:753, 788`。**注意：老节点 yaml 里已有的 `profile:` 仍然无效，要手工改。** |
-| 分流规则校验时的 shell 注入面 | ✅ **已修** | 旧代码把规则**内插进** `python3 -c "..."` 的双引号里，规则中含反引号/`$()` 会被 root shell 执行（已用 `/bin/echo` 实证）。现改为通过 argv 传参（`hy2-panel-b.sh:3119-3121`），校验结果不变、注入面消失。 |
+| 分流规则校验时的 shell 注入面 | ✅ **已修** | 旧代码把规则**内插进** `python3 -c "..."` 的双引号里，规则中含反引号/`$()` 会被 root shell 执行（已用 `/bin/echo` 实证）。现改为通过 argv 传参（重构后规则拼接集中在 `shunt_rule_add_core`，`hy2-panel-b.sh:3536-3576`；`_shunt_yaml_edit` 全程 argv 传值，规则文本不拼进 `python3 -c` 源码），校验结果不变、注入面消失。 |
 | 无用函数 `cc_client_module`（旧客户端菜单） | ✅ **已删** | 全仓仅定义、零调用（`grep -rn` 只剩定义行）；已被 `client_dashboard`/`cli_node_menu` 取代。 |
 | `node_add` 里一句空 `if ... then :; fi` | ✅ **已删** | 无任何副作用，纯死代码。 |
 | `validate_node_cfg` 的 `local sp_v ep_v` 笔误 | ✅ **已修** | 变量名写错导致 `sp`/`ep` 泄漏成全局；已改 `local sp ep`（`hy2-panel-b.sh:1794`）。 |
@@ -548,6 +570,11 @@ kctl server node delete
 kctl server config validate
 kctl server relay list
 kctl server shunt show
+kctl server shunt outbound add
+kctl server shunt rule add
+kctl server shunt rule delete
+kctl server shunt apply
+kctl server shunt clear
 VERIFY -->
 
 ---

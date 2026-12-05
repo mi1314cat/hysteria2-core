@@ -56,12 +56,26 @@ bash kctl.sh server config validate --name n1 --json
 # 中继 / 分流（只读，非 root 可跑；不回显密码，只给 auth_set / has_password 这类布尔）
 bash kctl.sh server relay list --json                  # relay.conf / relay-server.conf / client-relay.yaml / 单元状态
 bash kctl.sh server shunt show --name n1 --json         # 该节点 acl(inline/rules/file) + outbounds 结构
+
+# 分流写入（需要 root；全部复用面板 shunt_*_core，与菜单是同一份实现）
+bash kctl.sh server shunt outbound add --name n1 --tag socks01 --type socks5 \
+     --addr 127.0.0.1 --port 33934 [--user U --pass P] --json   # 写完不重启，applied:false
+bash kctl.sh server shunt outbound add --name n1 --tag web01 --type http \
+     --addr 10.0.0.9 --port 8080 [--user U --pass P] --json
+bash kctl.sh server shunt rule add --name n1 --match domain|keyword|ip|regexp \
+     --value netflix.example.com --outbound socks01 --json     # 重复规则幂等：added:false + exit 0
+bash kctl.sh server shunt rule delete --name n1 (--index 2 | --value 'domain:a.example.com') --json
+bash kctl.sh server shunt apply --name n1 --json               # validate_node_cfg 通过才 restart 该节点
+bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+outbounds（缺护栏参数 exit 2）
 ```
 
-写命令（create / delete / validate）**需要 root**，非 root 返回 `exit 6`；客户端与
+写命令（create / delete / validate / shunt 写）**需要 root**，非 root 返回 `exit 6`；客户端与
 服务启停仍为 `UNSUPPORTED`。`capabilities` 里会给出 `entrypoints`、每条能力的
-`supported` 与 `isolated:false`（HY2 没有来源概念）。中继/分流的**写**操作要交互确认
-代理地址或重启节点，仍只在面板菜单里做，`capabilities` 中如实标 `supported:false` 并给出 `reason`。
+`supported` 与 `isolated:false`（HY2 没有来源概念）。分流写命令（`server.shunt.outbound.add` /
+`rule.add` / `rule.delete` / `apply` / `clear`）在 `capabilities` 中如实标 `supported:true`；
+**写前一律备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，备份失败就拒绝写**；口令只回
+`has_user`/`has_pass`。中继的写操作仍需交互确认，仍只在面板菜单里做，`capabilities` 中标
+`supported:false` 并给出 `reason`。
 
 > 每个功能到底有没有实现、怎么用、有什么坑：见 **[`docs/FEATURES.zh.md`](docs/FEATURES.zh.md)**
 > （逐项标注 `文件:行号`，可用 `bash docs/check-features.sh` 自校验）。
