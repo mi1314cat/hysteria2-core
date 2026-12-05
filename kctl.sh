@@ -31,6 +31,8 @@
 #   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
 #   kctl.sh server node remove --name N [--json]        （delete 的别名）
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
+#   kctl.sh server relay list [--json]                  -> 中继配置结构 (只读, 非 root 可跑)
+#   kctl.sh server shunt show --name N [--json]         -> 该节点 ACL/outbounds 结构 (只读, 非 root 可跑)
 #   kctl.sh client *                            -> UNSUPPORTED
 #
 # 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
@@ -180,6 +182,43 @@ cmds = {
     "server.config.validate": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "note": "包装 validate_node_cfg，返回 {ok, errors[]}",
+    },
+    # ---- 只读: 中继（tcpForwarding/udpForwarding）----
+    "server.relay.list": {
+        "supported": True, "since": 3, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "汇总 relay.conf / relay-server.conf / client-relay.yaml / "
+                "hysteria-relayclient.service 的状态；认证密码只回 auth_set，不回显明文",
+    },
+    "server.relay.add": {
+        "supported": False, "isolated": False,
+        "reason": "写 relay.conf 需要人工确认『远端地址』是否指向服务端网络内可达目标，"
+                  "且中继属于客户端机器而非本机服务端；请在面板『客户端→9.中继管理』里做",
+    },
+    "server.relay.remove": {
+        "supported": False, "isolated": False,
+        "reason": "删除映射用 sed 按行号改动 relay.conf，需交互确认删哪一条；只读场景请用 server relay list",
+    },
+    "server.relay.apply": {
+        "supported": False, "isolated": False,
+        "reason": "下发会在 /etc/systemd/system 写 hysteria-relayclient.service 并重启服务（会断现有中继流量），"
+                  "本 CLI 的只读契约不接管服务控制；请在面板里做",
+    },
+    # ---- 只读: 某节点的 ACL 分流 ----
+    "server.shunt.show": {
+        "supported": True, "since": 3, "isolated": False, "isolation": iso,
+        "options": ["--name"], "readonly": True, "root_required": False,
+        "note": "读 /etc/hysteria/<name>.yaml 的 acl(inline/rules/file) 与 outbounds 结构；"
+                "只回 username/password 是否存在，不回显明文",
+    },
+    "server.shunt.add": {
+        "supported": False, "isolated": False,
+        "reason": "加出站/加规则要交互输入代理地址与用户名密码，并需在写完后 systemctl restart 该节点才生效；"
+                  "请在面板『服务端→5.分流管理』里做",
+    },
+    "server.shunt.clear": {
+        "supported": False, "isolated": False,
+        "reason": "清空会删除节点 yaml 的 acl+outbounds 并重启该节点（会短暂断流）；写+重启不在只读契约内",
     },
     "service.start": ro, "service.stop": ro, "service.restart": ro,
     "client.list": ro, "client.import": ro, "client.remove": ro,
@@ -441,6 +480,372 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ relay (只读)
+# 中继 = Hysteria **客户端**的 tcpForwarding / udpForwarding：在客户端机器监听本地端口，
+# 经隧道转发到服务器网络里的目标地址。面板把它做成"客户端→9.中继管理"，
+# 产物散在 4 个地方（relay.conf / relay-server.conf / client-relay.yaml / systemd 单元），
+# 本命令只把这些文件的状态汇总成一份 JSON，不写、不重启、不回显认证密码。
+_kctl_install_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    printf '%s/root/catmi/hy2' "$HY2_ROOT"
+  else
+    printf '%s' "${INSTALL_DIR:-/root/catmi/hy2}"
+  fi
+}
+
+_kctl_unit_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    printf '%s/etc/systemd/system' "$HY2_ROOT"
+  else
+    printf '/etc/systemd/system'
+  fi
+}
+
+_kctl_cmd_relay_list() {
+  local install etc unitd
+  install="$(_kctl_install_dir)"
+  etc="$(_kctl_etc_dir)"
+  unitd="$(_kctl_unit_dir)"
+  _kctl_emit "$(python3 - "$install" "$etc" "$unitd" <<'PY'
+import json, os, re, subprocess, sys
+
+install_dir, etc_dir, unit_dir = sys.argv[1:4]
+UNIT = "hysteria-relayclient.service"
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+def run(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip(), r.returncode
+    except Exception:
+        return "", 1
+
+# ---- relay.conf: 每行 "<proto> <listen> <remote>"（面板 relay_add 写入）----
+conf = os.path.join(install_dir, "relay.conf")
+mappings = []
+if os.path.isfile(conf):
+    for physical, raw in enumerate(read(conf).splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        item = {
+            "index": len(mappings) + 1,   # 面板 relay_list 的编号（按非空行计数）
+            "line": physical,             # 物理行号（面板 relay_del 用 sed "<n>d" 删的就是这个）
+            "proto": parts[0].lower() if parts else "",
+            "raw": s,
+        }
+        if len(parts) >= 3:
+            item["listen"], item["remote"] = parts[1], parts[2]
+        else:
+            item["malformed"] = True       # 少于 3 段: 面板会静默跳过, 这里标出来
+        mappings.append(item)
+
+# ---- relay-server.conf: RS_ADDR / RS_AUTH / RS_SNI（只报是否已设, 不回显值）----
+srv_conf = os.path.join(install_dir, "relay-server.conf")
+srv = {"file": srv_conf, "present": os.path.isfile(srv_conf),
+       "source": "relay-server.conf", "addr": "", "auth_set": False, "sni": ""}
+if srv["present"]:
+    for raw in read(srv_conf).splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k == "RS_ADDR":
+            srv["addr"] = v
+        elif k == "RS_AUTH":
+            srv["auth_set"] = bool(v)
+        elif k == "RS_SNI":
+            srv["sni"] = v
+else:
+    # 与面板 relay_server_info 一致的回退: 本机客户端 config.yaml + 服务端 default 节点
+    srv["source"] = "local_default"
+    for raw in read(os.path.join(install_dir, "config.yaml")).splitlines():
+        if raw.startswith("server:"):
+            srv["addr"] = raw.split(":", 1)[1].strip()
+            break
+    cfg = read(os.path.join(etc_dir, "config.yaml"))
+    port = ""
+    for raw in cfg.splitlines():
+        if raw.strip().startswith("listen:"):
+            m = re.search(r"(\d+)", raw.split(":", 1)[1])
+            port = m.group(1) if m else ""
+            break
+    if port and not srv["addr"]:
+        srv["addr"] = "127.0.0.1:" + port
+    m = re.search(r"url:\s*https://([^/\s]+)", cfg)
+    if m:
+        srv["sni"] = m.group(1)
+    for raw in cfg.splitlines():
+        if raw.startswith("  password:"):
+            srv["auth_set"] = bool(raw.split(":", 1)[1].strip())
+            break
+
+# ---- client-relay.yaml: 实际喂给原生客户端的配置 ----
+client_relay = os.path.join(install_dir, "client-relay.yaml")
+cr = {"file": client_relay, "present": os.path.isfile(client_relay),
+      "tcp_forwarding": 0, "udp_forwarding": 0, "has_socks5": False}
+text = read(client_relay)
+if cr["present"]:
+    section = ""
+    for raw in text.splitlines():
+        if re.match(r"^[A-Za-z]", raw):
+            section = raw.split(":", 1)[0].strip()
+            continue
+        s = raw.strip()
+        if s.startswith("- listen:"):
+            if section == "tcpForwarding":
+                cr["tcp_forwarding"] += 1
+            elif section == "udpForwarding":
+                cr["udp_forwarding"] += 1
+    cr["has_socks5"] = bool(re.search(r"(?m)^socks5:", text))
+
+# ---- systemd 单元（只读查询）----
+unit_path = os.path.join(unit_dir, UNIT)
+active, rc1 = run(["systemctl", "is-active", UNIT])
+enabled, rc2 = run(["systemctl", "is-enabled", UNIT])
+service = {
+    "unit": UNIT,
+    "unit_file": unit_path,
+    "unit_file_present": os.path.isfile(unit_path),
+    "active": active or "unknown",
+    "enabled": enabled or "unknown",
+}
+
+data = {
+    "install_dir": install_dir,
+    "relay": {"conf_file": conf, "present": os.path.isfile(conf),
+              "count": len(mappings), "mappings": mappings},
+    "server": srv,
+    "client_config": cr,
+    "service": service,
+    "ready": bool(mappings) and bool(srv["addr"]) and srv["auth_set"],
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ shunt (只读)
+# 分流 = 服务端 yaml 里的 acl(+ outbounds)。面板"服务端→5.分流管理"按节点编辑，
+# 这里只把某个节点当前的 ACL/出站结构读出来给 PCC 展示；不写、不重启。
+_kctl_node_yaml() {  # $1=节点名 → 节点 yaml 路径（与面板 node_file 一致: default → config.yaml）
+  local etc; etc="$(_kctl_etc_dir)"
+  if [[ "$1" == "default" ]]; then printf '%s/config.yaml' "$etc"; else printf '%s/%s.yaml' "$etc" "$1"; fi
+}
+
+_kctl_cmd_shunt_show() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+
+  local f; f="$(_kctl_node_yaml "$name")"
+  if [[ ! -f "$f" ]]; then
+    _json_fail NOT_FOUND "节点不存在: $f" "null" 4; return 4
+  fi
+  _kctl_emit "$(python3 - "$f" "$name" <<'PY'
+import json, re, sys
+
+path, name = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+except Exception as e:
+    print(json.dumps({"name": name, "file": path, "unreadable": str(e)}, ensure_ascii=False))
+    raise SystemExit(0)
+
+def indent_of(s):
+    return len(s) - len(s.lstrip(" "))
+
+def redact_url(u):
+    """http 出站把账号密码写在 url 里 (http://user:pass@host:port)，JSON 里必须脱敏。"""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*://)([^/@]+)@(.*)$", u)
+    if not m:
+        return u, False, False
+    userinfo = m.group(2)
+    return m.group(1) + "***@" + m.group(3), bool(userinfo), ":" in userinfo
+
+def block(start, base_indent):
+    """返回 (结束行号, 子行列表)；子行保留原样。"""
+    out = []
+    i = start + 1
+    while i < len(lines):
+        s = lines[i]
+        if not s.strip():
+            out.append(s)
+            i += 1
+            continue
+        if indent_of(s) <= base_indent:
+            break
+        out.append(s)
+        i += 1
+    return i, out
+
+listen = ""
+for s in lines:
+    if s.startswith("listen:"):
+        listen = s.split(":", 1)[1].strip().strip('"').strip("'")
+        break
+
+# ---------------- ACL ----------------
+acl = {"present": False, "syntax": "none", "count": 0, "rules": [],
+       "file": "", "rules_file": ""}
+for idx, s in enumerate(lines):
+    if s.rstrip() != "acl:":
+        continue
+    acl["present"] = True
+    _, body = block(idx, 0)
+    key = ""
+    for raw in body:
+        st = raw.strip()
+        if not st:
+            continue
+        ind = indent_of(raw)
+        if ind <= 2 and st.endswith(":"):
+            key = st[:-1].strip()
+            if key in ("inline", "rules"):
+                acl["syntax"] = "inline" if key == "inline" else "rules"
+            continue
+        if ind <= 2 and ":" in st:
+            k, v = st.split(":", 1)
+            k = k.strip(); v = v.strip().strip('"').strip("'")
+            if k == "file":
+                acl["file"] = v
+                if acl["syntax"] == "none":
+                    acl["syntax"] = "file"
+            elif k == "rulesFile":
+                acl["rules_file"] = v
+                if acl["syntax"] == "none":
+                    acl["syntax"] = "rulesFile"
+            key = ""
+            continue
+        if st.startswith("- "):
+            val = st[2:].strip()
+            if key == "rules":
+                item = {}
+                k2, _, v2 = val.partition(":")
+                if k2.strip() in ("outbound", "match", "hijack", "sniff"):
+                    item[k2.strip()] = v2.strip()
+            else:
+                acl["rules"].append(val)
+    break
+
+if acl["syntax"] == "rules":
+    # 新版 acl.rules 是 "列表项为 map" 的写法, 逐项收 {outbound, match, ...}
+    acl["rule_objects"] = []
+    for idx, s in enumerate(lines):
+        if s.rstrip() != "acl:":
+            continue
+        _, body = block(idx, 0)
+        cur = None
+        key = ""
+        for raw in body:
+            st = raw.strip()
+            ind = indent_of(raw)
+            if ind <= 2 and st.endswith(":"):
+                key = st[:-1].strip()
+                continue
+            if key == "rules" and st.startswith("- "):
+                cur = {}
+                acl["rule_objects"].append(cur)
+                k2, _, v2 = st[2:].partition(":")
+                if k2.strip():
+                    cur[k2.strip()] = v2.strip()
+                continue
+            if key == "rules" and cur is not None and ":" in st:
+                k2, v2 = st.split(":", 1)
+                cur[k2.strip()] = v2.strip()
+        break
+    acl["count"] = len(acl["rule_objects"])
+else:
+    acl["count"] = len(acl["rules"])
+
+# ---------------- outbounds ----------------
+ob = {"present": False, "count": 0, "default": "", "items": []}
+for idx, s in enumerate(lines):
+    if s.rstrip() != "outbounds:":
+        continue
+    ob["present"] = True
+    _, body = block(idx, 0)
+    cur = None
+    sect = ""
+    for raw in body:
+        st = raw.strip()
+        if not st:
+            continue
+        if st.startswith("- name:") or st.startswith("-  name:"):
+            cur = {"name": st.split(":", 1)[1].strip().strip('"').strip("'"),
+                   "type": "", "addr": "", "url": "",
+                   "has_username": False, "has_password": False}
+            ob["items"].append(cur)
+            sect = ""
+            continue
+        if cur is None:
+            continue
+        if st.endswith(":") and indent_of(raw) <= 4:
+            sect = st[:-1].strip()
+            continue
+        if ":" in st:
+            k, v = st.split(":", 1)
+            k = k.strip(); v = v.strip().strip('"').strip("'")
+            if k == "name":
+                cur["name"] = v
+            elif k == "type":
+                cur["type"] = v
+            elif k == "addr" and not cur["addr"]:
+                cur["addr"] = v
+            elif k == "url" and not cur["url"]:
+                safe, u_has_user, u_has_pass = redact_url(v)
+                cur["url"] = safe
+                cur["has_username"] = cur["has_username"] or u_has_user
+                cur["has_password"] = cur["has_password"] or u_has_pass
+            elif k == "username":
+                cur["has_username"] = bool(v)
+            elif k == "password":
+                cur["has_password"] = bool(v)   # 只报是否存在, 不回显密码
+    break
+ob["count"] = len(ob["items"])
+if ob["items"]:
+    ob["default"] = ob["items"][0].get("name", "")
+
+if acl["present"] and ob["present"]:
+    mode = "acl+outbounds"
+elif acl["present"]:
+    mode = "acl"
+elif ob["present"]:
+    mode = "outbounds"
+else:
+    mode = "direct"
+
+print(json.dumps({
+    "name": name,
+    "file": path,
+    "listen": listen,
+    "mode": mode,                       # direct = 没有 ACL/出站, 全走直连
+    "shunted": bool(acl["present"] or ob["present"]),
+    "acl": acl,
+    "outbounds": ob,
+    # 出站不参与命中判定时, Hysteria 只走 outbounds 第一项; 有 ACL 时未命中规则也是第一项
+    "note": "ACL 规则自上而下命中第一条; 都不命中时走 outbounds 第一项(default)",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
 _kctl_require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     _json_fail PERMISSION "该命令需要 root 权限（HY2 节点写在 /etc/hysteria）" "null" 6
@@ -657,8 +1062,22 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server config {validate}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server config $op (validate)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|node|config}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|node|config)" "null" 2 ;;
+    relay)   # 只读: 中继（客户端 tcpForwarding/udpForwarding）配置结构
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        list) _kctl_cmd_relay_list "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (仅 list 只读; 增删/下发请在面板『客户端→9.中继管理』里做)" "null" 2 ;;
+      esac ;;
+    shunt)   # 只读: 某节点的 ACL 规则 + outbounds 结构
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        show) _kctl_cmd_shunt_show "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (仅 show 只读; 增删规则请在面板『服务端→5.分流管理』里做)" "null" 2 ;;
+      esac ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|node|config|relay|shunt)" "null" 2 ;;
   esac
 }
 
@@ -717,7 +1136,7 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|node create|node delete|config validate} ..." >&2
+      echo "      kctl.sh server {nodes|node create|node delete|config validate|relay list|shunt show} ..." >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
       else

@@ -748,7 +748,9 @@ cli_traffic_block() { # 生成 client yaml 增量块 (bandwidth/congestion/quic.
     fi
     if [[ "$CLI_CONGESTION" != "default" ]]; then
         out+=$'\n\ncongestion:\n  type: '"$CLI_CONGESTION"
-        [[ -n "$CLI_BBR_PROFILE" && "$CLI_CONGESTION" == "bbr" ]] && out+=$'\n  profile: '"$CLI_BBR_PROFILE"
+        # 内核字段名是 bbrProfile（app/cmd/client.go: mapstructure:"bbrProfile"）。
+        # 历史写法 `profile:` 会被 viper 静默忽略 → 选"稳妥/激进"实际一直等于 standard。
+        [[ -n "$CLI_BBR_PROFILE" && "$CLI_CONGESTION" == "bbr" ]] && out+=$'\n  bbrProfile: '"$CLI_BBR_PROFILE"
     fi
     if [[ "$CHROME_PARROT_ON" != "true" ]]; then
         out+=$'\n\nquic:\n  disableChromeParrot: true'
@@ -783,7 +785,7 @@ srv_cc_block() {
         out+="congestion:
   type: ${SRV_CONGESTION}"
         [[ "$SRV_CONGESTION" == "bbr" && -n "$SRV_BBR_PROFILE" ]] && out+='
-  profile: '"${SRV_BBR_PROFILE}"
+  bbrProfile: '"${SRV_BBR_PROFILE}"
     fi
     printf "%s" "$out"
 }
@@ -1375,7 +1377,6 @@ node_add() {
     # —— 拥塞控制 / bandwidth / chrome parrot (v2.8.0+ 语义, 内核实测 v2.12.3) ——
     echo ""
     ask_srv_congestion
-    if [[ "$ECH_ENABLED" == "true" || "$SRV_CONGESTION" != "default" || -n "$SRV_BW_UP" ]]; then :; fi
     if [[ -n "$SRV_BW_UP" && "$SRV_CONGESTION" == "bbr" ]]; then
         print_info "注意: 服务端同时设置 bandwidth 与 congestion: BBR (bandwidth 将仅作为客户端提示对端协商参照, 服务端发送被 congestion 接管)"
     fi
@@ -1789,7 +1790,9 @@ validate_node_cfg() {
     [[ -z "$listen" ]] && { echo "listen 字段缺失/为空"; errs=$((errs+1)); }
     local clean=$(echo "$listen" | sed 's/[" ]//g; s/^[^0-9]*//')
     [[ -n "$clean" && "$clean" =~ ^[0-9]+(-[0-9]+$)?$ ]] || { echo "listen 格式非法: $listen"; errs=$((errs+1)); }
-    { local sp_v ep_v; sp="${clean%%-*}"; [[ "$clean" =~ - ]] && ep="${clean##*-}" || ep="$sp" ; } 2>/dev/null
+    # 起止端口：必须 local（旧写法的 local 变量名是 sp_v/ep_v 的笔误，sp/ep 实际泄漏成全局）
+    local sp ep
+    sp="${clean%%-*}"; [[ "$clean" =~ - ]] && ep="${clean##*-}" || ep="$sp"
     sp="${sp:-0}"; ep="${ep:-0}"
     if [[ -n "$clean" ]]; then
         (( sp >= 1 && sp <= 65535 && ep >= 1 && ep <= 65535 && sp <= ep )) || { echo "listen 端口越界 (应为 1-65535 或 起点-终点): ${listen:0:60}"; errs=$((errs+1)); }
@@ -2128,7 +2131,7 @@ PYEOF
 cc_traffic_tune() {
     [[ -f "${CLIENT_DIR}/current.yaml" ]] || { print_error "尚未设置当前节点 (菜单 4)"; return 1; }
     echo "当前节点流量设置摘要:"
-    grep -E "^\s*(bandwidth|  up:|  down:|congestion|  type:|  profile:|disableChromeParrot|quic:)" "${CLIENT_DIR}/current.yaml" 2>/dev/null | head -10
+    grep -E "^\s*(bandwidth|  up:|  down:|congestion|  type:|  (bbr)?[Pp]rofile:|disableChromeParrot|quic:)" "${CLIENT_DIR}/current.yaml" 2>/dev/null | head -10
     local cur="${CLIENT_DIR}/current.yaml"
     local matched=""
     if [[ -f "$cur" ]]; then
@@ -2467,57 +2470,6 @@ cc_find_free() {
     return 1   # 100 内无空闲
 }
 
-cc_client_module() {
-    ensure_client_dirs
-    while true; do        # 当前节点名称: 与 nodes/*.yaml 内容比对得出 (basename current.yaml 恒为字面量, 无信息量)
-        local cn="未设置"
-        if [[ -f "$CLIENT_DIR/current.yaml" ]]; then
-            local ch yl; ch=$(md5sum "$CLIENT_DIR/current.yaml" &>/dev/null; true)
-            ch=$(md5sum "$CLIENT_DIR/current.yaml" 2>/dev/null | awk '{print $1}')
-            local y cf
-            for cf in "${CLIENT_DIR}"/nodes/*.yaml; do
-                [[ -f "$cf" ]] || { cn="(手动/未导入)"; break; }
-                y=$(md5sum "$cf" 2>/dev/null | awk '{print $1}')
-                [[ "$y" == "$ch" ]] && { cn="${cf##*/}"; cn="${cn%.yaml}"; break; }
-            done
-            [[ "$cn" == "未设置" && "$cf" != "${CLIENT_DIR}/nodes/*.yaml" ]] && cn="(已手动编辑)"
-        fi
-        echo -e "
-  ${GREEN}HY2 客户端面板${PLAIN} (本机作 hysteria2 客户端)
-  ----------------------
-  服务状态: $(systemctl is-active hysteria-client.service 2>/dev/null | grep -q active && echo -e "${GREEN}运行中${PLAIN}" || echo -e "${RED}未启动${PLAIN}")
-  节点    : $cn
-  ----------------------
-  1. 安装/更新内核 (GitHub latest / 手动指定路径)
-  2. 内核版本 (当前已装)
-  3. 添加节点 (粘贴 hysteria2:// 链接 或 yaml 文件)
-  4. 切换当前节点
-  5. 当前节点信息 + mihomo/Clash 出站片段
-  6. 启动 / 停止 / 重启 / 状态
-  7. 查看日志
-  8. 修改本地代理监听 (端口/LAN IP)
-  9. 健康检查 (进程/监听/代理 HTTP/HTTPS/UDP/IPv4/IPv6)
-  t. 当前节点 拥塞/带宽/Chrome Parrot 调整 (v2.12.3)
-  0. 返回
-  ----------------------"
-        read -p "请输入选项 [0-9]: " ci || { echo "输入流已结束(EOF), 退出"; exit 130; }
-        case "$ci" in
-            0) return ;;
-            1) client_kernel_install ;;
-            2) client_kernel_version ;;
-            3) client_node_import_menu ;;
-            4) client_node_switch ;;
-            5) client_show_current ;;
-            6) client_ctl_menu ;;
-            7) client_do_logs ;;
-            8) client_ports_edit ;;
-            9) client_health ;;
-            t|T) cc_traffic_tune ;;
-            *) print_error "无效的选项" ;;
-        esac
-        echo && read -p "按回车键继续..." && echo
-    done
-}
 
 # ---- 命名一致性补齐 ----
 client_ctl_menu() {
@@ -3164,8 +3116,9 @@ shunt_add_rule() {
         *) print_error "无效"; return ;;
     esac
     rule=$(echo "$rule" | xargs)
-    sane=$(printf "%s" "$rule" | tr -d '()?:/' )
-    python3 -c "import re,sys; sys.exit(0 if re.fullmatch(r'[A-Za-z0-9_-]+\\([^)]*\\)', '$rule') else 1)" || { print_error "规则格式不对, 应形如 出口(地址)"; return; }
+    # 规则一律通过 argv 传给 python，不拼进 -c 源码：规则里出现 $ / ` / " 也不会被 shell 二次展开
+    # （旧写法把 "$rule" 内插进双引号字符串，反引号内容会被 root shell 执行）
+    python3 -c 'import re,sys; sys.exit(0 if re.fullmatch(r"[A-Za-z0-9_-]+\([^)]*\)", sys.argv[1]) else 1)' "$rule" || { print_error "规则格式不对, 应形如 出口(地址)"; return; }
     python3 - "$nf" "$rule" <<'PYEOF'
 import re, sys
 p, rule = sys.argv[1:3]

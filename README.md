@@ -52,11 +52,19 @@ bash kctl.sh server node delete --name n1 --json     # remove 是 delete 的别�
 
 # 配置校验（包装面板 validate_node_cfg；返回 {ok, errors[]}）
 bash kctl.sh server config validate --name n1 --json
+
+# 中继 / 分流（只读，非 root 可跑；不回显密码，只给 auth_set / has_password 这类布尔）
+bash kctl.sh server relay list --json                  # relay.conf / relay-server.conf / client-relay.yaml / 单元状态
+bash kctl.sh server shunt show --name n1 --json         # 该节点 acl(inline/rules/file) + outbounds 结构
 ```
 
 写命令（create / delete / validate）**需要 root**，非 root 返回 `exit 6`；客户端与
 服务启停仍为 `UNSUPPORTED`。`capabilities` 里会给出 `entrypoints`、每条能力的
-`supported` 与 `isolated:false`（HY2 没有来源概念）。
+`supported` 与 `isolated:false`（HY2 没有来源概念）。中继/分流的**写**操作要交互确认
+代理地址或重启节点，仍只在面板菜单里做，`capabilities` 中如实标 `supported:false` 并给出 `reason`。
+
+> 每个功能到底有没有实现、怎么用、有什么坑：见 **[`docs/FEATURES.zh.md`](docs/FEATURES.zh.md)**
+> （逐项标注 `文件:行号`，可用 `bash docs/check-features.sh` 自校验）。
 
 ## 其他脚本
 
