@@ -8,6 +8,16 @@
 #   * 绝不 source hy2-panel*.sh / fast-hy2.sh（它们末尾直接 main "$@"）；
 #   * 写操作一律返回 UNSUPPORTED。
 #
+# ★ 可 source 约束（V-66 / V-67 / V-68）：
+#   本文件允许被外部脚本 source 后调用 main()，因此必须做到
+#     (a) 顶层**不产生任何变量赋值或 shell 选项变更**，只定义函数；
+#     (b) main() 自行保存/恢复 $- 与 pipefail，结束时不污染调用方；
+#     (c) _json_fail 只 return 不 exit（sourced 时 exit 会杀掉调用方 shell），
+#         进程退出码由「直接执行时脚本状态 = main 的返回值」保证。
+#   验证方式：
+#     bash -c 'source ./kctl.sh; main version --json; echo rc=$?; echo flags=$-'
+#     bash -c 'source ./kctl.sh; source ./kctl.sh; echo survived'
+#
 # 用法：
 #   kctl.sh version [--json]
 #   kctl.sh capabilities [--json]
@@ -18,18 +28,12 @@
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
 
-SCHEMA=1
-PROJECT="hysteria2"
-
-# ★ --json 在 main() 内、任何可能失败的逻辑**之前**解析。
-# ★ set -u / set -o pipefail 也只在 main() 内开启：本文件允许被外部脚本 source，
-#   若放在顶层会把 shell 选项泄漏给调用方，顶层 dispatch 更会在 source 时 exit 掉调用方。
-JSON=0
-
 # ------------------------------------------------------------------ 输出
-_json_fail() {  # $1=code $2=message $3=data(json或空) $4=exit
+# 注意：_KCTL_PROJECT / _KCTL_SCHEMA 由 main() 以 local 形式提供（bash 动态作用域）；
+# 若本函数在 main() 之外被调用（sourced 后手工触发），用兜底默认值，不依赖全局变量。
+_json_fail() {  # $1=code $2=message $3=data(json或空) $4=返回码
   local code="$1" msg="$2" data="${3:-null}" rc="${4:-1}"
-  python3 - "$code" "$msg" "$data" "$PROJECT" "$SCHEMA" <<'PY'
+  python3 - "$code" "$msg" "$data" "${_KCTL_PROJECT:-hysteria2}" "${_KCTL_SCHEMA:-1}" <<'PY'
 import json, sys
 code, msg, data, project, schema = sys.argv[1:6]
 try:
@@ -41,11 +45,13 @@ sys.stdout.write(json.dumps({
     "meta": {"schema": int(schema), "project": project},
 }, ensure_ascii=False) + "\n")
 PY
-  exit "$rc"
+  # ★ 绝不 exit：被 source 时 exit 会把调用方 shell 一起干掉。
+  #   这里只 return，退出码由 main() 末尾统一 return（直接执行时即脚本退出码）。
+  return "$rc"
 }
 
 _json_ok() {  # $1=data(json) $2=message
-  python3 - "$1" "${2:-}" "$PROJECT" "$SCHEMA" <<'PY'
+  python3 - "$1" "${2:-}" "${_KCTL_PROJECT:-hysteria2}" "${_KCTL_SCHEMA:-1}" <<'PY'
 import json, sys
 data, msg, project, schema = sys.argv[1:5]
 try:
@@ -80,14 +86,14 @@ elif isinstance(d, list):
 PY
 }
 
-emit() {  # $1=json-string $2=message
-  if [[ "$JSON" == "1" ]]; then _json_ok "$1" "${2:-}"; else _human "$(_json_ok "$1" "${2:-}")"; fi
+_kctl_emit() {  # $1=json-string $2=message
+  # JSON 由 main() 以 local 提供；main() 之外调用时默认人类可读输出
+  if [[ "${JSON:-0}" == "1" ]]; then _json_ok "$1" "${2:-}"; else _human "$(_json_ok "$1" "${2:-}")"; fi
 }
 
 # ------------------------------------------------------------------ 路径发现
-_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-bin_path() {
+# 路径均通过 main() 的 local _KCTL_SCRIPT_DIR 动态获得，无顶层副作用。
+_kctl_bin_path() {
   local c
   for c in "${HY2_ROOT:+$HY2_ROOT/hysteria}" /usr/local/bin/hysteria /usr/bin/hysteria; do
     [[ -n "${c:-}" && -x "$c" ]] && { printf '%s' "$c"; return 0; }
@@ -95,36 +101,36 @@ bin_path() {
   command -v hysteria 2>/dev/null || true
 }
 
-version_file() {
+_kctl_version_file() {
   local c
-  for c in "${HY2_ROOT:+$HY2_ROOT/VERSION}" "$_script_dir/VERSION" /root/catmi/hy2/VERSION /opt/hysteria/VERSION /etc/hysteria/VERSION; do
+  for c in "${HY2_ROOT:+$HY2_ROOT/VERSION}" "${_KCTL_SCRIPT_DIR:-}/VERSION" /root/catmi/hy2/VERSION /opt/hysteria/VERSION /etc/hysteria/VERSION; do
     [[ -n "${c:-}" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
   done
   return 1
 }
 
-is_installed() {
-  local b; b="$(bin_path)"
+_kctl_is_installed() {
+  local b; b="$(_kctl_bin_path)"
   [[ -n "$b" ]] && return 0
   compgen -G "/etc/hysteria/*.yaml" >/dev/null 2>&1 && return 0
   return 1
 }
 
 # ------------------------------------------------------------------ version
-cmd_version() {
+_kctl_cmd_version() {
   local ver="unknown" core="unknown" installed="false"
   local vf
-  if vf="$(version_file)"; then
+  if vf="$(_kctl_version_file)"; then
     ver="$(head -n1 "$vf" 2>/dev/null)"
     [[ -z "$ver" ]] && ver="unknown"
   fi
   local b
-  if b="$(bin_path)"; then
+  if b="$(_kctl_bin_path)"; then
     [[ -n "$b" ]] && core="$("$b" version 2>/dev/null | head -n1)"
     [[ -z "$core" ]] && core="unknown"
   fi
-  if is_installed; then installed="true"; fi
-  emit "$(python3 - "$PROJECT" "$ver" "$core" "$SCHEMA" "$installed" <<'PY'
+  if _kctl_is_installed; then installed="true"; fi
+  _kctl_emit "$(python3 - "$_KCTL_PROJECT" "$ver" "$core" "$_KCTL_SCHEMA" "$installed" <<'PY'
 import json, sys
 p, v, c, s, inst = sys.argv[1:6]
 print(json.dumps({"project": p, "project_version": v, "core_version": c,
@@ -134,9 +140,9 @@ PY
 }
 
 # ------------------------------------------------------------------ capabilities
-cmd_capabilities() {
+_kctl_cmd_capabilities() {
   local reason="HY2 由 SSH 手工管理，PCC 仅只读"
-  emit "$(python3 - "$SCHEMA" "$reason" <<'PY'
+  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" <<'PY'
 import json, sys
 schema = int(sys.argv[1]); reason = sys.argv[2]
 cmds = {
@@ -156,8 +162,8 @@ PY
 }
 
 # ------------------------------------------------------------------ status (service + nodes)
-cmd_status() {
-  emit "$(python3 <<'PY'
+_kctl_cmd_status() {
+  _kctl_emit "$(python3 <<'PY'
 import json, subprocess, glob, os, shutil
 
 def run(cmd):
@@ -244,8 +250,8 @@ PY
 }
 
 # ------------------------------------------------------------------ service
-cmd_service_status() {
-  emit "$(python3 <<'PY'
+_kctl_cmd_service_status() {
+  _kctl_emit "$(python3 <<'PY'
 import json, subprocess, glob, os, shutil
 
 def run(cmd):
@@ -307,10 +313,10 @@ PY
 )" "ok"
 }
 
-cmd_service() {
+_kctl_cmd_service() {
   local op="${1:-status}"
   case "$op" in
-    status) cmd_service_status ;;
+    status) _kctl_cmd_service_status ;;
     start|stop|restart)
       _json_fail UNSUPPORTED "PCC 不接管 HY2 服务控制（HY2 由 SSH 手工管理）" "null" 3 ;;
     *) _json_fail INVALID_ARGUMENT "未知操作: $op" "null" 2 ;;
@@ -319,11 +325,25 @@ cmd_service() {
 
 # ------------------------------------------------------------------ 分发
 main() {
+  # ---- 保存调用方 shell 选项：source 后调用 main 不得污染调用方 ----
+  local _saved_opts="$-" _saved_pipefail="off"
+  [[ -o pipefail ]] && _saved_pipefail="on"
+
+  # ---- 全部状态收敛为本函数的 local（bash 动态作用域，子函数可见）----
+  #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
+  local _KCTL_SCHEMA=1
+  local _KCTL_PROJECT="hysteria2"
+  local JSON=0
+  local _KCTL_SCRIPT_DIR
+  _KCTL_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" \
+    || _KCTL_SCRIPT_DIR="$PWD"
+
   set -u
   set -o pipefail
 
   # ★ --json 必须在任何可能失败的逻辑**之前**解析
-  local _a _rest=()
+  local _a
+  local -a _rest=()
   for _a in "$@"; do
     if [[ "$_a" == "--json" ]]; then JSON=1; else _rest+=("$_a"); fi
   done
@@ -332,25 +352,42 @@ main() {
   local CMD="${1:-}"
   shift || true
 
+  local _rc=0
   case "$CMD" in
-    version)      cmd_version ;;
-    capabilities) cmd_capabilities ;;
-    status)       cmd_status ;;
+    version)      _kctl_cmd_version;      _rc=$? ;;
+    capabilities) _kctl_cmd_capabilities; _rc=$? ;;
+    status)       _kctl_cmd_status;       _rc=$? ;;
     client)
       local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3 ;;
+      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3
+      _rc=$? ;;
     server)
       local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (server${sub:+ $sub})" "null" 3 ;;
+      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (server${sub:+ $sub})" "null" 3
+      _rc=$? ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
-      cmd_service "$op" ;;
-    ""|"-h"|"--help")
+      _kctl_cmd_service "$op"; _rc=$? ;;
+    ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      [[ "$JSON" == "1" ]] && _json_fail INVALID_ARGUMENT "缺少命令" "null" 2
-      exit 2 ;;
-    *) _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3 ;;
+      if [[ "$JSON" == "1" ]]; then
+        _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
+      else
+        _rc=2
+      fi ;;
+    *)
+      _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3; _rc=$? ;;
   esac
+
+  # ---- 恢复调用方 shell 选项（sourced 场景 main 结束后不得残留 -u / pipefail）----
+  case "$_saved_opts" in
+    *u*) set -u ;;
+    *)   set +u ;;
+  esac
+  if [[ "$_saved_pipefail" == "on" ]]; then set -o pipefail; else set +o pipefail; fi
+
+  # 直接执行时脚本退出码 = 本返回值；sourced 时返回给调用方而不是 exit。
+  return "$_rc"
 }
 
 # 只有被直接执行时才进入 dispatch；被 source 时仅定义函数，不改变调用方状态。

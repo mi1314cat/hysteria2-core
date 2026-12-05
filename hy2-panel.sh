@@ -255,7 +255,20 @@ uninstall_hysteria() {
     rm -f /etc/systemd/system/$RELAY_SERVICE
     rm -rf /etc/hysteria
     rm -rf "$INSTALL_DIR"
-    rm -f /usr/local/bin/catmihy2
+    # 快捷方式 'catmihy2' 只有指向**本脚本**时才删（V-64）：
+    # 若它已被改成指向新版面板 hy2-panel-b.sh，无条件 rm 会把用户刚建好的入口
+    # 一起删掉，导致卸载旧版后连新版的入口都没了。
+    _shortcut=/usr/local/bin/catmihy2
+    if [ -f "$_shortcut" ]; then
+        if grep -q 'hy2-panel-b\.sh' "$_shortcut" 2>/dev/null; then
+            print_info "保留快捷方式 'catmihy2'：它指向新版面板 hy2-panel-b.sh，不属于本脚本卸载范围"
+        elif grep -q 'hy2-panel\.sh' "$_shortcut" 2>/dev/null; then
+            rm -f "$_shortcut"
+            print_info "已删除快捷方式 'catmihy2'（内容指向本脚本 hy2-panel.sh）"
+        else
+            print_info "保留快捷方式 'catmihy2'：内容与本脚本无关，不做删除"
+        fi
+    fi
     systemctl daemon-reload
     print_info "Hysteria 2 已成功卸载"
 }

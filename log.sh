@@ -137,17 +137,87 @@ EOF
 # 赋予清理脚本执行权限
 chmod +x "$CLEANUP_SCRIPT"
 
-# 添加 cron 任务（幂等：先删掉所有指向该脚本的旧行，再写入唯一一行）
+# >>> cron-match（log.sh / unlog.sh 必须保持一致；测试可整段抽取） >>>
+# 只认「5 段标准时间字段 + 命令字段第一个 token 恰好等于 $CLEANUP_SCRIPT」的行。
+# 不用 `grep -F` 子串过滤：那会把任何提到该路径的**注释行**或包装脚本行一起删掉（V-65）。
+_cron_is_ours() {  # $1=crontab 行；是我们自己的清理任务则返回 0
+    local line="${1%$'\r'}"
+    # 去掉首尾空白
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    # 空行、注释行永不匹配（用户在任何注释里写路径都不该被删）
+    [ -n "$line" ] || return 1
+    [ "${line:0:1}" != "#" ] || return 1
+    local f1 f2 f3 f4 f5 rest
+    read -r f1 f2 f3 f4 f5 rest <<< "$line" || return 1
+    [ -n "${f5:-}" ] && [ -n "${rest:-}" ] || return 1
+    # 时间字段只允许 cron 字符集，避免把命令里的路径误当成时间字段
+    local t='^[0-9*][0-9*/,-]*$'
+    [[ "$f1" =~ $t && "$f2" =~ $t && "$f3" =~ $t && "$f4" =~ $t && "$f5" =~ $t ]] || return 1
+    # 命令字段第一个 token 必须**恰好**等于脚本路径（.bak / 前缀目录等变体不算）
+    local cmd="${rest%%[[:space:]]*}"
+    [ "$cmd" = "$CLEANUP_SCRIPT" ] || return 1
+    local tail="${rest#"$cmd"}"
+    tail="${tail#"${tail%%[![:space:]]*}"}"
+    [ -n "$tail" ] || return 0
+    # 脚本路径之后只允许输出重定向，不允许串联其它命令；
+    # 这里刻意用单引号匹配**字面量** $( 和反引号，不做任何展开。
+    # shellcheck disable=SC2016
+    case "$tail" in
+        *';'*|*'&&'*|*'||'*|*'`'*|*'$('*) return 1 ;;
+    esac
+    return 0
+}
+
+# 把当前 crontab 打到 stdout；「没有 crontab」视为空表（不是错误）。
+_cron_read() {
+    local err out rc
+    err="$(mktemp)" || { echo "警告：mktemp 失败，无法读取 crontab" >&2; return 1; }
+    out="$(mktemp)" || { rm -f "$err"; echo "警告：mktemp 失败，无法读取 crontab" >&2; return 1; }
+    crontab -l > "$out" 2> "$err"; rc=$?
+    if [ "$rc" -ne 0 ] && ! grep -qi 'no crontab' "$err" 2>/dev/null; then
+        echo "警告：读取 crontab 失败（rc=$rc）：$(tr '\n' ' ' < "$err" 2>/dev/null)" >&2
+        rm -f "$err" "$out"
+        return 1
+    fi
+    cat "$out"
+    rm -f "$err" "$out"
+    return 0
+}
+# <<< cron-match <<<
+
+# 添加 cron 任务（幂等：先删掉**自己那一条**旧任务，再写入唯一一行）
 # 旧版本用 `grep -q || crontab -`，周期变更不会生效、也可能重复追加；这里改为重写。
 install_cron() {
-    local tmp
-    tmp=$(mktemp) || return 1
-    crontab -l 2>/dev/null | grep -v -F "$CLEANUP_SCRIPT" > "$tmp" || true
+    local cur tmp line rc
+    cur="$(mktemp)" || {
+        echo "警告：mktemp 失败，cron 任务未安装；请手工 crontab -e 添加: $CRON_JOB" >&2
+        return 1
+    }
+    # 读取失败时不覆盖现有 crontab，避免连带清掉用户任务（V-65）
+    if ! _cron_read > "$cur"; then
+        rm -f "$cur"
+        echo "警告：无法读取现有 crontab，已跳过自动安装以免覆盖用户任务；请手工 crontab -e 添加: $CRON_JOB" >&2
+        return 1
+    fi
+    tmp="$(mktemp)" || {
+        rm -f "$cur"
+        echo "警告：mktemp 失败，cron 任务未安装；请手工 crontab -e 添加: $CRON_JOB" >&2
+        return 1
+    }
+    # 只删「我们自己的那一条」：含该路径的注释行/用户行原样保留
+    while IFS= read -r line || [ -n "$line" ]; do
+        _cron_is_ours "$line" && continue
+        printf '%s\n' "$line"
+    done < "$cur" > "$tmp"
     printf '%s\n' "$CRON_JOB" >> "$tmp"
-    crontab "$tmp"
-    local rc=$?
-    rm -f "$tmp"
-    return $rc
+    crontab "$tmp"; rc=$?
+    rm -f "$cur" "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        echo "警告：crontab 安装失败（rc=$rc），cron 任务未生效；请手工 crontab -e 添加: $CRON_JOB" >&2
+        return 1
+    fi
+    return 0
 }
 
 if install_cron; then
