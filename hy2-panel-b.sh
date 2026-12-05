@@ -3107,6 +3107,67 @@ else:
     print(v)' "$1" "$2" 2>/dev/null
 }
 
+# =====================================================================
+# 出站名(tag)字符集闸 —— 面板菜单与 kctl 的**唯一**校验实现
+#   依据 (2026-12-05 用真实内核 hysteria v2.14.0 linux-amd64 实测, 证据在
+#   /tmp/hy2-shuntfix/exp/ 的 acl-charset.out / acl-charset-detail.out):
+#     hysteria 的 ACL 解析器 extras/outbounds/acl/parse.go 里
+#       linePattern = ^(\w+)\s*\(([^,]+)...\)$
+#     Go 正则的 \w = [0-9A-Za-z_] —— 只有 ASCII 字母/数字/下划线。
+#     名字里一旦出现 - . @ : 空格 / + 或中文, 内核直接
+#       FATAL failed to load server config
+#       {"error":"invalid config: acl.inline: invalid syntax at line N: TAG(domain:...)"}
+#     服务起不来。这正是 2026-12-05 RN 事件 (tag=pcc-ccs-s5) 的根因。
+#   所以出站名只接受 [A-Za-z0-9_], 长度 1-32 (32 是面板自限, 内核无长度限制)。
+#   direct / reject / default 是内核内建名 (extras/outbounds/acl.go: outboundsToMap):
+#   direct/reject 可以在规则里引用, 但都不允许作为新出站名(会覆盖内建语义)。
+#   ★ 内核把出站名 lower() 后放进 map, 名字大小写不敏感 → 查重必须忽略大小写。
+# =====================================================================
+SHUNT_TAG_CHARSET_DESC='ASCII 字母 A-Z a-z、数字 0-9、下划线 _'
+SHUNT_TAG_LEN_MAX=32
+
+shunt_tag_check() {
+    # $1=取值 $2=角色描述 (默认 出站名) $3=1 时允许引用内建名 (direct/reject/default)
+    # → 0 合法 / 2 非法 (SHUNT_ERR 已填; 错误信息里一定带"允许的字符集")
+    local tag="${1:-}" what="${2:-出站名}" allow_builtin="${3:-0}" bad=""
+    SHUNT_ERR=""
+    if [[ -z "$tag" ]]; then
+        SHUNT_ERR="${what}不能为空。允许的字符集: ${SHUNT_TAG_CHARSET_DESC}（1-${SHUNT_TAG_LEN_MAX} 位）"
+        return 2
+    fi
+    # 先判字符集: 中文/符号都落到这里, 报错里点名非法字符
+    if [[ "$tag" =~ [^A-Za-z0-9_] ]]; then
+        bad=$(printf '%s' "$tag" | grep -ao '[^A-Za-z0-9_]' | tr -d '\n' | head -c 24)
+        SHUNT_ERR="${what}含非法字符 '${bad}': '$tag'。允许的字符集 = ${SHUNT_TAG_CHARSET_DESC}（1-${SHUNT_TAG_LEN_MAX} 位）; hysteria 的 ACL 解析器只认这一集: 连字符 -、点 .、@、冒号 :、空格、斜杠 /、加号 +、中文都会让内核 FATAL『invalid config: ... invalid syntax』导致节点起不来。请改用例如 pccs5 / pcc_ccs_s5"
+        return 2
+    fi
+    if (( ${#tag} > SHUNT_TAG_LEN_MAX )); then
+        SHUNT_ERR="${what}过长: ${#tag} 字符（最多 ${SHUNT_TAG_LEN_MAX} 位）。允许的字符集: ${SHUNT_TAG_CHARSET_DESC}"
+        return 2
+    fi
+    case "$tag" in
+        direct|reject|default)
+            if [[ "$allow_builtin" != "1" ]]; then
+                SHUNT_ERR="${what} '$tag' 是内核内建名 (direct / reject / default), 不能作为新的出站名; 请换一个（允许的字符集: ${SHUNT_TAG_CHARSET_DESC}）"
+                return 2
+            fi ;;
+    esac
+    return 0
+}
+
+shunt_tag_prefix_of_rule() {
+    # $1=规则文本/表达式 → 若是 `TAG(known-matcher:...)` 形态则打印 TAG, 否则打印空。
+    # 只认 legacy 语法里已知的匹配器关键字, 这样 `regexp:^ads\.(x|y)$` 这类表达式
+    # 不会被误当成"出站名带括号"而拒绝 (表达式里本来就可以有括号)。
+    local v="${1:-}"
+    if [[ "$v" =~ ^([^()[:space:]]+)\((domain|suffix|keyword|ip|regexp|geoip|geosite|all): ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$v" =~ ^([^()[:space:]]+)\(all\)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+    return 0
+}
+
 _shunt_yaml_edit() {
     # $1=mode
     #   check_outbound_add | check_rule_add | check_rule_del | check_clear  (只读, 写前预检)
@@ -3330,16 +3391,21 @@ def pick_rule(items, index, value):
 def mode_check_outbound_add(path, tag):
     original = read(path)
     _sec, names = outbound_items(original.splitlines(keepends=True))
-    emit({"exists": tag in names, "names": names})
+    # 内核 outboundsToMap() 会把 name 全部 lower() 后放进 map (大小写不敏感),
+    # 所以 `Foo` 与已有的 `foo` 实际是同一个出站 —— 查重必须忽略大小写, 否则
+    # 后写入的会静默覆盖前一个 (ACL 命中的是谁完全看 yaml 顺序)。
+    hit = [n for n in names if n.lower() == tag.lower()]
+    emit({"exists": bool(hit), "conflict_with": hit[0] if hit else "", "names": names})
 
 
 def mode_check_rule_add(path, match, value, tag):
     original = read(path)
     lines = original.splitlines(keepends=True)
     _sec, names = outbound_items(lines)
-    # direct / reject 是内核内建出口, 不用在 outbounds 里显式定义
-    if tag not in names and tag not in ("direct", "reject"):
-        fail("出站不存在: %s (现有: %s; 内建: direct, reject)" % (tag, ", ".join(names) or "无"), 4)
+    # direct / reject / default 是内核内建出口 (extras/outbounds/acl.go: outboundsToMap),
+    # 不用在 outbounds 里显式定义: direct=直连, reject=拒绝, default=outbounds 第一项。
+    if tag not in names and tag not in ("direct", "reject", "default"):
+        fail("出站不存在: %s (现有: %s; 内建: direct, reject, default)" % (tag, ", ".join(names) or "无"), 4)
     rule = build_rule(tag, match, value)
     _acl, _inline, items = acl_items(lines)
     for _s, _e, text in items:
@@ -3411,8 +3477,8 @@ def mode_rule_add(path, match, value, tag):
     original = read(path)
     lines = original.splitlines(keepends=True)
     _sec, names = outbound_items(lines)
-    if tag not in names and tag not in ("direct", "reject"):
-        fail("出站不存在: %s (现有: %s; 内建: direct, reject)" % (tag, ", ".join(names) or "无"), 4)
+    if tag not in names and tag not in ("direct", "reject", "default"):
+        fail("出站不存在: %s (现有: %s; 内建: direct, reject, default)" % (tag, ", ".join(names) or "无"), 4)
 
     rule = build_rule(tag, match, value)
     acl_sec, inline, items = acl_items(lines)
@@ -3500,10 +3566,8 @@ shunt_outbound_add_core() {
     local f="$1" tag="$2" typ="$3" addr="$4" port="$5" usr="${6:-}" pwd="${7:-}"
     SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
     [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
-    [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { SHUNT_ERR="出站名非法: '$tag' (只允许字母数字_- , 1-32 位)"; return 2; }
-    if [[ "$tag" == "direct" || "$tag" == "reject" ]]; then
-        SHUNT_ERR="出站名 '$tag' 是内核保留字, 请换一个"; return 2
-    fi
+    # 第一道闸: 字符集 (面板菜单与 kctl 都走这里, 不合法 → exit 2 且不写文件)
+    shunt_tag_check "$tag" "出站名" || return 2
     case "$typ" in socks5|http) ;; *) SHUNT_ERR="出站类型只支持 socks5|http: '$typ'"; return 2 ;; esac
     [[ -n "$addr" ]] || { SHUNT_ERR="出站地址不能为空"; return 2; }
     if [[ "$typ" != "http" || "$addr" != *"://"* ]]; then
@@ -3519,7 +3583,13 @@ shunt_outbound_add_core() {
         return "$rc"
     fi
     if [[ "$(_shunt_result_field "$chk" exists)" == "true" ]]; then
-        SHUNT_ERR="出站名已存在: $tag"; return 5
+        local cf; cf="$(_shunt_result_field "$chk" conflict_with)"
+        if [[ -n "$cf" && "$cf" != "$tag" ]]; then
+            SHUNT_ERR="出站名已存在(大小写不敏感): '$tag' 与已有的 '$cf' 是同一个出站 (内核会把名字转小写), 请换一个"
+        else
+            SHUNT_ERR="出站名已存在: $tag"
+        fi
+        return 5
     fi
 
     shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
@@ -3548,7 +3618,9 @@ shunt_rule_add_core() {
         # 最后一个 )」定界 (实测 reject(regexp:^ads\.(x|y)$) 可正常加载)。只挡换行, 防注入。
         *$'\n'*|*$'\r'*) SHUNT_ERR="表达式里不能有换行: '$value'"; return 2 ;;
     esac
-    [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { SHUNT_ERR="出站名非法: '$tag'"; return 2; }
+    # 引用型校验: 出站名允许内建 direct/reject/default (内核内建出口, 不必显式定义),
+    # 但仍必须是 [A-Za-z0-9_] —— 否则内核 ACL 解析器连行都读不进去。
+    shunt_tag_check "$tag" "规则里的出站名" 1 || return 2
 
     local chk rc
     chk="$(_shunt_yaml_edit check_rule_add "$f" "$match" "$value" "$tag")"; rc=$?
@@ -3584,6 +3656,16 @@ shunt_rule_del_core() {
     if [[ -n "$index" ]]; then
         [[ "$index" =~ ^[0-9]{1,6}$ ]] && (( 10#$index >= 1 )) \
             || { SHUNT_ERR="规则编号非法: '$index'"; return 2; }
+    fi
+    # --value 若整条规则文本 (TAG(matcher:...)) 形态, TAG 部分同样要过字符集闸:
+    #   历史遗留的非法名 (如 pcc-ccs-s5(...)) 会在这里被拦, 错误信息里给出
+    #   "用 --index 按编号删除" 的替代路径, 不会因此删不掉旧规则。
+    if [[ -n "$value" ]]; then
+        local vtag; vtag="$(shunt_tag_prefix_of_rule "$value")"
+        if [[ -n "$vtag" ]] && ! shunt_tag_check "$vtag" "规则里的出站名" 1; then
+            SHUNT_ERR="${SHUNT_ERR}；如需删除历史遗留的非法出站名规则, 请改用 --index <编号> 按编号删除 (编号见 server shunt show)"
+            return 2
+        fi
     fi
 
     local chk rc
@@ -3636,27 +3718,404 @@ shunt_clear_core() {
     return 0
 }
 
+# =====================================================================
+# apply 状态机: 静态校验 → 内核预检 → 重启 → 轮询确认 → 失败回滚 → 回滚校验
+#   旧实现的缺陷 (2026-12-05 RN 事故): `systemctl restart` 返回 0 就报 restarted:true,
+#   但进程可能**立刻** FATAL 退出 → 调用方得到"成功", 真机上节点其实已经挂了。
+#   新判据: restart 之后必须轮询 `systemctl is-active`, 看到 active 才算成功;
+#           否则用**本次写前备份**回滚, 回滚后同样必须再看到 active 才算回滚成功。
+#   五态 (SHUNT_APPLY_STATE / code / 退出码):
+#     APPLIED           ok:true  code:OK               exit 0  新配置已 active
+#     VALIDATION_FAILED ok:false code:VALIDATION_FAILED exit 1 静态校验不过 (不重启)
+#     PREFLIGHT_FAILED  ok:false code:PREFLIGHT_FAILED exit 1  内核预检不过 (生产文件未改/未重启)
+#     RESTART_FAILED    ok:false code:RESTART_FAILED   exit 1  重启失败且无备份可回滚 (人工介入)
+#     ROLLED_BACK       ok:false code:ROLLED_BACK      exit 1  已回滚到写前备份且回滚后 active
+#     ROLLBACK_FAILED   ok:false code:ROLLBACK_FAILED  exit 1  回滚后仍不 active (message 带手工命令)
+# 输出全局 (机器入口直接打包成 JSON; 菜单读同一批变量打印):
+#   SHUNT_APPLY_STATE/CODE/MSG/JSON, SHUNT_UNIT, SHUNT_UNIT_STATE,
+#   SHUNT_PREFLIGHT(ok|failed|skipped)/DETAIL, SHUNT_LOG_TAIL, SHUNT_KERNEL_ERROR,
+#   SHUNT_ROLLBACK_BAK, SHUNT_FAILED_CFG_BAK, SHUNT_VALIDATED/RESTARTED/ROLLED_BACK
+# =====================================================================
+SHUNT_APPLY_WAIT_SECS="${SHUNT_APPLY_WAIT_SECS:-10}"      # 轮询 is-active 上限 (秒)
+SHUNT_APPLY_POLL_SECS="${SHUNT_APPLY_POLL_SECS:-0.5}"     # 轮询间隔 (秒)
+SHUNT_PREFLIGHT_TIMEOUT="${SHUNT_PREFLIGHT_TIMEOUT:-5}"   # 内核预检最长等待 (整秒)
+SHUNT_RESTART_TIMEOUT="${SHUNT_RESTART_TIMEOUT:-30}"      # systemctl restart 超时 (秒)
+# 超时预算: kctl 对机器入口的总超时是 120s → 预检5 + restart30 + 轮询10 + 回滚restart30 + 轮询10 = 85s, 留余量
+SHUNT_PREFLIGHT_LOG=""
+SHUNT_PREFLIGHT_REASON=""
+SHUNT_PREFLIGHT_PORT=""
+
+_shunt_strip_ansi() {  # 去掉内核日志里的颜色控制符 (journalctl 里常见)
+    sed 's/\x1b\[[0-9;]*[A-Za-z]//g' 2>/dev/null
+}
+
+_shunt_unit_state() {  # $1=unit → is-active 的输出 (active/failed/activating/inactive/unknown)
+    local s
+    s=$(systemctl is-active "$1" 2>/dev/null | head -n 1 | tr -d '\r\n')
+    printf '%s' "${s:-unknown}"
+}
+
+_shunt_wait_unit_active() {
+    # $1=unit $2=超时秒 → 0 看到 active / 1 其余 (SHUNT_UNIT_STATE=最后一次看到的状态)
+    local unit="$1" limit="${2:-10}" deadline state
+    deadline=$(( $(date +%s%N 2>/dev/null || echo $(( $(date +%s) * 1000000000 ))) / 1000000 + limit * 1000 ))
+    SHUNT_UNIT_STATE=""
+    while :; do
+        state="$(_shunt_unit_state "$unit")"
+        SHUNT_UNIT_STATE="$state"
+        [[ "$state" == "active" ]] && return 0
+        [[ "$state" == "failed" ]] && return 1     # 明确失败: 不必等满 10s
+        (( $(date +%s%N 2>/dev/null || echo $(( $(date +%s) * 1000000000 ))) / 1000000 >= deadline )) && return 1
+        sleep "$SHUNT_APPLY_POLL_SECS"
+    done
+}
+
+_shunt_journal_tail() {  # $1=unit → 最近 20 行内核日志 (优先 journalctl, 退回 systemctl status)
+    local unit="$1" out=""
+    if command -v journalctl >/dev/null 2>&1; then
+        out=$(journalctl -u "$unit" -n 20 --no-pager 2>/dev/null)
+    fi
+    [[ -z "$out" ]] && out=$(systemctl status "$unit" --no-pager -n 20 2>&1)
+    printf '%s\n' "$out" | _shunt_strip_ansi | tail -n 20
+}
+
+_shunt_fatal_text() {  # $1=日志文本 → FATAL 原文(去掉控制符); 没有 FATAL 就取最后一条非空行
+    local line
+    line=$(printf '%s\n' "$1" | grep -a 'FATAL' | tail -n 1)
+    [[ -z "$line" ]] && line=$(printf '%s\n' "$1" | grep -av '^[[:space:]]*$' | tail -n 1)
+    printf '%s\n' "$line" | _shunt_strip_ansi | sed 's/^[[:space:]]*//' | head -n 1
+}
+
+_shunt_latest_backup() {
+    # $1=节点标签 $2=当前节点 yaml → 打印最新一份"写前"备份 (无则空)
+    # 备份用 cp -p 复制, mtime = 写前那一刻的 yaml mtime, 所以正常写流程里
+    # 备份一定比当前 yaml 旧。反过来, 若某人手工用 cp -p 把老备份盖回去,
+    # 当前 yaml 的 mtime 会变老, 这时"比当前配置还新"的备份就不是写前状态了 ——
+    # 跳过它, 宁可回不了滚(RESTART_FAILED)也不要把更晚的坏状态覆盖回去。
+    local label="$1" ref="${2:-}" b best=""
+    [[ -d "$SHUNT_BAK_DIR" ]] || return 0
+    shopt -s nullglob
+    for b in "$SHUNT_BAK_DIR/$label"-*.yaml; do
+        [[ -s "$b" ]] || continue
+        [[ -n "$ref" && -f "$ref" && "$b" -nt "$ref" ]] && continue
+        if [[ -z "$best" || "$b" -nt "$best" ]]; then best="$b"; fi
+    done
+    shopt -u nullglob
+    printf '%s' "$best"
+}
+
+_shunt_restore_file() {  # $1=备份 $2=目标 → 0 且目标内容与备份逐字节一致
+    local src="$1" dst="$2" tmp
+    [[ -s "$src" && -f "$dst" ]] || return 1
+    tmp="$(dirname "$dst")/.shunt-restore-$$.yaml"
+    rm -f -- "$tmp" 2>/dev/null
+    cp -p -- "$src" "$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null; return 1; }
+    mv -f -- "$tmp" "$dst" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null; return 1; }
+    cmp -s -- "$src" "$dst"
+}
+
+_shunt_find_hysteria() {  # 找到内核二进制 (HY2_HYSTERIA_BIN 可覆盖: 测试/非常规安装)
+    local c
+    for c in "${HY2_HYSTERIA_BIN:-}" "${HY2_ROOT:+$HY2_ROOT/hysteria}" /usr/local/bin/hysteria /usr/bin/hysteria; do
+        [[ -n "$c" && -x "$c" ]] && { printf '%s' "$c"; return 0; }
+    done
+    c=$(command -v hysteria 2>/dev/null) && [[ -n "$c" ]] && { printf '%s' "$c"; return 0; }
+    return 1
+}
+
+_shunt_preflight_candidate() {
+    # $1=节点 yaml $2=输出候选文件 → 0 成功并打印给内核用的端口(可能带区间)
+    # 只改 listen, 且为了"不误判"把监听地址收敛成 :端口 (不绑原 host —— 预检只验证解析,
+    # 原 host 可能是本机没有的地址)。端口跳跃区间保持区间长度、整体平移到随机高位段。
+    python3 - "$1" "$2" <<'PY'
+import random
+import re
+import socket
+import sys
+
+src, out = sys.argv[1], sys.argv[2]
+try:
+    text = open(src, encoding="utf-8").read()
+except Exception as e:
+    sys.exit("读取节点配置失败: %s" % e)
+
+
+def port_free(p):
+    """TCP 与 UDP 都能 bind 才算没人占 (hysteria 同时占 TCP/UDP)"""
+    for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, typ)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+def free_high_port(span=0):
+    """在 30000-60999 里随机挑一个"当前没人监听"的高位端口; span=端口跳跃区间长度。
+    先直接探测高位段, 探不到才退回让内核分配 (沙箱的 ephemeral 段可能是低位)。"""
+    hi = 60999 - span
+    if hi > 30000:
+        for _ in range(200):
+            p = random.randint(30000, hi)
+            if port_free(p):
+                return p
+    for _ in range(50):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+        finally:
+            s.close()
+    raise SystemExit("找不到空闲端口")
+
+
+m = re.search(r'^([ \t]*)listen:[ \t]*(.*)$', text, flags=re.M)
+if not m:
+    raise SystemExit("配置里没有 listen 行")
+raw = m.group(2).split("#", 1)[0].strip()
+quote = ""
+if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+    quote, raw = raw[0], raw[1:-1]
+portpart = raw.rsplit(":", 1)[-1]
+rng = re.match(r'^(\d+)(?:-(\d+))?$', portpart)
+if not rng:
+    raise SystemExit("listen 端口形态无法解析: %r" % m.group(2))
+start = int(rng.group(1))
+end = int(rng.group(2) or rng.group(1))
+newport = free_high_port(end - start)
+ports = str(newport) if end == start else "%d-%d" % (newport, newport + (end - start))
+newval = "%s:%s%s" % (quote, ports, quote)
+text = text[:m.start(2)] + newval + text[m.end(2):]   # 只替换值本身, 保留原缩进/空格
+open(out, "w", encoding="utf-8").write(text)
+print(ports)
+PY
+}
+
+_shunt_preflight_run() {
+    # $1=候选 yaml → 0 解析通过 / 1 内核拒绝(SHUNT_PREFLIGHT_LOG 有原文) / 2 跳过 / 3 端口被抢,可重试
+    #   判据: 出现 "server up and running" = 解析通过 (随即 SIGTERM);
+    #         出现 FATAL / invalid config = 解析失败; 二进制缺失/超时/旧内核不认标志 = 跳过。
+    local cand="$1" bin logf pid waited limit verdict="" reason=""
+    SHUNT_PREFLIGHT_LOG=""; SHUNT_PREFLIGHT_REASON=""
+    bin="$(_shunt_find_hysteria)" || { SHUNT_PREFLIGHT_REASON="未找到 hysteria 二进制, 降级跳过预检"; return 2; }
+    logf=$(mktemp "${TMPDIR:-/tmp}/hy2-preflight-log.XXXXXX" 2>/dev/null) || { SHUNT_PREFLIGHT_REASON="无法创建预检日志, 降级跳过"; return 2; }
+    "$bin" server --disable-update-check -c "$cand" >"$logf" 2>&1 &
+    pid=$!
+    limit=$(( SHUNT_PREFLIGHT_TIMEOUT * 10 ))
+    while (( waited < limit )); do
+        if grep -aq "server up and running" "$logf"; then verdict="ok"; break; fi
+        if grep -aq "invalid config\|FATAL" "$logf"; then verdict="failed"; break; fi
+        if grep -aq "unknown flag\|flag provided but not defined" "$logf"; then
+            verdict="skip"; reason="内核版本不认 --disable-update-check, 降级跳过预检"; break
+        fi
+        kill -0 "$pid" 2>/dev/null || { verdict="gone"; break; }
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    kill -TERM "$pid" 2>/dev/null
+    waited=0
+    while kill -0 "$pid" 2>/dev/null && (( waited < 20 )); do sleep 0.1; waited=$((waited + 1)); done
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    SHUNT_PREFLIGHT_LOG=$(cat "$logf" 2>/dev/null | _shunt_strip_ansi | tail -n 20)
+    rm -f -- "$logf" 2>/dev/null
+    # 进程可能在第一次 grep 之前就退出(且最后一行还没落盘) → 收尾时再判一次, 避免把
+    # "真 FATAL" 误判成"既没 up 也没 FATAL"而悄悄降级
+    if [[ "$verdict" != "ok" ]]; then
+        if grep -aq "server up and running" <<<"$SHUNT_PREFLIGHT_LOG"; then
+            verdict="ok"
+        elif grep -aq "invalid config\|FATAL" <<<"$SHUNT_PREFLIGHT_LOG"; then
+            verdict="failed"
+        fi
+    fi
+    case "$verdict" in
+        ok) return 0 ;;
+        failed)
+            if grep -aq "address already in use\|bind: " <<<"$SHUNT_PREFLIGHT_LOG"; then
+                SHUNT_PREFLIGHT_REASON="预检端口被抢占, 重试中"; return 3
+            fi
+            # ★ 环境级失败 (沙箱/容器缺 nftables/Netlink、没权限) 不是配置错误:
+            #   降级为跳过, 否则会把"真机上能起来"的配置误拦在 apply 之前。
+            if grep -aq "nft \[\|Netlink\|operation not permitted\|permission denied" <<<"$SHUNT_PREFLIGHT_LOG"; then
+                SHUNT_PREFLIGHT_REASON="内核因本机环境限制而启动失败 (非配置语法问题), 降级跳过预检"
+                return 2
+            fi
+            return 1 ;;
+        skip) SHUNT_PREFLIGHT_REASON="$reason"; return 2 ;;
+        *) SHUNT_PREFLIGHT_REASON="${SHUNT_PREFLIGHT_TIMEOUT}s 内既没看到 'server up and running' 也没看到 FATAL, 降级跳过预检"; return 2 ;;
+    esac
+}
+
+_shunt_preflight() {  # $1=节点 yaml $2=工作目录 → 0 ok / 1 内核拒绝 / 2 跳过
+    local src="$1" dir="$2" try=1 cand rc
+    while (( try <= 2 )); do
+        cand="$dir/candidate-$try.yaml"
+        if ! SHUNT_PREFLIGHT_PORT=$(_shunt_preflight_candidate "$src" "$cand" 2>"$dir/candidate.err"); then
+            SHUNT_PREFLIGHT_REASON="无法生成预检候选: $(tail -n 1 "$dir/candidate.err" 2>/dev/null)"
+            return 2
+        fi
+        _shunt_preflight_run "$cand"; rc=$?
+        (( rc == 3 )) || return "$rc"
+        try=$((try + 1))
+    done
+    SHUNT_PREFLIGHT_REASON="预检端口连续被抢占, 降级跳过预检"
+    return 2
+}
+
+_shunt_apply_render() {
+    # 用当前全局状态拼一行 JSON (五种终态各调用一次; 字段固定, 前端可直接消费)
+    local ok="false" errs_json tail_json
+    [[ "${SHUNT_APPLY_STATE:-}" == "APPLIED" ]] && ok="true"
+    errs_json=$(printf '%s\n' "${SHUNT_ERRORS:-}" | hy2_json_list)
+    tail_json=$(printf '%s\n' "${SHUNT_LOG_TAIL:-}" | hy2_json_list)
+    SHUNT_APPLY_JSON="{\"ok\":$ok,\"code\":$(hy2_json_str "${SHUNT_APPLY_CODE:-INTERNAL}"),\"message\":$(hy2_json_str "${SHUNT_APPLY_MSG:-${SHUNT_ERR:-}}"),\"name\":$(hy2_json_str "${SHUNT_APPLY_NAME:-}"),\"file\":$(hy2_json_str "${SHUNT_APPLY_FILE:-}"),\"unit\":$(hy2_json_str "${SHUNT_UNIT:-}"),\"validated\":$(hy2_bool "${SHUNT_VALIDATED:-}"),\"preflight\":$(hy2_json_str "${SHUNT_PREFLIGHT:-skipped}"),\"preflight_detail\":$(hy2_json_str "${SHUNT_PREFLIGHT_DETAIL:-}"),\"restarted\":$(hy2_bool "${SHUNT_RESTARTED:-}"),\"rolled_back\":$(hy2_bool "${SHUNT_ROLLED_BACK:-}"),\"rollback_verified\":$(hy2_bool "${SHUNT_ROLLBACK_VERIFIED:-}"),\"rollback_restarted\":$(hy2_bool "${SHUNT_ROLLBACK_RESTARTED:-}"),\"rollback_backup\":$(hy2_json_str "${SHUNT_ROLLBACK_BAK:-}"),\"failed_config_backup\":$(hy2_json_str "${SHUNT_FAILED_CFG_BAK:-}"),\"unit_state\":$(hy2_json_str "${SHUNT_FAIL_STATE:-${SHUNT_UNIT_STATE:-}}"),\"final_state\":$(hy2_json_str "${SHUNT_FINAL_STATE:-${SHUNT_UNIT_STATE:-}}"),\"kernel_error\":$(hy2_json_str "${SHUNT_KERNEL_ERROR:-}"),\"errors\":$errs_json,\"log_tail\":$tail_json}"
+}
+
 shunt_apply_core() {
-    # $1=yaml $2=节点名 → 0 已重启 / 1 校验失败或重启失败(不重启) / 4 文件不存在
-    local f="$1" node="$2" out unit
-    SHUNT_ERR=""; SHUNT_ERRORS=""; SHUNT_UNIT=""
+    # $1=yaml $2=节点名 [$3=回滚备份路径; 空=自动取该节点"最新一份备份"]
+    # → 0 已生效(active) / 1 任一失败(含已回滚) / 2 参数 / 4 文件不存在
+    # 注意: 这里只重启, 不写 yaml; 写 yaml 的是 shunt_*_add/del/clear_core。
+    local f="$1" node="${2:-}" bak_hint="${3:-}" out rc unit label
+    SHUNT_ERR=""; SHUNT_ERRORS=""; SHUNT_UNIT=""; SHUNT_APPLY_STATE=""; SHUNT_APPLY_CODE=""; SHUNT_APPLY_MSG=""
+    SHUNT_APPLY_JSON=""; SHUNT_ROLLBACK_BAK=""; SHUNT_ROLLBACK_VERIFIED=""; SHUNT_ROLLBACK_RESTARTED=""
+    SHUNT_FAILED_CFG_BAK=""; SHUNT_UNIT_STATE=""; SHUNT_LOG_TAIL=""; SHUNT_KERNEL_ERROR=""
+    SHUNT_FAIL_STATE=""; SHUNT_FINAL_STATE=""
+    SHUNT_VALIDATED=""; SHUNT_RESTARTED=""; SHUNT_ROLLED_BACK=""
+    SHUNT_PREFLIGHT="skipped"; SHUNT_PREFLIGHT_DETAIL=""; SHUNT_PREFLIGHT_PORT=""
+    SHUNT_APPLY_NAME="$node"; SHUNT_APPLY_FILE="$f"
+
     [[ -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
     [[ -n "$node" ]] || { SHUNT_ERR="缺少节点名"; return 2; }
     unit="hysteria-server@${node}.service"
     [[ "$node" == "default" ]] && unit="hysteria-server.service"
     SHUNT_UNIT="$unit"
+    label="$(shunt_node_label "$f")"
 
-    # 校验不通过绝不重启: 半截配置 + 重启 = 直接断流
+    # 回滚目标: 显式给的备份优先; 否则取该节点最新一份备份 (= 本次写操作写前留的那份)。
+    # kctl 的写与 apply 是两次独立进程, 靠这个约定把"写前状态"接上; 也可用 --backup 指定。
+    if [[ -n "$bak_hint" ]]; then
+        [[ -s "$bak_hint" ]] && SHUNT_ROLLBACK_BAK="$bak_hint"
+    else
+        SHUNT_ROLLBACK_BAK="$(_shunt_latest_backup "$label" "$f")"
+    fi
+
+    # 1) 静态校验 (原有行为: 不通过绝不重启; 半截配置 + 重启 = 直接断流)
     if ! out=$(validate_node_cfg "$f" 2>&1); then
         SHUNT_ERRORS="$out"
+        SHUNT_APPLY_STATE="VALIDATION_FAILED"; SHUNT_APPLY_CODE="VALIDATION_FAILED"
         SHUNT_ERR="配置校验失败, 未重启 $unit"
+        SHUNT_APPLY_MSG="$SHUNT_ERR"
+        _shunt_apply_render
         return 1
     fi
-    if ! out=$(systemctl restart "$unit" 2>&1); then
-        SHUNT_ERR="重启失败: ${out:-systemctl restart $unit}"
+    SHUNT_VALIDATED="true"
+
+    # 2) 内核预检 (必修 3): 候选副本(随机高位端口) → 真内核解析一遍, 不写生产文件、不占生产端口
+    local dir
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/hy2-preflight.XXXXXX" 2>/dev/null)
+    if [[ -n "$dir" ]]; then
+        local pf
+        _shunt_preflight "$f" "$dir"; pf=$?
+        rm -rf -- "$dir" 2>/dev/null
+        case "$pf" in
+            0) SHUNT_PREFLIGHT="ok"; SHUNT_PREFLIGHT_DETAIL="内核解析通过 (候选副本 listen :${SHUNT_PREFLIGHT_PORT})" ;;
+            1)
+                SHUNT_PREFLIGHT="failed"
+                SHUNT_PREFLIGHT_DETAIL="内核拒绝候选副本 (listen :${SHUNT_PREFLIGHT_PORT}); 生产文件未改, 未重启 $unit"
+                SHUNT_ERRORS="$SHUNT_PREFLIGHT_LOG"
+                SHUNT_KERNEL_ERROR="$(_shunt_fatal_text "$SHUNT_PREFLIGHT_LOG")"
+                SHUNT_LOG_TAIL="$SHUNT_PREFLIGHT_LOG"
+                SHUNT_APPLY_STATE="PREFLIGHT_FAILED"; SHUNT_APPLY_CODE="PREFLIGHT_FAILED"
+                SHUNT_ERR="内核预检失败, 已拒绝 apply (生产文件未改、未重启 $unit)。内核原文: ${SHUNT_KERNEL_ERROR:-见 log_tail}"
+                SHUNT_APPLY_MSG="$SHUNT_ERR"
+                _shunt_apply_render
+                return 1 ;;
+            2) SHUNT_PREFLIGHT="skipped"; SHUNT_PREFLIGHT_DETAIL="${SHUNT_PREFLIGHT_REASON:-未执行预检}" ;;
+            *) SHUNT_PREFLIGHT="skipped"; SHUNT_PREFLIGHT_DETAIL="预检异常退出($pf), 降级跳过" ;;
+        esac
+    else
+        SHUNT_PREFLIGHT="skipped"; SHUNT_PREFLIGHT_DETAIL="无法创建预检临时目录, 降级跳过"
+    fi
+
+    # 3) 重启 + 轮询: 唯一成功判据 = is-active 看到 active (restart 的返回码不作数)
+    #   没有 systemctl 就没有"重启/回滚后验证"这回事: 直接失败, 不去做无意义的回滚
+    if ! command -v systemctl >/dev/null 2>&1; then
+        SHUNT_APPLY_STATE="RESTART_FAILED"; SHUNT_APPLY_CODE="RESTART_FAILED"
+        SHUNT_FAIL_STATE="unknown"
+        SHUNT_ERR="systemctl 不存在, 无法重启/验证 ${unit} (配置未改, 服务未动)"
+        SHUNT_APPLY_MSG="$SHUNT_ERR"
+        _shunt_apply_render
         return 1
     fi
-    return 0
+    out=$(timeout "$SHUNT_RESTART_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if _shunt_wait_unit_active "$unit" "$SHUNT_APPLY_WAIT_SECS"; then
+        SHUNT_APPLY_STATE="APPLIED"; SHUNT_APPLY_CODE="OK"; SHUNT_RESTARTED="true"
+        SHUNT_FINAL_STATE="${SHUNT_UNIT_STATE:-active}"
+        SHUNT_APPLY_MSG="已重启并确认 ${unit} 为 active (预检: ${SHUNT_PREFLIGHT})"
+        _shunt_apply_render
+        return 0
+    fi
+
+    # 4) 失败: 收集内核原文 → 备份坏配置 → 回滚 → 回滚也要验证 active
+    SHUNT_LOG_TAIL="$(_shunt_journal_tail "$unit")"
+    [[ -n "$SHUNT_LOG_TAIL" ]] || SHUNT_LOG_TAIL=$(printf '%s\n' "$out" | tail -n 20)
+    SHUNT_KERNEL_ERROR="$(_shunt_fatal_text "$SHUNT_LOG_TAIL")"
+    # unit_state 字段记录"失败那一刻看到的状态"(failed/activating), 便于直接看出根因;
+    # 回滚后的最终状态另放 final_state (顶层由 _shunt_apply_render 取 SHUNT_FINAL_STATE)
+    SHUNT_FAIL_STATE="${SHUNT_UNIT_STATE:-unknown}"
+    local fail_msg="重启后 $unit 未进入 active (最后状态: ${SHUNT_UNIT_STATE:-unknown})"
+    [[ -n "$out" ]] && fail_msg="$fail_msg; systemctl restart: $(printf '%s\n' "$out" | tail -n 1)"
+
+    if [[ -z "$SHUNT_ROLLBACK_BAK" ]]; then
+        SHUNT_APPLY_STATE="RESTART_FAILED"; SHUNT_APPLY_CODE="RESTART_FAILED"
+        SHUNT_ERRORS="${SHUNT_KERNEL_ERROR:-$(printf '%s\n' "$SHUNT_LOG_TAIL" | grep -av '^[[:space:]]*$' | tail -n 1)}"
+        SHUNT_ERR="$fail_msg; 未找到可回滚备份 (目录 ${SHUNT_BAK_DIR}, 前缀 ${label}-) → 需人工修复。内核原文: ${SHUNT_KERNEL_ERROR:-无}"
+        SHUNT_APPLY_MSG="$SHUNT_ERR"
+        _shunt_apply_render
+        return 1
+    fi
+
+    # 回滚前把"坏配置"另存一份: 即使回滚到较旧备份, 证据也不会丢
+    mkdir -p -- "$SHUNT_BAK_DIR" 2>/dev/null
+    local badcfg="${SHUNT_BAK_DIR}/${label}-failed-$(date +%Y%m%d-%H%M%S)-$$.yaml"
+    cp -p -- "$f" "$badcfg" 2>/dev/null && SHUNT_FAILED_CFG_BAK="$badcfg"
+
+    if ! _shunt_restore_file "$SHUNT_ROLLBACK_BAK" "$f"; then
+        SHUNT_APPLY_STATE="ROLLBACK_FAILED"; SHUNT_APPLY_CODE="ROLLBACK_FAILED"
+        SHUNT_ERRORS="${SHUNT_KERNEL_ERROR:-$(printf '%s\n' "$SHUNT_LOG_TAIL" | grep -av '^[[:space:]]*$' | tail -n 1)}"
+        SHUNT_ERR="$fail_msg; 回滚失败: 无法把备份写回 ${f}。备份: ${SHUNT_ROLLBACK_BAK}。手工恢复: cp ${SHUNT_ROLLBACK_BAK} ${f} && systemctl restart ${unit}"
+        SHUNT_APPLY_MSG="$SHUNT_ERR"
+        _shunt_apply_render
+        return 1
+    fi
+
+    # 回滚后必须再确认 active, 否则不算回滚成功
+    out=$(timeout "$SHUNT_RESTART_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if _shunt_wait_unit_active "$unit" "$SHUNT_APPLY_WAIT_SECS"; then
+        SHUNT_APPLY_STATE="ROLLED_BACK"; SHUNT_APPLY_CODE="ROLLED_BACK"
+        SHUNT_ROLLED_BACK="true"; SHUNT_ROLLBACK_VERIFIED="true"; SHUNT_ROLLBACK_RESTARTED="true"
+        SHUNT_FINAL_STATE="${SHUNT_UNIT_STATE:-active}"
+        SHUNT_ERRORS="${SHUNT_KERNEL_ERROR:-$(printf '%s\n' "$SHUNT_LOG_TAIL" | grep -av '^[[:space:]]*$' | tail -n 1)}"
+        SHUNT_ERR="$fail_msg; 已用写前备份回滚并确认 active: ${SHUNT_ROLLBACK_BAK}。内核原文: ${SHUNT_KERNEL_ERROR:-见 log_tail}"
+        SHUNT_APPLY_MSG="$SHUNT_ERR"
+        _shunt_apply_render
+        return 1
+    fi
+
+    # 回滚后仍起不来: 给出手工恢复命令 + 备份路径
+    local rt
+    rt="$(_shunt_journal_tail "$unit")"
+    [[ -n "$rt" ]] && SHUNT_LOG_TAIL="${SHUNT_LOG_TAIL}"$'\n'"${rt}"
+    SHUNT_APPLY_STATE="ROLLBACK_FAILED"; SHUNT_APPLY_CODE="ROLLBACK_FAILED"; SHUNT_ROLLED_BACK="true"
+    SHUNT_FINAL_STATE="${SHUNT_UNIT_STATE:-unknown}"
+    SHUNT_ERRORS="${SHUNT_KERNEL_ERROR:-$(printf '%s\n' "$SHUNT_LOG_TAIL" | grep -av '^[[:space:]]*$' | tail -n 1)}"
+    SHUNT_ERR="$fail_msg; 回滚到 ${SHUNT_ROLLBACK_BAK} 后 ${unit} 仍未 active (最后状态: ${SHUNT_UNIT_STATE:-unknown})。手工恢复: cp ${SHUNT_ROLLBACK_BAK} ${f} && systemctl restart ${unit}; 查日志: journalctl -u ${unit} -n 50; 备份目录: ${SHUNT_BAK_DIR}${SHUNT_FAILED_CFG_BAK:+; 坏配置已存: ${SHUNT_FAILED_CFG_BAK}}"
+    SHUNT_APPLY_MSG="$SHUNT_ERR"
+    _shunt_apply_render
+    return 1
 }
 
 # ---------- 交互菜单 (只做 read 输入 + 打印; 配置生成一律走上面的 core) ----------
@@ -3696,7 +4155,8 @@ shunt_add_outbound() {
     print_ok "✓ 已写入出站 $name ($typ; 备份: ${SHUNT_BAK_FILE:-无})"
     print_info "⚠ 没有分流到该出口的请求统一走第一个 outbounds 列表项作为默认;"
     print_info "  若只想分流部分站点而剩余直连, 请在规则里加一行 direct(all) 且放在其它规则之后"
-    shunt_apply "$nf"
+    local bak="${SHUNT_BAK_FILE:-}"
+    shunt_apply "$nf" "$SHUNT_NODE" "$bak"
 }
 
 shunt_add_rule() {
@@ -3735,12 +4195,13 @@ shunt_add_rule() {
     local added rule
     added="$(_shunt_result_field "$SHUNT_RESULT_JSON" added)"
     rule="$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"
+    local bak="${SHUNT_BAK_FILE:-}"
     if [[ "$added" == "true" ]]; then
         print_ok "✓ 已写入规则 $rule (备份: ${SHUNT_BAK_FILE:-无})"
     else
         print_warning "规则 $rule 已存在, 未重复写入 (幂等)"
     fi
-    shunt_apply "$nf"
+    shunt_apply "$nf" "$SHUNT_NODE" "$bak"
 }
 
 shunt_del_rule() {
@@ -3751,18 +4212,33 @@ shunt_del_rule() {
         print_error "✗ 删除失败: ${SHUNT_ERR:-未知错误}"
         return 1
     fi
+    local bak="${SHUNT_BAK_FILE:-}"
     print_ok "✓ 已删除规则 #$dn: $(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"
     print_info "  剩余规则: $(_shunt_result_field "$SHUNT_RESULT_JSON" remaining) 条 (备份: ${SHUNT_BAK_FILE:-无})"
-    shunt_apply "$nf"
+    shunt_apply "$nf" "$SHUNT_NODE" "$bak"
 }
 
 shunt_apply() {
-    local nf="$1" sn="${2:-$SHUNT_NODE}"
-    if shunt_apply_core "$nf" "$sn"; then
-        print_ok "✓ 已重启, 分流生效 (节点 $sn)"
+    # $1=yaml $2=节点名(默认当前分流节点) $3=回滚备份(写前那份; 空=取该节点最新备份)
+    local nf="$1" sn="${2:-$SHUNT_NODE}" bak="${3:-}"
+    if shunt_apply_core "$nf" "$sn" "$bak"; then
+        print_ok "✓ 已重启并确认 active, 分流生效 (节点 $sn, 单元 ${SHUNT_UNIT}; 预检 ${SHUNT_PREFLIGHT})"
     else
-        print_error "✗ ${SHUNT_ERR:-配置验证失败, 未重启}"
-        [[ -n "$SHUNT_ERRORS" ]] && printf '%s\n' "$SHUNT_ERRORS" | sed 's/^/    /'
+        case "${SHUNT_APPLY_STATE:-}" in
+            ROLLED_BACK)
+                print_warning "⚠ 新配置未起来, 已自动回滚到写前备份并确认 active (节点 $sn)"
+                print_info "  备份: ${SHUNT_ROLLBACK_BAK:-无}"
+                [[ -n "${SHUNT_KERNEL_ERROR:-}" ]] && print_info "  内核原文: ${SHUNT_KERNEL_ERROR}"
+                ;;
+            ROLLBACK_FAILED)
+                print_error "✗ 回滚后 ${SHUNT_UNIT:-该节点} 仍不 active, 需要手工介入"
+                printf '%s\n' "${SHUNT_ERR:-}" | sed 's/^/    /'
+                ;;
+            *)
+                print_error "✗ ${SHUNT_ERR:-配置验证失败, 未重启}"
+                ;;
+        esac
+        [[ -n "${SHUNT_ERRORS:-}" ]] && printf '%s\n' "$SHUNT_ERRORS" | sed 's/^/    /'
     fi
     return 0
 }
@@ -3773,8 +4249,9 @@ shunt_clear() {
         print_error "✗ 清空失败: ${SHUNT_ERR:-未知错误}"
         return 1
     fi
+    local bak="${SHUNT_BAK_FILE:-}"
     print_ok "✓ 已将节点 $sn 回到纯 direct 直连 (删了 acl + outbounds; 备份: ${SHUNT_BAK_FILE:-无})"
-    shunt_apply "$nf" "$sn"
+    shunt_apply "$nf" "$sn" "$bak"
 }
 
 # (sys_kernel_menu 在此之下)
@@ -4532,42 +5009,47 @@ hy2_machine_shunt_rule_del() {
 }
 
 hy2_machine_shunt_apply() {
-    local name=""
+    local name="" backup=""
     while (($#)); do
         case "$1" in
-            --name)
-                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
-                name="$2"; shift 2 ;;
+            --name|--backup)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --name) name="$2" ;; --backup) backup="$2" ;;
+                esac
+                shift 2 ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
         esac
     done
     _hy2_machine_require_root || return $?
-    local f rc unit
+    local f rc
     f=$(_hy2_machine_node_path "$name"); rc=$?
     case "$rc" in
         0) ;;
         2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
         *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
     esac
+    # 显式回滚目标必须是真实存在的非空文件: 指错了就拒绝, 不猜 (回滚到空文件 = 把节点配置清空)
+    if [[ -n "$backup" ]] && [[ ! -s "$backup" ]]; then
+        hy2_machine_err INVALID_ARGUMENT "--backup 不是存在的非空文件: $backup" 2; return 2
+    fi
 
-    shunt_apply_core "$f" "$name"
+    # apply 的核心状态机在 shunt_apply_core (菜单与 kctl 同一实现):
+    #   0=APPLIED / 1=失败(五态之一, 详见 payload code) / 2·4=参数·不存在
+    shunt_apply_core "$f" "$name" "$backup"
     rc=$?
-    unit="${SHUNT_UNIT:-}"
     case "$rc" in
-        0)
-            hy2_machine_emit "{\"ok\":true,\"applied\":true,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"unit\":$(hy2_json_str "$unit"),\"validated\":true,\"restarted\":true}" ;;
-        1)
-            local errs="[]"
-            [[ -n "${SHUNT_ERRORS:-}" ]] && errs=$(printf '%s\n' "$SHUNT_ERRORS" | hy2_json_list)
-            if [[ -n "${SHUNT_ERRORS:-}" ]]; then
-                printf '__HY2_JSON__{"ok":false,"code":"VALIDATION_FAILED","message":%s,"name":%s,"file":%s,"unit":%s,"validated":false,"restarted":false,"errors":%s}\n' \
-                    "$(hy2_json_str "配置校验失败, 未重启 ${unit}")" "$(hy2_json_str "$name")" \
-                    "$(hy2_json_str "$f")" "$(hy2_json_str "$unit")" "$errs"
+        0|1)
+            # ok / code / validated / restarted / rolled_back / unit / errors[] / log_tail
+            # 全在 payload 里, 机器入口只负责原样输出 + 透传退出码
+            if [[ -n "${SHUNT_APPLY_JSON:-}" ]]; then
+                hy2_machine_emit "$SHUNT_APPLY_JSON"
             else
-                printf '__HY2_JSON__{"ok":false,"code":"SYSTEMCTL_FAILED","message":%s,"name":%s,"file":%s,"unit":%s,"validated":true,"restarted":false,"errors":[]}\n' \
-                    "$(hy2_json_str "${SHUNT_ERR:-重启失败}")" "$(hy2_json_str "$name")" \
-                    "$(hy2_json_str "$f")" "$(hy2_json_str "$unit")"
-            fi ;;
+                hy2_machine_err INTERNAL "${SHUNT_ERR:-apply 失败}" 1
+            fi
+            return "$rc" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2; return 2 ;;
+        4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-节点不存在}" 4; return 4 ;;
         *) hy2_machine_err INTERNAL "${SHUNT_ERR:-apply 失败}" 1 ;;
     esac
     return "$rc"

@@ -38,7 +38,12 @@
 #   kctl.sh server shunt rule add --name N --match domain|keyword|ip|regexp \
 #                                      --value EXPR --outbound T [--json]     (重复=幂等)
 #   kctl.sh server shunt rule delete --name N (--index I | --value EXPR) [--json]
-#   kctl.sh server shunt apply --name N [--json]        -> validate_node_cfg 通过才重启该节点
+#   kctl.sh server shunt apply --name N [--backup BAK] [--json]
+#                                       -> 校验+预检通过才重启; 轮询 is-active 确认 active,
+#                                          失败自动回滚到写前备份 (回滚后也要 active)
+#   ★ 出站名(tag)只允许 [A-Za-z0-9_]（1-32 位）: hysteria 的 ACL 解析器 (Go 的 \w+) 不认
+#     - . @ : 空格 / + 与中文, 写进去内核会 FATAL invalid syntax、节点起不来 → 非法名
+#     一律 INVALID_ARGUMENT/exit 2 且不写文件。
 #   kctl.sh server shunt clear --name N --yes-i-mean-it [--json]
 #   kctl.sh client *                            -> UNSUPPORTED
 #
@@ -231,7 +236,9 @@ cmds = {
         "root_required": True, "restarts_service": False,
         "note": "复用面板 shunt_outbound_add_core（菜单与 kctl 同一实现）；写完不重启，"
                 "需另跑 server shunt apply 才生效；先备份到 /tmp/hy2-shunt-bak；"
-                "口令只回 has_user/has_pass，不回显明文",
+                "口令只回 has_user/has_pass，不回显明文；"
+                "--tag 只接受 [A-Za-z0-9_]（hysteria ACL 解析器不认 - . @ : 等字符），"
+                "非法 → INVALID_ARGUMENT/exit 2 且不写文件",
     },
     "server.shunt.rule.add": {
         "supported": True, "since": 4, "isolated": False, "isolation": iso,
@@ -250,9 +257,14 @@ cmds = {
     },
     "server.shunt.apply": {
         "supported": True, "since": 4, "isolated": False, "isolation": iso,
-        "options": ["--name"], "root_required": True, "restarts_service": True,
-        "note": "复用面板 shunt_apply_core：validate_node_cfg 通过才 restart 该节点的 "
-                "hysteria-server@<name>（default → hysteria-server）；校验失败不重启并回 errors[]，exit 1",
+        "options": ["--name", "--backup"], "root_required": True, "restarts_service": True,
+        "note": "复用面板 shunt_apply_core：静态校验 + 内核预检（候选副本跑真内核解析）都通过才 "
+                "restart 该节点的 hysteria-server@<name>（default → hysteria-server）；"
+                "重启后轮询 systemctl is-active，必须看到 active 才算成功；"
+                "失败自动用写前备份回滚（--backup 可指定，默认取该节点最新备份）并再次确认 active；"
+                "结构化结果 ok/code/validated/restarted/rolled_back/unit/errors[]/log_tail；"
+                "code=ROLLED_BACK（回滚成功）或 ROLLBACK_FAILED（回滚后仍不 active）→ exit 1，"
+                "message 里带内核 FATAL 原文与手工恢复命令",
     },
     "server.shunt.clear": {
         "supported": True, "since": 4, "isolated": False, "isolation": iso,
@@ -1120,6 +1132,52 @@ _kctl_shunt_node_name_ok() {  # 与面板 sanitize_node_name 的合法集合一�
   [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]
 }
 
+# ---- 出站名(tag)字符集: 与面板 shunt_tag_check() 同一套规则, kctl 侧只做快速失败 ----
+#   权威闸在面板 shunt_outbound_add_core / shunt_rule_add_core / shunt_rule_del_core,
+#   这里重复一份是为了在"还没调用面板"时就给出同样的 INVALID_ARGUMENT/exit 2。
+#   依据(真实内核 v2.14.0 实测): ACL 解析器只认 Go 的 \w = [0-9A-Za-z_],
+#   名字里带 - . @ : 空格 / + 或中文 → 内核 FATAL invalid syntax, 节点起不来。
+_kctl_shunt_tag_desc() {
+  printf 'ASCII 字母 A-Z a-z、数字 0-9、下划线 _'
+}
+
+_kctl_shunt_tag_msg() {  # $1=取值 $2=角色 [$3=1 允许内建名] → 非法时打印消息并返回 1
+  local tag="${1:-}" what="${2:-出站名}" allow_builtin="${3:-0}" bad
+  if [[ -z "$tag" ]]; then
+    printf '%s不能为空。允许的字符集: %s（1-32 位）' "$what" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if [[ "$tag" =~ [^A-Za-z0-9_] ]]; then
+    bad=$(printf '%s' "$tag" | grep -ao '[^A-Za-z0-9_]' | tr -d '\n' | head -c 24)
+    printf "%s含非法字符 '%s': '%s'。允许的字符集 = %s（1-32 位）; hysteria 的 ACL 解析器只认这一集; 连字符 -、点 .、@、冒号 :、空格、斜杠 /、加号 +、中文都会让内核 FATAL『invalid syntax』导致节点起不来。请改用例如 pccs5 / pcc_ccs_s5" \
+      "$what" "$bad" "$tag" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if (( ${#tag} > 32 )); then
+    printf '%s过长: %d 字符（最多 32 位）。允许的字符集: %s' "$what" "${#tag}" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if [[ "$allow_builtin" != "1" ]]; then
+    case "$tag" in
+      direct|reject|default)
+        printf "%s '%s' 是内核内建名 (direct / reject / default), 不能作为新的出站名; 请换一个（允许的字符集: %s）" \
+          "$what" "$tag" "$(_kctl_shunt_tag_desc)"
+        return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+_kctl_shunt_rule_tag_prefix() {  # $1=规则文本/表达式 → 是 TAG(matcher:...) 形态则打印 TAG
+  local v="${1:-}"
+  if [[ "$v" =~ ^([^()[:space:]]+)\((domain|suffix|keyword|ip|regexp|geoip|geosite|all): ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$v" =~ ^([^()[:space:]]+)\(all\)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+  return 0
+}
+
 _kctl_shunt_require_root_installed() {  # 写命令公共前置: root + 已安装
   _kctl_require_root || return $?
   _kctl_require_installed || return $?
@@ -1143,9 +1201,9 @@ _kctl_cmd_shunt_outbound_add() {
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
   _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
   [[ -n "$tag" ]] || { _json_fail INVALID_ARGUMENT "缺少 --tag（出站名）" "null" 2; return 2; }
-  [[ "$tag" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { _json_fail INVALID_ARGUMENT "出站名非法: '$tag'（只允许字母数字_- , 1-32 位）" "null" 2; return 2; }
-  if [[ "$tag" == "direct" || "$tag" == "reject" ]]; then
-    _json_fail INVALID_ARGUMENT "出站名 '$tag' 是内核保留字" "null" 2; return 2
+  local tagmsg
+  if ! tagmsg="$(_kctl_shunt_tag_msg "$tag" "出站名" 0)"; then
+    _json_fail INVALID_ARGUMENT "$tagmsg" "null" 2; return 2
   fi
   case "$typ" in
     socks5|http) ;;
@@ -1188,7 +1246,10 @@ _kctl_cmd_shunt_rule_add() {
   [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（匹配表达式）" "null" 2; return 2; }
   [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { _json_fail INVALID_ARGUMENT "--value 不能含换行" "null" 2; return 2; }
   [[ -n "$ob" ]] || { _json_fail INVALID_ARGUMENT "缺少 --outbound（出站名 / direct / reject）" "null" 2; return 2; }
-  [[ "$ob" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { _json_fail INVALID_ARGUMENT "出站名非法: '$ob'" "null" 2; return 2; }
+  local tagmsg
+  if ! tagmsg="$(_kctl_shunt_tag_msg "$ob" "规则里的出站名" 1)"; then
+    _json_fail INVALID_ARGUMENT "$tagmsg" "null" 2; return 2
+  fi
 
   _kctl_shunt_require_root_installed || return $?
   _kctl_shunt_machine "added" __shunt_rule_add --name "$name" --match "$match" --value "$value" --outbound "$ob"
@@ -1212,6 +1273,12 @@ _kctl_cmd_shunt_rule_delete() {
       || { _json_fail INVALID_ARGUMENT "--index 非法: '$index'（从 1 开始）" "null" 2; return 2; }
   else
     [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "--value 不能为空" "null" 2; return 2; }
+    local vtag tagmsg
+    vtag="$(_kctl_shunt_rule_tag_prefix "$value")"
+    if [[ -n "$vtag" ]] && ! tagmsg="$(_kctl_shunt_tag_msg "$vtag" "规则里的出站名" 1)"; then
+      _json_fail INVALID_ARGUMENT "$tagmsg；如需删除历史遗留的非法出站名规则, 请改用 --index <编号> 按编号删除 (编号见 server shunt show)" "null" 2
+      return 2
+    fi
   fi
 
   _kctl_shunt_require_root_installed || return $?
@@ -1221,18 +1288,26 @@ _kctl_cmd_shunt_rule_delete() {
 }
 
 _kctl_cmd_shunt_apply() {
-  local name=""
+  local name="" backup="" has_backup=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --name)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --backup) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--backup 缺少取值" "null" 2; return 2; }; backup="$2"; has_backup=1; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
     esac
   done
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
   _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  if (( has_backup )); then
+    [[ -f "$backup" && -s "$backup" ]] || { _json_fail INVALID_ARGUMENT "--backup 不是存在的非空文件: $backup" "null" 2; return 2; }
+  fi
 
   _kctl_shunt_require_root_installed || return $?
-  _kctl_shunt_machine "applied" __shunt_apply --name "$name"
+  local -a _hargs=(__shunt_apply --name "$name")
+  (( has_backup )) && _hargs+=(--backup "$backup")
+  # 机器入口返回 0=APPLIED / 1=失败(五态之一, code 在 payload 里) → _kctl_shunt_machine
+  # 会把 code/errors/log_tail 原样放进 data 并透传 exit 1 (ROLLED_BACK / ROLLBACK_FAILED 同理)
+  _kctl_shunt_machine "applied" "${_hargs[@]}"
 }
 
 _kctl_cmd_shunt_clear() {

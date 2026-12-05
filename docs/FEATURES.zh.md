@@ -317,11 +317,11 @@
   | 菜单项 | 做什么 | 代码 |
   |---|---|---|
   | 1 查看当前分流 | 打印出站列表 + 规则编号 | `shunt_show`，`3026-3052` |
-  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `shunt_add_outbound`，`3663-3701` |
-  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | `shunt_add_outbound`，`3663-3701` |
-  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填（匹配类型+表达式+出口） | `shunt_add_rule`，`3702-3745` |
-  | 5 删规则 | 按编号删 | `shunt_del_rule`，`3746-3758` |
-  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `shunt_clear`，`3770-3781` |
+  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `shunt_add_outbound`，`4122-4160` |
+  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | `shunt_add_outbound`，`4122-4160` |
+  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填（匹配类型+表达式+出口） | `shunt_add_rule`，`4162-4219` |
+  | 5 删规则 | 按编号删 | `shunt_del_rule`，`4207-4219` |
+  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `shunt_clear`，`4246-4257` |
 - **写进去长什么样**：
 
   ```yaml
@@ -344,12 +344,26 @@
     | 命令 | 作用 | 关键契约 |
     |---|---|---|
     | `server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` | 加一条出站 | tag 重复 → `CONFLICT`/5；type/端口非法 → 2；写完**不重启**（`applied:false`） |
-    | `server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | 加一条 `T(match:EXPR)` 规则 | `--outbound` 不在 outbounds 里且不是内建 `direct`/`reject` → 4；同一条规则重复 → `added:false` + exit 0（幂等） |
+    | `server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | 加一条 `T(match:EXPR)` 规则 | `--outbound` 不在 outbounds 里且不是内建 `direct`/`reject`/`default` → 4；出站名非法 → 2（见下方字符集约束）；同一条规则重复 → `added:false` + exit 0（幂等） |
     | `server shunt rule delete --name N (--index I \| --value EXPR)` | 删一条规则 | 二选一；越界/找不到 → 4 |
-    | `server shunt apply --name N` | 让改动生效 | `validate_node_cfg` 通过才 `restart hysteria-server@N`（default → `hysteria-server`）；校验失败**不重启**、回 `errors[]`、exit 1 |
+    | `server shunt apply --name N [--backup BAK]` | 让改动生效 | ① 静态校验 → ② **内核预检**（候选副本 + 随机高位端口，真内核解析）→ ③ `restart hysteria-server@N`（default → `hysteria-server`）→ ④ **轮询 `systemctl is-active`（0.5s×10s）看到 `active` 才算成功**；失败**自动回滚**到写前备份（`--backup` 可指定，默认该节点最新备份）并**再次确认 active**。结果三态：`code=OK`/exit 0、`ROLLED_BACK`/exit 1、`ROLLBACK_FAILED`/exit 1（message 带备份路径与手工恢复命令）；另有 `VALIDATION_FAILED`/`PREFLIGHT_FAILED`/`RESTART_FAILED`（无备份可回滚） |
     | `server shunt clear --name N --yes-i-mean-it` | 回到纯 direct | 必须带护栏参数（否则 exit 2），删 `acl`+`outbounds`，其余配置保留 |
+  - **出站名（tag）字符集（硬约束）**：hysteria 的 ACL 解析器 `extras/outbounds/acl/parse.go` 用 `^(\w+)\s*\(...\)$` 定界，Go 的 `\w = [0-9A-Za-z_]`。用真内核 v2.14.0 实测（证据 `/tmp/hy2-shuntfix/exp/acl-charset.out`）：
+    | 出站名 | ACL | 内核结果 |
+    |---|---|---|
+    | `pccs5` | `pccs5(domain:api.ipify.org)` | ✅ server up |
+    | `pcc_ccs_s5` | `pcc_ccs_s5(domain:api.ipify.org)` | ✅ server up |
+    | `PCC5Up` / `12345` | 同名规则 | ✅ server up |
+    | `pcc-ccs-s5` | 同名规则 | ❌ `invalid syntax`（2026-12-05 事故同款） |
+    | `pcc.ccs.s5` | 同名规则 | ❌ `invalid syntax` |
+    | `pcc@ccs` / `pcc:ccs` | 同名规则 | ❌ `invalid syntax` |
+    | `中文出站` / `pcc ccs` | 同名规则 | ❌ `invalid syntax` |
+    | `pcc/ccs` / `pcc+ccs` | 同名规则 | ❌ `invalid syntax` |
+
+    **结论：只允许 ASCII 字母、数字、下划线，1-32 位；`direct`/`reject`/`default` 是内核内建名，不能当新出站名。** 写入前统一过 `shunt_tag_check`（`hy2-panel-b.sh:3129`）：不合法直接 `INVALID_ARGUMENT`/exit 2 且**不写文件**，错误信息里写明允许的字符集与替代例子。`rule add --outbound` 与 `rule delete --value` 里的出站名同样校验（`--value` 是整条 `TAG(matcher:...)` 形态时校验 TAG 段；要清历史遗留的非法名规则请用 `--index`）。另外内核会把出站名转小写，所以**查重忽略大小写**。
+
   - **写命令共同约定**：要 root（非 root → 6）；写前备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败就拒绝写**（fail-closed）；单行 JSON；口令只回 `has_user`/`has_pass`；写 yaml 用「临时文件 + 原子替换」，写前还用 `yaml.safe_load` 自检新内容。
-  - **唯一实现**：`hy2-panel-b.sh` 里 `shunt_backup_core`（`3065-3084`）、`_shunt_yaml_edit`（`3110-3496`）、`shunt_outbound_add_core`（`3497`）、`shunt_rule_add_core`（`3536`）、`shunt_rule_del_core`（`3577`）、`shunt_clear_core`（`3608`）、`shunt_apply_core`（`3639`）——菜单只读输入、kctl 机器入口只做参数解析，两边调的是同一批函数。
+  - **唯一实现**：`hy2-panel-b.sh` 里 `shunt_backup_core`（`3065-3090`）、`shunt_tag_check`（`3129`，出站名字符集闸）、`_shunt_yaml_edit`（`3171-3557`）、`shunt_outbound_add_core`（`3563`）、`shunt_rule_add_core`（`3606`）、`shunt_rule_del_core`（`3649`）、`shunt_clear_core`（`3690`）、`shunt_apply_core`（`3977`）——菜单只读输入、kctl 机器入口只做参数解析，两边调的是同一批函数。
 - **风险（这块风险最高，请先备份）**：
   1. **菜单里改完会自动重启该节点**（`shunt_apply` → `shunt_apply_core`，`3639-3662`）= 断流几秒；**kctl 的 outbound add / rule add / rule delete / clear 不自动重启**，要再跑 `server shunt apply`（或菜单里的"重启生效"）。这是为了让 PCC 能先攒一批改动再一次重启。
   2. **有自动备份了**：所有分流写操作（菜单与 kctl）写前都把节点 yaml 复制到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败直接拒绝写**。注意 `/tmp` 重启就没，重要节点仍建议自己另存一份。
@@ -465,7 +479,7 @@
 | **服务端 HTTP/3 之外的入站协议** | ❌ 不存在 | 单协议：只有 `hysteria2`（`kctl.sh` 里 `protocol` 字段恒为 `hysteria2`）。 |
 | **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:806-815`），所以"更新面板"= 改仓库文件。 |
 | **中继的自动备份与回滚** | ❌ 不存在 | 中继仍只有手改 `relay.conf`；**分流已补上**自动备份（见上一条）。 |
-| **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:3497-3781`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；`apply` 校验不过不重启。**未在真机 systemd 上验证重启行为**（伪根 + 桩 systemctl 验证）。 |
+| **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:3563-4257`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；出站名只允许 `[A-Za-z0-9_]`（`shunt_tag_check`，`3129`）；`apply` = 静态校验 + 内核预检 + 重启后轮询 `is-active`，失败自动回滚并再次确认 `active`。**重启/回滚的真实 systemd 行为未在真机验证**（伪根 + 桩 systemctl + 真内核预检验证），仍建议首次在低峰期用测试节点跑一遍 `apply`。 |
 
 ---
 

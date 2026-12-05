@@ -65,7 +65,8 @@ bash kctl.sh server shunt outbound add --name n1 --tag web01 --type http \
 bash kctl.sh server shunt rule add --name n1 --match domain|keyword|ip|regexp \
      --value netflix.example.com --outbound socks01 --json     # 重复规则幂等：added:false + exit 0
 bash kctl.sh server shunt rule delete --name n1 (--index 2 | --value 'domain:a.example.com') --json
-bash kctl.sh server shunt apply --name n1 --json               # validate_node_cfg 通过才 restart 该节点
+bash kctl.sh server shunt apply --name n1 [--backup BAK] --json   # 校验+内核预检通过才重启; 轮询 is-active 确认 active,
+                                                                  # 失败自动回滚到写前备份并再次确认 active
 bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+outbounds（缺护栏参数 exit 2）
 ```
 
@@ -74,7 +75,10 @@ bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+
 `supported` 与 `isolated:false`（HY2 没有来源概念）。分流写命令（`server.shunt.outbound.add` /
 `rule.add` / `rule.delete` / `apply` / `clear`）在 `capabilities` 中如实标 `supported:true`；
 **写前一律备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，备份失败就拒绝写**；口令只回
-`has_user`/`has_pass`。中继的写操作仍需交互确认，仍只在面板菜单里做，`capabilities` 中标
+`has_user`/`has_pass`。**出站名只允许 ASCII 字母/数字/下划线**（hysteria 的 ACL 解析器
+不认 `-` `.` `@` `:` 等字符，写进去节点会 FATAL 起不来）：非法名直接 `INVALID_ARGUMENT`/exit 2
+且不写文件。`apply` 不再用 `systemctl restart` 的返回码判成功——重启后必须轮询到 `active`，
+否则自动回滚到写前备份并再次确认 `active`（`code=ROLLED_BACK` / `ROLLBACK_FAILED`，均 exit 1）。中继的写操作仍需交互确认，仍只在面板菜单里做，`capabilities` 中标
 `supported:false` 并给出 `reason`。
 
 > 每个功能到底有没有实现、怎么用、有什么坑：见 **[`docs/FEATURES.zh.md`](docs/FEATURES.zh.md)**
