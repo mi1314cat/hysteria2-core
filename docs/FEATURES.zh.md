@@ -807,6 +807,136 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 
 ---
 
+### 3.25 单节点导出：`server node export`（🚧 本次新增，只读）
+
+给「单节点分享」用的一个新命令：把**某一份节点配置**翻译成 mihomo / sing-box / xray 能吃的样子，
+顺便给出分享链接。它**只读**（不写文件、不重启、不需要 root），事实只有三处来源：
+节点 yaml（`listen`/`tls`/`auth`/`obfs`/`ech`/`bandwidth`）、证书文件（SAN + DER 指纹）、
+ECH pem 的 `ECH CONFIGS` 块。
+
+```bash
+kctl.sh server node export --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> \
+                           [--host <公网地址>] [--reveal] [--json]
+```
+
+| format | 产物 | 说明 |
+|---|---|---|
+| `hysteria` | 原生客户端 yaml | 含 `tls.sni`/`insecure`/`pinSHA256`/`tls.ech`(base64)/`obfs`/`transport.udp.hopInterval`/socks5+http |
+| `share-url` | `hysteria2://…` URI | mihomo / Clash 可直接导入；含 `insecure`/`sni`/`alpn`/`obfs`/`upmbps`/`downmbps`/`mport`/`ech` |
+| `mihomo` | `proxies:` yaml 片段 | `type: hysteria2` + `ports`/`hop-interval` + `ech-opts` + `fingerprint` + `up/down` |
+| `sing-box` | `outbounds` JSON 片段 | `server_ports` 必须是**冒号**（`59860:59875`；连字符会 `bad port range`），且要同时给 `hop_interval`；`tls.ech.config` 必须是 **PEM**（base64 会 `invalid ECH configs pem`） |
+| `xray` | **恒 `supported:false`** | xray 没有 hysteria2 出站（实测 `xray run -test` → `infra/conf: unknown config id: hysteria2`）。不编假配置 |
+
+**凭据处理**：默认脱敏（`auth`/`obfs` 只给前缀 + `…`），`--reveal` 才给完整；
+但**分享链接例外**——链接里必须是完整凭据才能用，所以 `data.contains_credentials=true`，
+`warnings[]` 里明确写「含完整授权密码，请勿公开发布」。
+
+**端口跳跃**：URI 用 `mport=起-止`；mihomo 用 `ports` + `hop-interval`；sing-box 用
+`server_ports:["起:止"]` + `hop_interval`。三种写法都真机实测过（见 `docs/ECH-GATE.md`）。
+
+**ECH 闸门**：节点 `ech.keyPath` 存在时，只有**能携带 `tls.ech`** 的客户端才给配置：
+
+| 客户端 | 带 ECH 的字段 | 实测结论 |
+|---|---|---|
+| hysteria v2.12.3 | `tls.ech: <base64>` | ✅ 连上（`connected to server`） |
+| mihomo v1.19.32 | `ech-opts: {enable, config: <base64>}` | ✅ 连上；**换错的 ECH 配置必失败**（`CRYPTO_ERROR 0x150`）→ 证明它真用了 ECH |
+| sing-box v1.14.7 | `tls.ech: {enabled, config: <ECH CONFIGS pem>}` | ✅ 连上；错的 PEM → 同样 `CRYPTO_ERROR 0x150` |
+| xray 26.11.9 | 无 hysteria2 出站 | ❌ 恒 `supported:false` + reason |
+
+**实测推翻了一个用户假设**：节点开 ECH **不是访问控制**——不带 ECH 的客户端（hysteria 原生、
+mihomo、sing-box 都试过）照样能连上，只是 SNI 明文暴露。所以 ECH 闸门的语义是
+「不给你一份『看起来安全、其实没加密 SNI』的配置」，不是「挡住拿不到 tls.ech 的客户端」。
+细节与错误原文见 `docs/ECH-GATE.md`。
+
+**sni 口径**（与面板 `node_export_client` 一致）：`sni` 取**证书 SAN**，不是 `masquerade` 域名
+（两者不一致时 quic-go 服务端直接 `CRYPTO_ERROR 0x150`）；证书不是公共 CA 签发 →
+`insecure: true` + `pinSHA256`。
+
+**默认对外地址**的取值顺序：`--host` > `$INSTALL_DIR/nodes/<名>/share.txt|client.yaml` 里的地址 >
+`ip route get 1.1.1.1` 的 src > `hostname -I` 首个地址。全程不联网。
+
+### 3.26 中继服务端可写：`server relay server set|show`（🚧 本次新增）
+
+以前「中继服务端」只能读（`relay list` 里汇总），PCC 的三步向导第 1 步因此只能显示空白。
+现在补上写能力，落地文件仍是面板 `relay_server_info` 直接 `source` 的那个：
+
+```bash
+kctl.sh server relay server show [--json]                       # 只读（认证只回 auth_set）
+kctl.sh server relay server set --addr <host:port> [--auth <pwd>] [--sni <s>] \
+                                [--from-node <本机节点名>] [--json]
+```
+
+* `--from-node N`：自动从该节点抄 `127.0.0.1:<首端口>`、`auth.password`、证书 SAN 当 sni，
+  并写 `RS_NODE=N`（渲染中继配置时靠它抄 obfs/ECH/跳跃）；显式 `--addr/--auth/--sni` 覆盖导入值；
+* **局部更新**：没给的字段保留原值（只改 addr 不会丢 auth/SNI）；
+* 写前备份到 `/tmp/hy2-relay-server-bak`（备份失败 → `BACKUP_FAILED`/exit 1 且**拒绝写**）；
+  **原子写**（同目录临时文件 + `fsync` + `rename`，权限 `0600`，因为文件里有 auth 密码）；
+  内容没变 → `changed:false` + exit 0（**幂等**）；
+* **只改文件不重启**：`pending_apply:true`，要让配置生效必须再跑 `server relay apply`
+  （PCC 向导第 3 步）。非 root → exit 6。
+
+### 3.27 按用户分流出站：同一节点、不同出口（面板 🚧 本次新增；kctl 入口待 kctl.sh 落地）
+
+- **是什么**：同一个节点、同一份 yaml、同一个目标地址，**按客户端认证的用户名**决定走哪个出站。
+  例如 alice 走公司出口的 socks5、bob 直连、carol 直接封掉 —— 三个人连的是**同一个节点**。
+  （用户说的"HY2 最新玩法：按用户分流，同一个节点可以走不同出口"就是这个。）
+- **内核要求：hysteria ≥ 2.14.0**（硬闸，不是建议）。
+  - 上游 <https://v2.hysteria.network/docs/advanced/ACL/> 原文：
+    "Starting with version 2.14.0, ACL rules are written as expressions that can look at the
+    destination, the protocol, the client's address and the client's authentication ID."
+    其中 `auth.id` = 客户端认证 ID；`auth.type: userpass` 时就是 userpass 里的**用户名**。
+  - 2.14 之前的 legacy 语法**没有** `user:` 这类匹配器（地址类型只有 IP / CIDR / 域名 / 后缀 / geoip / geosite / all）。
+  - **真机实测（2026-12-06，RN，两用户 + 两出站 + 同一目标 `http://127.0.0.1:39002`）**：
+
+    | 内核 | 写法 | 结果 |
+    |---|---|---|
+    | v2.12.3（RN 现役） | `acl.rules` + `auth.id == "alice"` | 配置**照常启动**（`server up and running`），但规则被**静默忽略** → 谁都不匹配 → 默认出站接管 → alice/bob 全走 socks5 |
+    | v2.12.3 | legacy `viasocks(user:alice)` | 同样照常启动，`user:alice` **永不匹配** → 两者都落到 `direct(all)` |
+    | v2.14.0 | `acl.rules` + `auth.id == "alice"` | alice → socks5 出站（假 socks5 收到 `CONNECT`），bob → `direct`，**出口确实不同** |
+
+    也就是说 <2.14.0 上这件事**不报错、不生效**（比报错更危险）→ 所以写入前先查内核版本，
+    不满足直接 `UNSUPPORTED`/exit 3，并回 `{required_kernel, kernel_version}`（`user_acl_version_ok()`）。
+    证据：`/tmp/hy2-sync/exp/2123-functional.txt`、`2140-probe.txt`、`e2e-generated.txt`。
+- **怎么配（面板）**：`1 服务端 → 5 分流管理 → 7 按用户分流出站`
+  1. 先在这个节点上把出站建好（同一菜单 `2 加 socks5 出站` / `3 加 http 出站`）；
+  2. 选 `7`：它会先列出该节点 `auth.userpass` 里的用户名（**只列名字，不显示口令**）；
+  3. 填用户名，再选做法：① 走某个出站（不同出口）② `direct` 直连 ③ `reject` 封掉；
+  4. 写完自动走 `shunt_apply_core()`（静态校验 → 内核预检 → 重启 → 轮询 is-active，失败自动回滚）。
+
+  写出来的形态：
+
+  ```yaml
+  acl:
+    rules:
+      - outbound: viasocks
+        match: 'auth.id == "alice"'
+      - legacy: |
+          direct(all)          # 老 inline 规则原样搬进来，顺序不变
+  ```
+- **老节点会自动迁语法**：内核只允许 `acl.file` / `acl.inline` / `acl.rules` / `acl.rulesFile` **四选一**
+  （实测报 `invalid config: acl: only one of acl.file, acl.inline, acl.rules and acl.rulesFile can be set`）。
+  所以给还在用 `acl.inline` 的节点加按用户规则时，实现会把已有 inline 规则**整体搬进 `acl.rules` 的一个
+  `legacy: |` 块**（2.14 起 rules 里允许混 legacy），再把按用户规则插到**最前面** —— 顺序不乱、老规则照旧生效。
+  用 `acl.file` / `acl.rulesFile` 引外部文件的节点**拒绝写**（exit 5），先 `hysteria acl translate` 再改。
+- **客户端怎么选用户**：客户端配置里 `auth: 用户名:口令`（服务端 `auth.type: userpass`）；
+  内核日志能看到 `client connected {"id": "alice"}`。同一个用户名可多设备同时用（= 同一人所有设备一个出口）。
+- **兜底规则很重要**：只有匹配到 `auth.id` 的用户才走你指定的出口，**没配规则的用户走 acl 里的兜底规则**
+  （没有兜底就是 `outbounds` 的第一项 → 常见现象是"其余人莫名其妙也走了代理"）。想让其余人直连，
+  最后补一条 `direct(all)`（菜单 `4 加分流规则`）。
+- **风险**：
+  1. **用户名是身份凭据的一部分**：改用户名 = 改凭据，所有用它的客户端要重新导入；改 `auth.userpass` 要**重启节点**（`1 → 1 → 3`）。
+  2. 内核 <2.14.0 会**静默不生效** → 面板硬闸拒绝写；升级走 `4 系统与内核 → 1 内核安装/升级`（会重启全部节点）。
+  3. 按用户规则**插在最前面**：hysteria 是"自上而下、第一条命中就停"，手改顺序时别把兜底 `direct(all)` 放到前面。
+  4. 只支持 `auth.type: userpass`；`password` 单口令模式没有"用户"概念（`auth.id` 恒为 `user`）。
+  5. 写入后 `apply` 会重启该节点（断流几秒），与其它分流写命令同一套回滚保护。
+- **kctl 入口**（🚧 待 kctl.sh 的下一次提交，本 commit 未含 `kctl.sh`，原因见 §5）：
+  `server shunt rule add --name N --match user --value <用户名> --outbound <tag>`、
+  `server nodes` 里的 `auth{type,user_count,users[]}`、`server auth users list`（只读，只列名）。
+  **面板入口现在就能用**。
+- **唯一实现**：`shunt_user_rule_add_core()`（写 + 备份 + 三道闸）、`shunt_user_name_check()`（用户名字符集）、
+  `user_acl_version_ok()`（内核版本闸）、`_shunt_yaml_edit()`（YAML 引擎，inline → rules 迁移也在这里）、
+  `node_auth_summary()`（列用户名，菜单与机器入口共用）、菜单 `shunt_add_user_rule()`。
+
 ## 4. 明确不存在的功能（别找了）
 
 下面这些**经常被误以为有**，但代码里确实没有（写了"不存在"就是不存在，不是"没做好"）：
@@ -825,7 +955,7 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 | **服务端 HTTP/3 之外的入站协议** | ❌ 不存在 | 单协议：只有 `hysteria2`（`kctl.sh` 里 `protocol` 字段恒为 `hysteria2`）。 |
 | **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:1234-1243`），所以"更新面板"= 改仓库文件。 |
 | ~~中继的自动备份与回滚~~ | ✅ **本次已补** | `server relay mapping add/remove` 写前备份 `relay.conf`（`/tmp/hy2-relay-bak`，失败拒绝写）；`server relay apply` 下发前备份 `client-relay.yaml` + 单元，失败自动回滚并重启确认（`rolled_back`/`ROLLBACK_FAILED`）。见 §3.24。 |
-| **在 Web 里改中继服务端（`relay-server.conf`）** | ❌ 暂缺 | 本版 kctl 只开放映射增删 + 应用；服务端地址/认证仍要在面板菜单 `2 → 9 → 5` 写一次（PCC 向导第 1 段只读展示）。 |
+| **在 Web 里改中继服务端（`relay-server.conf`）** | ✅ **本次已补** | `kctl server relay server set --addr/--auth/--sni/--from-node`（备份 + 原子写 + 幂等）+ `server relay server show`（认证只回 `auth_set`），见 §3.26。PCC 向导第 1 步因此可编辑；仍需第 3 步 `relay apply` 才生效。 |
 | **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:4046-4740`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；出站名只允许 `[A-Za-z0-9_]`（`shunt_tag_check`，`3612`）；`apply` = 静态校验 + 内核预检 + 重启后轮询 `is-active`，失败自动回滚并再次确认 `active`。**重启/回滚的真实 systemd 行为未在真机验证**（伪根 + 桩 systemctl + 真内核预检验证），仍建议首次在低峰期用测试节点跑一遍 `apply`。 |
 
 ---
@@ -950,6 +1080,9 @@ kctl server shunt rule add
 kctl server shunt rule delete
 kctl server shunt apply
 kctl server shunt clear
+kctl server node export
+kctl server relay server show
+kctl server relay server set
 VERIFY -->
 
 ---

@@ -347,6 +347,31 @@ cmds = {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "alias_of": "server.node.delete",
     },
+    # ---- 只读: 单节点导出 (四类客户端配置片段 + 分享链接; ECH 闸门) ----
+    "server.node.export": {
+        "supported": True, "since": 9, "isolated": False, "isolation": iso,
+        "options": ["--name", "--format", "--host", "--reveal"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"format": "all", "host": "自动(节点 share.txt > 内核出口源地址 > hostname -I)",
+                     "reveal": "关(凭据脱敏, 只显示前缀)"},
+        "note": "从节点 yaml + 本机证书/指纹/obfs/ECH **只读**生成四类客户端配置片段与分享链接。"
+                "--format: hysteria(原生 yaml) | mihomo(proxies 片段) | sing-box(outbounds JSON) | "
+                "xray(恒 supported:false) | share-url(hysteria2:// URI) | all(默认, 全给)。"
+                "凭据默认脱敏（auth/obfs 只给前缀+…），--reveal 才给完整；**分享链接例外**："
+                "里面必须是完整凭据才能用 → data.contains_credentials=true + warnings 明确标注"
+                "『请勿公开』。sni/insecure/pinSHA256 与面板 node_export_client 同口径"
+                "（sni 取证书 SAN，≠masquerade 域名；自签/未知签发者 → insecure=true + pinSHA256）。"
+                "端口跳跃: URI 用 mport=<起-止>，mihomo 用 ports+hop-interval，sing-box 用 "
+                "server_ports=['起:止']（注意 sing-box 是冒号）。"
+                "ECH 闸门: 节点 ech 开启时，只有能携带 tls.ech 的客户端才给配置；实测 hysteria v2.12.3 / "
+                "mihomo 1.19.32(ech-opts.config) / sing-box 1.14.7(tls.ech.config, 必须 PEM) 三家都支持，"
+                "xray **没有 hysteria2 出站**（实测 26.11.9: unknown config id: hysteria2）→ 恒 false + reason。"
+                "实测同时证明: 节点开 ECH **不是访问控制**（不带 ECH 的客户端照样连上，只是 SNI 明文）。"
+                "data: {name,host,port,port_spec,hop{},auth{password_set,password_masked},"
+                "obfs{},tls{sni,insecure,pin_sha256,ech{enabled,public_name,config_list,gate{}}},"
+                "formats{hysteria,mihomo,sing-box,xray,share_url}{supported,config,share_url,reason},"
+                "warnings[],share_url,contains_credentials,masked}",
+    },
     # ---- 写: 节点启停 (systemd 单元; 状态机在面板 node_ctl_core, 唯一实现) ----
     "server.node.start": {
         "supported": True, "since": 7, "isolated": False, "isolation": iso,
@@ -441,6 +466,32 @@ cmds = {
                 "relay.conf 0 条映射 → 终态是\"已停止\"(停掉并 disable 中继客户端), code=OK/stopped:true。"
                 "返回 {ok,code,applied,restarted,stopped,final_state,generated,service,"
                 "kernel_error,log_tail[],rolled_back,backup,conf_file}",
+    },
+    # ---- 中继服务端（relay-server.conf）: 只读 show / 唯一写 set ----
+    "server.relay.server.show": {
+        "supported": True, "since": 9, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False, "restarts_service": False,
+        "note": "只读展示中继服务端配置（$INSTALL_DIR/relay-server.conf 的 RS_ADDR/RS_AUTH/RS_SNI/RS_NODE）。"
+                "认证密码只回 auth_set，**绝不回显明文**；把关联节点(RS_NODE)的 obfs/ECH/端口跳跃事实也一并给出。"
+                "文件不存在时会像面板 relay_server_info 一样回退到本机 default 节点（fallback.used=true 明示）。"
+                "data: {conf_file,present,addr,sni,auth_set,node,fallback{},association{},"
+                "client_config{present},service{active,enabled},ready,pending_apply,note}",
+    },
+    "server.relay.server.set": {
+        "supported": True, "since": 9, "isolated": False, "isolation": iso,
+        "options": ["--addr", "--auth", "--sni", "--from-node"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "note": "写 $INSTALL_DIR/relay-server.conf（面板 relay_server_info 直接 source 的同一个文件）。"
+                "这是 PCC『中继与分流』向导第 1 步（服务端）**可编辑**的后端能力——本版之前 relay 只有只读"
+                "命令，第 1 步因此只能是空白。"
+                "--from-node <本机节点名>: 自动抄该节点的首端口(127.0.0.1:端口)、auth 密码、证书 SAN 当 sni，"
+                "并写 RS_NODE=<节点名>（渲染中继配置时靠它抄 obfs/ECH/跳跃）。显式 --addr/--auth/--sni 覆盖导入值。"
+                "局部更新: 没给的字段保持原值（只改 addr 不会丢 SNI/auth）。"
+                "写前把旧文件备份到 /tmp/hy2-relay-server-bak（备份失败 → BACKUP_FAILED/exit 1 且拒绝写）；"
+                "原子写（同目录临时文件 + fsync + rename，权限 0600）；内容没变 → changed:false + exit 0（幂等）。"
+                "**只改文件不重启**：要让配置生效还得跑 server relay apply。"
+                "非 root → exit 6；--addr 必须是 host:port（v6 用 [::1]:端口）；端口越界/非法 → INVALID_ARGUMENT/exit 2。"
+                "data: {ok,code,changed,conf_file,backup,addr,sni,node,auth_set,association{},pending_apply,note}",
     },
     "server.relay.add": {
         "supported": False, "isolated": False, "deprecated": True,
@@ -1108,21 +1159,65 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
             obfs_type = s.split(":", 1)[1].strip().strip('"').strip("'")
         elif s.startswith("password:"):
             obfs_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+    # ---- auth: 类型 / 是否设了口令 / userpass 的用户名清单(只列名, 绝不回显口令) ----
+    #   和 obfs 一样是纯缩进扫描(不依赖 pyyaml)，同时认 block 与 flow 两种写法:
+    #     auth: {type: userpass, userpass: {alice: pw1, bob: pw2}}
+    #     auth:
+    #       type: userpass
+    #       userpass:
+    #         alice: pw1
     auth_type, auth_set = "", False
-    in_auth = False
+    auth_users = []
+    in_auth = in_up = False
+    up_ind = -1
+
+    def _flow_users(blob):
+        m = re.search(r"userpass\s*:\s*\{([^}]*)\}", blob)
+        out = []
+        if m:
+            for part in m.group(1).split(","):
+                k = part.split(":", 1)[0].strip().strip('"').strip("'")
+                if k:
+                    out.append(k)
+        return out
+
     for raw in text.splitlines():
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
+        ind = len(raw) - len(raw.lstrip(" \t"))
         if not raw.startswith((" ", "\t")):
             in_auth = raw.startswith("auth:")
+            in_up = False
+            if in_auth and "userpass" in raw and "{" in raw and not auth_users:
+                auth_users = _flow_users(raw)
             continue
         if not in_auth:
             continue
-        if s.startswith("type:"):
-            auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
-        elif s.startswith("password:"):
-            auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+        if not in_up:
+            if s.startswith("userpass:"):
+                in_up = True
+                up_ind = ind
+                rest = s.split(":", 1)[1].strip()
+                if rest.startswith("{") and not auth_users:
+                    auth_users = _flow_users(s)
+                continue
+            if s.startswith("type:"):
+                auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
+            elif s.startswith("password:"):
+                auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+            continue
+        if ind <= up_ind:
+            in_up = False
+            if s.startswith("type:"):
+                auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
+            elif s.startswith("password:"):
+                auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+            continue
+        if ":" in s:
+            k = s.split(":", 1)[0].strip().strip('"').strip("'")
+            if k:
+                auth_users.append(k)
     if not sni:
         sni = cert_domain(cert)
     # ---- 端口跳跃(hop): listen 形如 ":30000-30009" / "[::]:30000-30009" / "0.0.0.0:30000-30009" ----
@@ -1197,7 +1292,10 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         # obfs{type,enabled,password_set} / auth{type,password_set}: 只报存在性, 不回显口令
         "obfs": {"type": obfs_type, "enabled": bool(obfs_type and obfs_type != "none"),
                  "password_set": obfs_set},
-        "auth": {"type": auth_type or "password", "password_set": auth_set},
+        # auth{type, password_set, user_count, users[]}: users 只有名字, 不含口令;
+        # user_count 供 PCC 判"这个节点能不能做按用户分流" (userpass 且 >=2 个用户才有意义)
+        "auth": {"type": auth_type or "password", "password_set": auth_set,
+                 "user_count": len(auth_users), "users": auth_users},
         "sni": sni,
         "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
         "state": state,
@@ -2307,6 +2405,805 @@ PY
   fi
   _json_fail "${code:-INTERNAL}" "${msg:-防火墙操作失败}" "${data:-null}" "$prc"
   return "$prc"
+}
+
+# ------------------------------------------------------------------ node export (只读)
+# 单节点导出：从**节点 yaml + 本机证书/指纹/obfs/ECH** 生成四类客户端配置片段 + 分享链接。
+#
+# 设计约束（与全项目一致）：
+#   * **纯只读**：不写文件、不重启、不改任何配置、不需要 root；
+#   * 事实来源只有三处：节点 yaml（listen/tls/auth/obfs/ech/bandwidth）、证书文件（SAN + DER 指纹）、
+#     ECH pem（ECH CONFIGS 块）。sni / insecure / pinSHA256 的判定口径与面板 node_export_client 一致
+#     （sni 必须等于证书 SAN，否则 quic-go 服务端 TLS 校验直接 CRYPTO_ERROR 0x150）；
+#   * 凭据默认**脱敏**（auth/obfs 只给前缀 + …，--reveal 才给完整）；但分享链接例外：
+#     用户明确要"能直接用的链接"，链接里必须有完整凭据 → 结果里 warnings 明确标注含凭据；
+#   * ECH 闸门：节点开了 ECH 时，只有**能把 tls.ech 带走**的客户端才给配置。
+#     实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7，真机差分测试见
+#     docs/ECH-GATE.md）：三家都支持；xray **没有 hysteria2 出站**，恒 supported:false。
+_kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址（不含端口）
+  local install="$1" name="$2" h=""
+  # 1) 面板导出过的 share.txt/client.yaml 里的地址最可信（它知道本机对外该用哪个 v6）
+  local f
+  for f in "$install/nodes/$name/share.txt" "$install/nodes/$name/client.yaml"; do
+    [[ -f "$f" ]] || continue
+    h="$(sed -n 's/^hysteria2:\/\/[^@]*@\[\([0-9a-fA-F:]*\)\].*/\1/p' "$f" 2>/dev/null | head -1)"
+    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+    h="$(sed -n 's/^server: *\([0-9a-fA-F:.]\+\).*/\1/p' "$f" 2>/dev/null | head -1)"
+    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  done
+  # 2) 内核实际选中的出口源地址（不联网、不查外网 API）
+  h="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1)"
+  [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  # 3) 兜底 hostname -I 第一个非回环地址
+  h="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^$' | head -1)"
+  printf '%s' "${h:-127.0.0.1}"
+}
+
+_kctl_cmd_node_export() {
+  local name="" fmt="all" host="" reveal=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --format) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--format 缺少取值" "null" 2; }; fmt="$2"; shift 2 ;;
+      --host)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--host 缺少取值" "null" 2; }; host="$2"; shift 2 ;;
+      --reveal) reveal=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> --host H --reveal)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  case "$fmt" in
+    hysteria|mihomo|sing-box|xray|share-url|all) ;;
+    *) _json_fail INVALID_ARGUMENT "--format 只支持 hysteria|mihomo|sing-box|xray|share-url|all（收到 '$fmt'）" "null" 2; return 2 ;;
+  esac
+  if [[ -n "$host" ]]; then
+    # 只接受 IP / 域名（不含空格、不含 scheme）；v6 由 python 侧补方括号
+    # 只接受纯 IP/域名（可带 v6 方括号）；用 grep -E 而不是 [[ =~ ]]：后者的 [] 转义在各 bash 版本里不一致
+    printf '%s' "$host" | grep -Eq '^[A-Za-z0-9._:][A-Za-z0-9._:[:space:]-]*$|^\[[0-9A-Fa-f:.]+\]$' \
+      || { _json_fail INVALID_ARGUMENT "--host 非法（要求纯 IP/域名）: '$host'" "null" 2; return 2; }
+  fi
+
+  local f; f="$(_kctl_node_yaml "$name")"
+  if [[ ! -f "$f" ]]; then
+    _json_fail NOT_FOUND "节点不存在: $f（server nodes 可以看现有节点名）" "null" 4
+    return 4
+  fi
+
+  local etc install defhost
+  etc="$(_kctl_etc_dir)"; install="$(_kctl_install_dir)"
+  defhost="$(_kctl_export_default_host "$install" "$name")"
+  _kctl_emit "$(python3 - "$etc" "$f" "$name" "$fmt" "$host" "$reveal" "$defhost" "$install" <<'PY'
+import base64, hashlib, json, os, re, subprocess, sys, urllib.parse
+
+etc, nodefile, name, fmt, host_override, reveal_s, pubhost, install = sys.argv[1:9]
+reveal = reveal_s == "1"
+
+HOP_INTERVAL = "30s"
+MIHOMO_HOP_INTERVAL = 10
+CERT_TRUST_ISSUERS = r"Let.?s Encrypt|ZeroSSL|Sectigo|Google Trust|DigiCert|GlobalSign|R[0-9]{2,}"
+
+# ------------------------------------------------------------------ 只读探测
+def run(cmd, text=True):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=8)
+        if text:
+            return r.stdout.decode("utf-8", "replace").strip()
+        return r.stdout
+    except Exception:
+        return "" if text else b""
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+def der_sha256(p):
+    raw = run(["openssl", "x509", "-in", p, "-outform", "der"], text=False)
+    if not raw:
+        return ""
+    h = hashlib.sha256(raw).hexdigest()
+    # openssl 失败时 stdout 也为空 → 空 DER 的哈希要当"没有"
+    if h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855":
+        return ""
+    return h
+
+def cert_domain(p):
+    if not p or not os.path.isfile(p):
+        return ""
+    out = run(["openssl", "x509", "-in", p, "-noout", "-ext", "subjectAltName"])
+    for part in out.replace("\n", ",").split(","):
+        part = part.strip()
+        if part.startswith("DNS:"):
+            v = part[4:].strip().lower()
+            if v and "*" not in v:
+                return v
+    out = run(["openssl", "x509", "-in", p, "-noout", "-subject"])
+    m = re.search(r"CN\s*=\s*([^,/]+)", out)
+    if m:
+        return m.group(1).strip().lower()
+    return ""
+
+def cert_trusted(p):
+    if not p or not os.path.isfile(p):
+        return False
+    out = run(["openssl", "x509", "-in", p, "-noout", "-issuer"])
+    return bool(re.search(CERT_TRUST_ISSUERS, out, re.I))
+
+def ech_config_detail(b64):
+    """解析 ECHConfigList(单条) → {version, config_id, kem_id, public_name}；失败 None。只读展示用。"""
+    try:
+        raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+        if len(raw) < 4:
+            return None
+        total = int.from_bytes(raw[0:2], "big")
+        body = raw[2:2 + total]
+        ver = int.from_bytes(body[0:2], "big")
+        clen = int.from_bytes(body[2:4], "big")
+        c = body[4:4 + clen]
+        i = 1
+        config_id = c[0]
+        kem_id = int.from_bytes(c[i:i + 2], "big"); i += 2
+        pk_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + pk_len
+        cs_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + cs_len
+        i += 1
+        pn_len = c[i]; i += 1
+        return {"version": "0x%04x" % ver, "config_id": config_id,
+                "kem_id": "0x%04x" % kem_id,
+                "public_name": c[i:i + pn_len].decode("ascii", "replace")}
+    except Exception:
+        return None
+
+# ------------------------------------------------------------------ 节点 yaml 事实
+text = read(nodefile)
+lines = text.splitlines()
+
+def top_block(key):
+    """顶层 key 下的缩进子行（不含空行/注释）。"""
+    out, on = [], False
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            on = (raw.split(":", 1)[0].strip() == key)
+            continue
+        if on:
+            out.append(raw)
+    return out
+
+def block_get(block, key):
+    for raw in block:
+        s = raw.strip()
+        if s.startswith(key + ":"):
+            return s.split(":", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+listen = ""
+for raw in lines:
+    if raw.startswith("listen:"):
+        listen = raw.split(":", 1)[1].strip().strip('"').strip("'")
+        break
+
+tls_block = top_block("tls")
+cert = block_get(tls_block, "cert")
+keyp = block_get(tls_block, "key")
+auth_block = top_block("auth")
+auth_type = block_get(auth_block, "type") or "password"
+auth_pw = block_get(auth_block, "password")
+obfs_block = top_block("obfs")
+obfs_type = block_get(obfs_block, "type")
+obfs_pw = block_get(obfs_block, "password") if obfs_type == "salamander" else ""
+ech_block = top_block("ech")
+ech_path = block_get(ech_block, "keyPath")
+bw_block = top_block("bandwidth")
+bw_up_raw = block_get(bw_block, "up")
+bw_down_raw = block_get(bw_block, "down")
+bw_ignore = block_get(bw_block, "ignoreClientBandwidth")
+masq = ""
+m = re.search(r"url:\s*https?://([^/\s]+)", text)
+if m:
+    masq = m.group(1)
+
+# ---- 端口 / 跳跃 ----
+lp = re.search(r":(\d+)(?:-(\d+))?$", listen)
+first_port = int(lp.group(1)) if lp else 0
+last_port = int(lp.group(2)) if (lp and lp.group(2)) else first_port
+is_hop = bool(lp and lp.group(2))
+port_spec = ("%d-%d" % (first_port, last_port)) if is_hop else str(first_port)
+
+# ---- 证书事实（sni / insecure / pin）----
+sni = cert_domain(cert)
+if not sni:
+    sni = masq
+pin = der_sha256(cert) if cert else ""
+trusted = cert_trusted(cert)
+insecure = not trusted
+# sni 优先级与面板 node_export_client 一致: 证书 SAN > masquerade 域名
+
+# ---- ECH 事实 ----
+ech_b64 = ""
+ech_detail = None
+ech_note = ""
+if ech_path:
+    pem = read(ech_path)
+    mm = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+    if mm:
+        ech_b64 = "".join(mm.group(1).split())
+        ech_detail = ech_config_detail(ech_b64)
+    else:
+        ech_note = "节点写了 ech.keyPath 但 pem 里没有 ECH CONFIGS 块（配置不完整）"
+ech_enabled = bool(ech_path)
+
+# ---- 带宽（与面板同口径: 服务端 up/down 对偶给客户端 down/up）----
+def bw_num(v):
+    m = re.match(r"\s*([0-9.]+)", v or "")
+    return m.group(1) if m else ""
+
+cli_up = bw_num(bw_down_raw)      # server.down → client.up
+cli_down = bw_num(bw_up_raw)      # server.up   → client.down
+
+# ------------------------------------------------------------------ 对外地址
+host = (host_override or pubhost or "127.0.0.1").strip()
+if host.startswith("[") and host.endswith("]"):
+    host = host[1:-1]
+is_v6 = ":" in host
+host_disp = ("[%s]" % host) if is_v6 else host
+
+# ------------------------------------------------------------------ 凭据脱敏
+def mask(v, keep=6):
+    if not v:
+        return ""
+    if reveal:
+        return v
+    return v[:keep] + "…"
+
+auth_disp = mask(auth_pw)
+obfs_disp = mask(obfs_pw)
+
+warnings = []
+if auth_pw:
+    warnings.append("该节点的授权密码在配置里%s；要能直接用的完整配置请加 --reveal"
+                    % ("已完整给出（--reveal）" if reveal else "已脱敏（只显示前缀）"))
+else:
+    warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
+warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
+if is_hop:
+    warnings.append("节点开了端口跳跃（%s）：分享链接用 mport=%s，mihomo 用 ports，sing-box 用 server_ports；"
+                    "客户端需每 30s 换端口才有抗封锁效果" % (port_spec, port_spec))
+if insecure:
+    warnings.append("证书不是公共 CA 签发（自签/未知签发者）：客户端必须 insecure=true，已附 pinSHA256 供校验")
+if ech_enabled:
+    warnings.append("节点已启用 ECH：只有能带 tls.ech 的客户端才能真正隐藏 SNI。实测 v2.12.3 / mihomo 1.19.32 / "
+                    "sing-box 1.14.7 都支持；不支持 tls.ech 的客户端仍能连上，但 SNI 明文暴露（ECH 不是访问控制）")
+if ech_note:
+    warnings.append(ech_note)
+
+# ------------------------------------------------------------------ hysteria 原生 yaml
+def hysteria_yaml():
+    L = []
+    L.append("# Hysteria 2 原生客户端配置 — 节点 %s（kctl server node export 生成）" % name)
+    L.append("# 用法: 存成 client.yaml, 然后 `hysteria client -c client.yaml`")
+    if not reveal and auth_pw:
+        L.append("# 注意: auth 已脱敏（只显示前缀），要能直接跑请重新用 --reveal 导出")
+    L.append("server: %s:%s" % (host_disp, port_spec))
+    L.append("auth: \"%s\"" % auth_disp)
+    L.append("tls:")
+    L.append("  sni: %s" % (sni or host))
+    L.append("  insecure: %s" % ("true" if insecure else "false"))
+    if insecure and pin:
+        L.append("  pinSHA256: %s" % pin)
+    if ech_b64:
+        L.append("  ech: %s" % ech_b64)
+        L.append("  # 上面这行是 ECH CONFIGS 的 base64（hysteria 的 tls.ech 收 base64 字符串；")
+        L.append("  # 也接受 pem 文件路径，但 base64 更省事。ECHKeys 里的私钥只留在服务端）")
+    if obfs_pw:
+        L.append("obfs:")
+        L.append("  type: salamander")
+        L.append("  salamander:")
+        L.append("    password: \"%s\"" % obfs_disp)
+    if is_hop:
+        L.append("transport:")
+        L.append("  udp:")
+        L.append("    hopInterval: %s" % HOP_INTERVAL)
+    L.append("socks5:")
+    L.append("  listen: 127.0.0.1:1080")
+    L.append("http:")
+    L.append("  listen: 127.0.0.1:8080")
+    return "\n".join(L) + "\n"
+
+# ------------------------------------------------------------------ mihomo 片段
+def mihomo_yaml():
+    L = ["# mihomo(Clash.Meta) proxies 片段 — 节点 %s" % name, "proxies:", "  - name: %s" % name,
+         "    type: hysteria2",
+         "    server: %s" % host_disp,
+         "    port: %d" % first_port,
+         "    password: \"%s\"" % auth_disp,
+         "    sni: %s" % (sni or host),
+         "    skip-cert-verify: %s" % ("true" if insecure else "false")]
+    if insecure and pin:
+        L.append("    fingerprint: %s" % pin)
+    if obfs_pw:
+        L.append("    obfs: salamander")
+        L.append("    obfs-password: \"%s\"" % obfs_disp)
+    if is_hop:
+        L.append("    ports: %s" % port_spec)
+        L.append("    hop-interval: %d" % MIHOMO_HOP_INTERVAL)
+    if cli_up and cli_down:
+        L.append("    up: \"%s Mbps\"" % cli_up)
+        L.append("    down: \"%s Mbps\"" % cli_down)
+    if ech_b64:
+        L.append("    ech-opts:")
+        L.append("      enable: true")
+        L.append("      config: \"%s\"" % ech_b64)
+    L.append("    alpn:")
+    L.append("      - h3")
+    return "\n".join(L) + "\n"
+
+# ------------------------------------------------------------------ sing-box 片段
+def singbox_json():
+    ob = {"type": "hysteria2", "tag": name, "server": host, "server_port": first_port,
+          "password": auth_disp}
+    if is_hop:
+        # sing-box 的端口跳跃: server_ports 用**冒号**（"59860:59875"；用连字符会
+        # FATAL bad port range），实测还必须一起给 hop_interval 才稳定连上
+        ob["server_ports"] = ["%d:%d" % (first_port, last_port)]
+        ob["hop_interval"] = 30
+    if cli_up:
+        try:
+            ob["up_mbps"] = int(float(cli_up))
+        except Exception:
+            pass
+    if cli_down:
+        try:
+            ob["down_mbps"] = int(float(cli_down))
+        except Exception:
+            pass
+    if obfs_pw:
+        ob["obfs"] = {"type": "salamander", "password": obfs_disp}
+    tls = {"enabled": True, "server_name": sni or host, "insecure": bool(insecure),
+           "alpn": ["h3"]}
+    if insecure and pin:
+        # sing-box 没有 pinSHA256 字段；用 certificate_public_key_sha256 只能校验证书公钥，
+        # 这里给官方支持的口径：insecure + 提示
+        tls["insecure"] = True
+    if ech_b64:
+        tls["ech"] = {"enabled": True,
+                      "config": "-----BEGIN ECH CONFIGS-----\n%s\n-----END ECH CONFIGS-----\n" % ech_b64}
+    ob["tls"] = tls
+    return json.dumps({"outbounds": [ob]}, ensure_ascii=False, indent=2) + "\n"
+
+# ------------------------------------------------------------------ 分享链接（URI）
+def share_uri():
+    q = ["insecure=%d" % (1 if insecure else 0), "sni=%s" % urllib.parse.quote(sni or host, safe=""),
+         "alpn=h3"]
+    if obfs_pw:
+        q.append("obfs=salamander")
+        q.append("obfs-password=%s" % urllib.parse.quote(obfs_pw, safe=""))
+    else:
+        q.append("obfs=none")
+    if cli_up and cli_down:
+        q.append("upmbps=%s" % cli_up)
+        q.append("downmbps=%s" % cli_down)
+    if is_hop:
+        q.append("mport=%s" % port_spec)
+    if ech_b64:
+        q.append("ech=%s" % urllib.parse.quote(ech_b64, safe=""))
+    return "hysteria2://%s@%s:%d/?%s#%s" % (
+        urllib.parse.quote(auth_pw, safe=""), host_disp, first_port, "&".join(q),
+        urllib.parse.quote(name, safe=""))
+
+uri = share_uri() if auth_pw else ""
+
+# ------------------------------------------------------------------ ECH 闸门
+ECH_UNSUPPORTED_REASON = (
+    "节点已启用 ECH：需要客户端提供 tls.ech 配置列表，而该客户端格式没有 ECH 字段；"
+    "如要跨客户端使用请关闭 ECH 或改用自签+pin")
+ECH_GATE_POLICY = (
+    "ECH 闸门只对『能不能把 tls.ech 带走』生效，不是访问控制。实测：节点开 ECH 时，"
+    "不带 ECH 的客户端**照样能连上**（服务端对 ECH 协商失败会回退到明文 SNI）——"
+    "所以别把 ECH 当白名单。")
+ech_support = {
+    "hysteria": {"supported": True, "field": "tls.ech(base64)"},
+    "mihomo": {"supported": True, "field": "ech-opts.config(base64)"},
+    "sing-box": {"supported": True, "field": "tls.ech.config(ECH CONFIGS pem)"},
+    "xray": {"supported": False, "field": "", "reason": "xray 没有 hysteria2 出站协议（实测 26.11.9: unknown config id: hysteria2）"},
+}
+
+def gate_for(client):
+    """返回 (supported, reason)。ECH 关闭时不影响任何格式。"""
+    if not ech_enabled:
+        return True, ""
+    ok = ech_support.get(client, {}).get("supported", False)
+    if ok:
+        return True, ""
+    return False, ECH_UNSUPPORTED_REASON
+
+# ------------------------------------------------------------------ 组装输出
+formats = {}
+
+def want(k):
+    return fmt in ("all", k)
+
+if want("hysteria"):
+    ok, reason = gate_for("hysteria")
+    formats["hysteria"] = {
+        "supported": ok, "label": "hysteria 原生（官方客户端 / 支持 ECH 与端口跳跃）",
+        "config": hysteria_yaml() if ok else None,
+        "share_url": uri or None,
+        "lang": "yaml", "download_name": "%s.hysteria.client.yaml" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tls.ech", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_pw),
+        "reason": reason,
+    }
+if want("mihomo"):
+    ok, reason = gate_for("mihomo")
+    formats["mihomo"] = {
+        "supported": ok, "label": "mihomo / Clash.Meta（proxies 片段）",
+        "config": mihomo_yaml() if ok else None,
+        "share_url": uri or None,
+        "lang": "yaml", "download_name": "%s.mihomo.yaml" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "ech-opts.config", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_pw),
+        "reason": reason,
+        "note": "mihomo 可以直接吃 hysteria2:// 链接（share_url），也可以粘贴上面的 proxies 片段",
+    }
+if want("sing-box"):
+    ok, reason = gate_for("sing-box")
+    formats["sing-box"] = {
+        "supported": ok, "label": "sing-box（outbounds 片段）",
+        "config": singbox_json() if ok else None,
+        "share_url": None,
+        "lang": "json", "download_name": "%s.singbox.json" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tls.ech.config",
+                "value": ("-----BEGIN ECH CONFIGS-----\n%s\n-----END ECH CONFIGS-----\n" % ech_b64) if ech_b64 else None},
+        "credentials_masked": (not reveal) and bool(auth_pw),
+        "reason": reason,
+        "note": "sing-box 不认 hysteria2:// 链接（没有 share_url），只能用这段 JSON；"
+                "tls.ech.config 必须是 PEM（base64 会报 invalid ECH configs pem）",
+    }
+if want("xray"):
+    formats["xray"] = {
+        "supported": False, "label": "xray（不支持）",
+        "config": None, "share_url": None, "lang": "", "download_name": "",
+        "ech": {"supported": False, "embedded": False, "field": "", "value": None},
+        "reason": "xray 没有 hysteria2 出站协议：实测 Xray 26.11.9 `xray run -test` 报 "
+                  "`infra/conf: unknown config id: hysteria2`。HY2 节点无法转成 xray 配置，"
+                  "所以这里不生成（不给假配置）；xray 一侧请继续用 VLESS/VMess/Trojan 等它支持的协议。",
+    }
+if want("share-url"):
+    formats["share_url"] = {
+        "supported": bool(uri), "label": "分享链接（hysteria2:// URI，mihomo/Clash 可直接导入）",
+        "config": None, "share_url": uri or None, "lang": "uri", "download_name": "",
+        "ech": {"supported": True, "embedded": bool(ech_b64), "field": "ech=", "value": ech_b64 or None},
+        "credentials_masked": False,
+        "reason": "" if uri else "节点缺 auth.password，生成不了链接",
+        "contains_credentials": True,
+    }
+
+doc = {
+    "name": name,
+    "file": nodefile,
+    "host": host,
+    "port": first_port,
+    "port_spec": port_spec,
+    "hop": {"enabled": is_hop, "range": port_spec if is_hop else "", "first_port": first_port,
+            "last_port": last_port, "range_length": (last_port - first_port + 1) if is_hop else 1,
+            "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport"},
+    "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
+             "password_masked": mask(auth_pw), "reveal": reveal},
+    "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),
+             "password_set": bool(obfs_pw), "password_masked": mask(obfs_pw)},
+    "tls": {
+        "sni": sni or host, "insecure": insecure, "cert_trusted": trusted,
+        "pin_sha256": pin or None, "cert": cert or None, "key": keyp or None,
+        "cert_mode": "public-ca" if trusted else ("selfsigned-or-unknown" if cert else "missing"),
+        "ech": {
+            "enabled": ech_enabled, "key_path": ech_path or None,
+            "public_name": (ech_detail or {}).get("public_name", ""),
+            "config_list": ech_b64 or None,
+            "config_detail": ech_detail,
+            "gate": {
+                "active": ech_enabled,
+                "policy": ECH_GATE_POLICY,
+                "clients": ech_support,
+                "unsupported_reason": ECH_UNSUPPORTED_REASON,
+            },
+        },
+    },
+    "bandwidth": {"up": bw_up_raw or None, "down": bw_down_raw or None,
+                  "client_up": cli_up or None, "client_down": cli_down or None,
+                  "ignore_client_bandwidth": (bw_ignore == "true")},
+    "formats": formats,
+    "warnings": warnings,
+    "share_url": uri or None,
+    "contains_credentials": True,
+    "masked": not reveal,
+    "notes": [
+        "只读导出：没有写任何文件、没有重启服务。",
+        "sni/insecure/pinSHA256 的口径与面板 node_export_client 一致（sni 取证书 SAN，"
+        "不是 masquerade 域名——两者不一致时 quic-go 会 CRYPTO_ERROR 0x150）。",
+    ],
+}
+print(json.dumps(doc, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ relay server set/show (写 relay-server.conf)
+# 面板里"中继服务端"配置只活在一个文件里：$INSTALL_DIR/relay-server.conf
+#   RS_ADDR / RS_AUTH / RS_SNI / RS_NODE    （panel relay_server_info 直接 source 它）
+# PCC 向导第 1 步（服务端）一直空白，就是因为**没有任何 kctl 命令能写这个文件**，
+# 而本版 relay list/show 又都是只读。这里补上写能力，并保持与面板同一份文件格式。
+_kctl_relay_server_file() { printf '%s/relay-server.conf' "$(_kctl_install_dir)"; }
+
+_kctl_cmd_relay_server_show() {
+  local f; f="$(_kctl_relay_server_file)"
+  _kctl_emit "$(python3 - "$f" "$(_kctl_install_dir)" "$(_kctl_etc_dir)" <<'PY'
+import json, os, re, subprocess, sys
+
+conf, install, etc = sys.argv[1:4]
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+def node_file(name):
+    if not name:
+        return ""
+    return os.path.join(etc, "config.yaml" if name == "default" else "%s.yaml" % name)
+
+vals = {}
+present = os.path.isfile(conf)
+if present:
+    for line in read(conf).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        vals[k.strip()] = v.strip().strip('"').strip("'")
+
+addr = vals.get("RS_ADDR", "")
+auth = vals.get("RS_AUTH", "")
+sni = vals.get("RS_SNI", "")
+node = vals.get("RS_NODE", "")
+
+# 与面板 relay_server_info 一致的回退：文件缺项时回退到本机服务端 default 节点
+fallback = {"used": False, "source": ""}
+if not addr or not auth:
+    cfg = read(os.path.join(etc, "config.yaml"))
+    if cfg:
+        fallback["used"] = True
+        fallback["source"] = os.path.join(etc, "config.yaml")
+        if not addr:
+            m = re.search(r'^listen:\s*"?([^"\n]+)"?', cfg, re.M)
+            if m:
+                spec = m.group(1).strip()
+                pm = re.search(r":(\d+)", spec)
+                if pm:
+                    addr = "127.0.0.1:" + pm.group(1)
+        if not auth:
+            m = re.search(r"^auth:\s*\n\s+password:\s*(.+)$", cfg, re.M)
+            if m and not auth:
+                auth = m.group(1).strip().strip('"')
+
+# 关联节点（RS_NODE）的 obfs / ECH / 跳跃事实：中继渲染配置时要靠它抄对
+assoc = {"node": node or None, "file": None, "obfs": {"enabled": False, "type": ""},
+         "ech": {"enabled": False, "key_path": None, "config_list": None},
+         "hop": {"enabled": False, "range": ""}}
+nf = node_file(node)
+if node and os.path.isfile(nf):
+    t = read(nf)
+    assoc["file"] = nf
+    ob = re.search(r"^obfs:\s*\n\s+type:\s*(\S+)", t, re.M)
+    if ob:
+        assoc["obfs"] = {"enabled": True, "type": ob.group(1).strip().strip('"')}
+    ep = re.search(r"^ech:\s*\n\s+keyPath:\s*(.+)$", t, re.M)
+    if ep:
+        p = ep.group(1).strip().strip('"')
+        assoc["ech"] = {"enabled": True, "key_path": p, "config_list": None}
+        pem = read(p)
+        m = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+        if m:
+            assoc["ech"]["config_list"] = "".join(m.group(1).split())
+    lm = re.search(r'^listen:\s*"?[^"\n]*?:(\d+)(?:-(\d+))"?\s*$', t, re.M)
+    if lm and lm.group(2):
+        assoc["hop"] = {"enabled": True, "range": "%s-%s" % (lm.group(1), lm.group(2))}
+
+# 中继客户端配置 / 单元状态（只读）
+cr = os.path.join(install, "client-relay.yaml")
+unit = "hysteria-relayclient.service"
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+print(json.dumps({
+    "ok": True,
+    "conf_file": conf,
+    "present": present,
+    "addr": addr,
+    "sni": sni,
+    "auth_set": bool(auth),
+    "node": node or None,
+    "fallback": fallback,
+    "association": assoc,
+    "client_config": {"file": cr, "present": os.path.isfile(cr)},
+    "service": {"unit": unit, "active": run(["systemctl", "is-active", unit]) or "unknown",
+                "enabled": run(["systemctl", "is-enabled", unit]) or "unknown"},
+    "ready": bool(addr) and bool(auth),
+    "pending_apply": True,
+    "note": "改完 relay-server.conf 不会自动生效：要跑 server relay apply "
+            "（或面板『客户端→9.中继管理→6 启动』）重新生成 client-relay.yaml 并重启单元。",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+_kctl_cmd_relay_server_set() {
+  local addr="" auth="" sni="" from_node="" have_auth=0 have_sni=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --addr)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--addr 缺少取值" "null" 2; return 2; }; addr="$2"; shift 2 ;;
+      --auth)      [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--auth 缺少取值" "null" 2; return 2; }; auth="$2"; have_auth=1; shift 2 ;;
+      --sni)       [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--sni 缺少取值" "null" 2; return 2; }; sni="$2"; have_sni=1; shift 2 ;;
+      --from-node) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--from-node 缺少取值" "null" 2; return 2; }; from_node="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --addr H:P --auth PWD --sni S --from-node NAME)" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$from_node" ]]; then
+    [[ "$from_node" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$from_node'" "null" 2; return 2; }
+    local nf; nf="$(_kctl_node_yaml "$from_node")"
+    [[ -f "$nf" ]] || { _json_fail NOT_FOUND "节点不存在: $nf" "null" 4; return 4; }
+    # 地址默认指向本机该节点（中继客户端与服务端同机时就是 127.0.0.1:首端口）
+    if [[ -z "$addr" ]]; then
+      local spec; spec="$(awk '/^listen:/{print $2; exit}' "$nf" | tr -d '"' | sed 's/.*://; s/^0\.0\.0\.0://')"
+      local first="${spec%%-*}"
+      [[ "$first" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "从节点 $from_node 的 listen 里取不到端口（listen 缺失或格式异常）" "null" 2; return 2; }
+      addr="127.0.0.1:$first"
+    fi
+    if (( ! have_auth )); then
+      auth="$(sed -n 's/^  password: //p' "$nf" | head -1 | tr -d '"')"
+      have_auth=1
+    fi
+    if (( ! have_sni )); then
+      local cert; cert="$(awk '/^  cert:/{print $2; exit}' "$nf" | tr -d '"')"
+      if [[ -n "$cert" && -f "$cert" ]]; then
+        sni="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | sed -n 's/.*DNS:\([^,]*\).*/\1/p' | head -1)"
+        # 导入到值就算"显式给了"：否则 python 侧会用旧值把它覆盖回空
+        [[ -n "$sni" ]] && have_sni=1
+      fi
+    fi
+  fi
+
+  # ---- 校验（先校验再落盘: 校验不过一个字节都不写）----
+  if [[ -z "$addr" && -z "$auth" && -z "$sni" ]]; then
+    _json_fail INVALID_ARGUMENT "至少给 --addr / --auth / --sni 之一，或 --from-node <节点名>" "null" 2; return 2
+  fi
+  if [[ -n "$addr" ]]; then
+    printf '%s' "$addr" | grep -Eq '^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):[0-9]{1,5}(-[0-9]{1,5})?$' \
+      || { _json_fail INVALID_ARGUMENT "--addr 必须是 host:port（v6 用 [::1]:端口；端口范围写 起始-结束）: '$addr'" "null" 2; return 2; }
+    local p0; p0="$(printf '%s' "$addr" | sed -E 's/^.*://; s/-.*$//')"
+    (( 10#$p0 >= 1 && 10#$p0 <= 65535 )) \
+      || { _json_fail INVALID_ARGUMENT "--addr 端口越界: $p0" "null" 2; return 2; }
+  fi
+  if [[ -n "$from_node" && -z "$auth" ]]; then
+    _json_fail INVALID_ARGUMENT "节点 $from_node 的 yaml 里没有 auth.password；请显式给 --auth" "null" 2; return 2
+  fi
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  local f; f="$(_kctl_relay_server_file)"
+  local dir; dir="$(dirname "$f")"
+  [[ -d "$dir" ]] || { _json_fail NOT_FOUND "安装目录不存在: $dir" "null" 4; return 4; }
+
+  _kctl_emit "$(python3 - "$f" "$addr" "$auth" "$sni" "$from_node" "$have_auth" "$have_sni" "$(_kctl_etc_dir)" <<'PY'
+import json, os, re, shutil, sys, tempfile, time
+
+conf, addr, auth, sni, node, have_auth, have_sni, etc = sys.argv[1:9]
+have_auth = have_auth == "1"; have_sni = have_sni == "1"
+
+# ---- 读旧值（未显式给的字段保持原样 = 幂等/局部更新）----
+old = {}
+if os.path.isfile(conf):
+    for line in open(conf, encoding="utf-8", errors="replace").read().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        old[k.strip()] = v.strip()
+
+if not addr:
+    addr = old.get("RS_ADDR", "")
+if not have_auth:
+    auth = old.get("RS_AUTH", "")
+if not have_sni:
+    sni = old.get("RS_SNI", "")
+# RS_NODE: --from-node 给了就用它；没给则保留旧值（手工改 addr 不丢节点关联）
+if not node:
+    node = old.get("RS_NODE", "")
+
+body = "# 中继服务端（HY2 中继客户端要连的对端）\n" \
+       "# 由 kctl server relay server set 写入；面板 relay_server_info 直接 source 这个文件\n" \
+       "RS_ADDR=%s\nRS_AUTH=%s\nRS_SNI=%s\nRS_NODE=%s\n" % (addr, auth, sni, node)
+
+# ---- 幂等：内容没变就不写、不备份 ----
+try:
+    cur = open(conf, encoding="utf-8", errors="replace").read()
+except Exception:
+    cur = None
+changed = (cur != body)
+backup = ""
+if changed:
+    # ---- 备份（备份失败一律拒绝写，和 relay.conf 同一口径）----
+    if cur is not None:
+        bak_dir = "/tmp/hy2-relay-server-bak"
+        try:
+            os.makedirs(bak_dir, exist_ok=True)
+            backup = os.path.join(bak_dir, "%s-relay-server.conf" % time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
+            shutil.copy2(conf, backup)
+        except Exception as e:
+            print(json.dumps({"ok": False, "code": "BACKUP_FAILED",
+                              "message": "备份 relay-server.conf 失败，拒绝写入: %s" % e,
+                              "conf_file": conf}, ensure_ascii=False))
+            raise SystemExit(0)
+    # ---- 原子写：同目录临时文件 + fsync + rename ----
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".relay-server.", dir=os.path.dirname(conf) or ".", text=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, conf)
+        try:
+            os.chmod(conf, 0o600)   # 里面有 auth 密码
+        except Exception:
+            pass
+    except Exception as e:
+        print(json.dumps({"ok": False, "code": "WRITE_FAILED",
+                          "message": "写 relay-server.conf 失败: %s" % e, "conf_file": conf},
+                         ensure_ascii=False))
+        raise SystemExit(0)
+
+# ---- 关联节点事实（obfs/ECH/跳跃），让用户一眼看出"这条中继会抄到哪些参数" ----
+assoc = {"node": node or None, "obfs": {"enabled": False, "type": ""},
+         "ech": {"enabled": False}, "hop": {"enabled": False, "range": ""}}
+nf = ""
+if node:
+    nf = os.path.join(etc, "config.yaml" if node == "default" else "%s.yaml" % node)
+    if os.path.isfile(nf):
+        t = open(nf, encoding="utf-8", errors="replace").read()
+        ob = re.search(r"^obfs:\s*\n\s+type:\s*(\S+)", t, re.M)
+        if ob:
+            assoc["obfs"] = {"enabled": True, "type": ob.group(1).strip().strip('"')}
+        if re.search(r"^ech:\s*\n\s+keyPath:", t, re.M):
+            assoc["ech"] = {"enabled": True}
+        lm = re.search(r'^listen:\s*"?[^"\n]*?:(\d+)(?:-(\d+))"?\s*$', t, re.M)
+        if lm and lm.group(2):
+            assoc["hop"] = {"enabled": True, "range": "%s-%s" % (lm.group(1), lm.group(2))}
+
+print(json.dumps({
+    "ok": True, "code": "OK", "changed": changed,
+    "conf_file": conf, "backup": backup or None,
+    "addr": addr, "sni": sni, "node": node or None,
+    "auth_set": bool(auth),
+    "association": assoc,
+    "node_file": nf or None,
+    "message": ("已写入 %s（%s）" % (conf, "有变更" if changed else "内容未变，幂等跳过")),
+    "pending_apply": True,
+    "note": "relay-server.conf 改完**不会**自动生效：跑 server relay apply 重新生成 "
+            "client-relay.yaml 并重启 hysteria-relayclient 才算应用（PCC 向导第 3 步）。",
+}, ensure_ascii=False))
+PY
+)" "ok"
 }
 
 # ------------------------------------------------------------------ relay probe (只读)
@@ -3487,12 +4384,20 @@ _kctl_cmd_shunt_rule_add() {
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
   _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
   case "$match" in
-    domain|keyword|ip|regexp) ;;
-    "") _json_fail INVALID_ARGUMENT "缺少 --match（domain|keyword|ip|regexp）" "null" 2; return 2 ;;
-    *) _json_fail INVALID_ARGUMENT "--match 只支持 domain|keyword|ip|regexp: '$match'" "null" 2; return 2 ;;
+    domain|keyword|ip|regexp|user) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --match（domain|keyword|ip|regexp|user）" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--match 只支持 domain|keyword|ip|regexp|user: '$match'" "null" 2; return 2 ;;
   esac
-  [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（匹配表达式）" "null" 2; return 2; }
-  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { _json_fail INVALID_ARGUMENT "--value 不能含换行" "null" 2; return 2; }
+  if [[ "$match" == "user" ]]; then
+    # 按用户分流: --value 是 auth.userpass 里的用户名, 会写进 `auth.id == "<名字>"` 表达式
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（用户名 / auth.id, 区分大小写）" "null" 2; return 2; }
+    (( ${#value} <= 64 )) || { _json_fail INVALID_ARGUMENT "--value 用户名过长: ${#value} 字符（最多 64）" "null" 2; return 2; }
+    [[ "$value" != *'"'* && "$value" != *'\'* && "$value" != *[[:cntrl:]]* ]] \
+      || { _json_fail INVALID_ARGUMENT "--value 用户名不能含双引号 / 反斜杠 / 控制字符（它要写进 auth.id == \"...\" 表达式）: '$value'" "null" 2; return 2; }
+  else
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（匹配表达式）" "null" 2; return 2; }
+    [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { _json_fail INVALID_ARGUMENT "--value 不能含换行" "null" 2; return 2; }
+  fi
   [[ -n "$ob" ]] || { _json_fail INVALID_ARGUMENT "缺少 --outbound（出站名 / direct / reject）" "null" 2; return 2; }
   local tagmsg
   if ! tagmsg="$(_kctl_shunt_tag_msg "$ob" "规则里的出站名" 1)"; then
@@ -3600,12 +4505,13 @@ _kctl_server() {
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
         create)         _kctl_cmd_node_create "$@" ;;
+        export)         _kctl_cmd_node_export "$@" ;;
         delete|remove)  _kctl_cmd_node_delete "$@" ;;
         start)          _kctl_cmd_node_ctl start "$@" ;;
         stop)           _kctl_cmd_node_ctl stop "$@" ;;
         restart)        _kctl_cmd_node_ctl restart "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart)" "null" 2 ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart|export}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart|export)" "null" 2 ;;
       esac ;;
     config)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -3628,9 +4534,18 @@ _kctl_server() {
             "") _json_fail INVALID_ARGUMENT "缺少操作: server relay mapping {list|add|remove}" "null" 2 ;;
             *) _json_fail INVALID_ARGUMENT "未知操作: server relay mapping $op2 (list|add|remove)" "null" 2 ;;
           esac ;;
+        server)
+          # 中继**服务端**（relay-server.conf）: show 只读 / set 写（PCC 向导第 1 步）
+          local op3="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op3" in
+            show) _kctl_cmd_relay_server_show "$@" ;;
+            set)  _kctl_cmd_relay_server_set "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server relay server {show|set}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server relay server $op3 (show 只读 / set 写)" "null" 2 ;;
+          esac ;;
         apply) _kctl_cmd_relay_apply "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|mapping list|mapping add|mapping remove|apply|probe}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / mapping list|add|remove / apply 下发 / probe 本机探测)" "null" 2 ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|mapping list|mapping add|mapping remove|relay server show|relay server set|apply|probe}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / mapping list|add|remove / server show|set / apply 下发 / probe 本机探测)" "null" 2 ;;
       esac ;;
     shunt)   # 某节点的 ACL/outbounds: show 只读, 其余写命令转交面板 shunt_*_core
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -3734,6 +4649,8 @@ main() {
       echo "      kctl.sh server relay mapping add --local P --remote H:P [--proto tcp|udp]  # 加一条映射(写 relay.conf)" >&2
       echo "      kctl.sh server relay mapping remove (--index N | --local P)      # 删一条映射" >&2
       echo "      kctl.sh server relay apply                                      # 重新生成配置+重启+确认 active(失败回滚)" >&2
+      echo "      kctl.sh server relay server show|set --addr H:P [--auth P] [--sni S] [--from-node N]   # 中继服务端(写 relay-server.conf)" >&2
+      echo "      kctl.sh server node export --name N --format hysteria|mihomo|sing-box|xray|share-url|all [--host H] [--reveal]   # 单节点导出" >&2
       echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
