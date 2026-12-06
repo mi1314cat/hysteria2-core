@@ -160,13 +160,14 @@ bash kctl.sh server shunt apply --name n1 [--backup BAK] --json   # 校验+内�
                                                                   # 失败自动回滚到写前备份并再次确认 active
 bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+outbounds（缺护栏参数 exit 2）
 
-# 单节点导出（**只读**，不需要 root）：一份节点配置 → 四类客户端配置片段 + 分享链接
-#   格式: hysteria(原生 yaml) | mihomo(proxies) | sing-box(outbounds JSON) | xray(恒不支持) | share-url | all
+# 单节点导出（**只读**，不需要 root）：一份节点配置 → 四类客户端配置 + 分享链接
+#   格式: hysteria(原生 yaml) | mihomo(proxies) | sing-box(outbounds JSON) | xray(整份配置, 协议名 hysteria) | share-url | all
 #   凭据默认脱敏（auth/obfs 只显示前缀），--reveal 给完整；分享链接里必须完整 → warnings 标注"请勿公开"
 bash kctl.sh server node export --name n1 --format all --host 1.2.3.4 --reveal --json
 #   端口跳跃: URI 用 mport=起-止 / mihomo 用 ports+hop-interval / sing-box 用 server_ports["起:止"]+hop_interval
-#   ECH 闸门: 只有能带 tls.ech 的客户端才给配置；实测 hysteria/mihomo/sing-box 都支持，xray 无 hy2 出站
-#   （谁支持、谁不支持、错误原文 → docs/ECH-GATE.md）
+#             xray 用 finalmask.quicParams.udpHop{ports,interval(秒,必填≥5)}
+#   ECH 闸门: 只有能带 tls.ech 的客户端才给配置；实测 hysteria/mihomo/sing-box/xray 四家都支持
+#   （谁支持、字段名、错误原文 → docs/ECH-GATE.md；xray 的全部坑 → docs/XRAY-HY2-EXPORT.md）
 #   sni 取证书 SAN（不是 masquerade 域名）；自签/未知签发者 → insecure=true + pinSHA256
 
 # 中继服务端（relay-server.conf）: show 只读 / set 写（备份 + 原子写 + 幂等，改完要 relay apply 才生效）

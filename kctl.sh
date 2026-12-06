@@ -375,19 +375,24 @@ cmds = {
         "readonly": True, "root_required": False, "restarts_service": False,
         "defaults": {"format": "all", "host": "自动(节点 share.txt > 内核出口源地址 > hostname -I)",
                      "reveal": "关(凭据脱敏, 只显示前缀)"},
-        "note": "从节点 yaml + 本机证书/指纹/obfs/ECH **只读**生成四类客户端配置片段与分享链接。"
+        "note": "从节点 yaml + 本机证书/指纹/obfs/ECH **只读**生成四类客户端配置 + 分享链接。"
                 "--format: hysteria(原生 yaml) | mihomo(proxies 片段) | sing-box(outbounds JSON) | "
-                "xray(恒 supported:false) | share-url(hysteria2:// URI) | all(默认, 全给)。"
+                "xray(整份客户端配置, 协议名 hysteria, 需 ≥26.3.27) | share-url(hysteria2:// URI) | "
+                "all(默认, 全给)。"
                 "凭据默认脱敏（auth/obfs 只给前缀+…），--reveal 才给完整；**分享链接例外**："
                 "里面必须是完整凭据才能用 → data.contains_credentials=true + warnings 明确标注"
                 "『请勿公开』。sni/insecure/pinSHA256 与面板 node_export_client 同口径"
                 "（sni 取证书 SAN，≠masquerade 域名；自签/未知签发者 → insecure=true + pinSHA256）。"
                 "端口跳跃: URI 用 mport=<起-止>，mihomo 用 ports+hop-interval，sing-box 用 "
-                "server_ports=['起:止']（注意 sing-box 是冒号）。"
+                "server_ports=['起:止']（注意 sing-box 是冒号），xray 用 "
+                "finalmask.quicParams.udpHop{ports,interval(秒,必填 ≥5)}。"
                 "ECH 闸门: 节点 ech 开启时，只有能携带 tls.ech 的客户端才给配置；实测 hysteria v2.12.3 / "
-                "mihomo 1.19.32(ech-opts.config) / sing-box 1.14.7(tls.ech.config, 必须 PEM) 三家都支持，"
-                "xray **没有 hysteria2 出站**（实测 26.11.9: unknown config id: hysteria2）→ 恒 false + reason。"
+                "mihomo 1.19.32(ech-opts.config) / sing-box 1.14.7(tls.ech.config, 必须 PEM) / "
+                "xray 26.3.27(tlsSettings.echConfigList) 四家都支持（xray 用假 ECH 值实测会 "
+                "CRYPTO_ERROR 0x150 malformed ECHConfigList，证明字段真被读）。"
                 "实测同时证明: 节点开 ECH **不是访问控制**（不带 ECH 的客户端照样连上，只是 SNI 明文）。"
+                "xray 注意: `run -test` 通过不代表字段生效（未知/搬家字段只 warning 或被静默丢弃）；"
+                "udpHop 漏 interval 时 -test 仍 OK、客户端拨号即 panic。"
                 "data: {name,host,port,port_spec,hop{},auth{password_set,password_masked},"
                 "obfs{},tls{sni,insecure,pin_sha256,ech{enabled,public_name,config_list,gate{}}},"
                 "formats{hysteria,mihomo,sing-box,xray,share_url}{supported,config,share_url,reason},"
@@ -2447,8 +2452,8 @@ PY
 #   * 凭据默认**脱敏**（auth/obfs 只给前缀 + …，--reveal 才给完整）；但分享链接例外：
 #     用户明确要"能直接用的链接"，链接里必须有完整凭据 → 结果里 warnings 明确标注含凭据；
 #   * ECH 闸门：节点开了 ECH 时，只有**能把 tls.ech 带走**的客户端才给配置。
-#     实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7，真机差分测试见
-#     docs/ECH-GATE.md）：三家都支持；xray **没有 hysteria2 出站**，恒 supported:false。
+#     实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27，真机差分测试见
+#     docs/ECH-GATE.md）：四家都支持；xray 的字段是 tlsSettings.echConfigList。
 _kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址（**不含端口**）
   local install="$1" name="$2" f raw="" h=""
   # 1) 面板导出过的 share.txt / client.yaml 里的地址最可信（它知道本机对外该用哪个 v6）
@@ -2711,7 +2716,8 @@ else:
     warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
 warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
 if is_hop:
-    warnings.append("节点开了端口跳跃（%s）：分享链接用 mport=%s，mihomo 用 ports，sing-box 用 server_ports；"
+    warnings.append("节点开了端口跳跃（%s）：分享链接用 mport=%s，mihomo 用 ports，sing-box 用 "
+                    "server_ports，xray 用 finalmask.quicParams.udpHop{ports,interval}；"
                     "客户端需每 30s 换端口才有抗封锁效果" % (port_spec, port_spec))
 if insecure:
     warnings.append("证书不是公共 CA 签发（自签/未知签发者）：客户端必须 insecure=true，已附 pinSHA256 供校验")
@@ -2815,6 +2821,122 @@ def singbox_json():
     ob["tls"] = tls
     return json.dumps({"outbounds": [ob]}, ensure_ascii=False, indent=2) + "\n"
 
+# ------------------------------------------------------------------ xray 客户端配置
+#
+# ★ 下面每个字段名都是 **CC 上真 xray 26.3.27 实测**出来的，不是照抄文档
+#   （早前把 xray 判成"不支持 HY2"，就是把协议名写成了 hysteria2 得出的假结论）。
+#   docs/XRAY-HY2-EXPORT.md 里有逐条证据（谁生效、谁被静默丢弃、谁会让实例起不来）：
+#
+#   1) 协议名是 "hysteria"（**不是** hysteria2 —— 写成 hysteria2 才是
+#      `unknown config id: hysteria2`）。settings 只放 version/address/port；
+#      **auth 只认 streamSettings.hysteriaSettings.auth**：只写 settings.auth 时
+#      握手报 `auth failed`（实测 G 变体），所以两处都不能放错。
+#   2) 传输：26.3.27 **只认 streamSettings.network="hysteria"**。
+#      只写 method → 退回 TCP，日志 `dialing to tcp:198.51.100.10:59860` →
+#      `connection refused`（那是 UDP 端口）。network+method 双写与只写 network
+#      等价、无副作用；新版（main）反过来只认 method —— 所以两个都写。
+#   3) 带宽：真正生效的是 finalmask.quicParams.brutalUp/brutalDown，值是**带单位的字符串**
+#      （"50mbps"）。裸数字 "50" 被当 50 字节/秒 → 整份配置拒收：
+#      `BrutalUp must be at least 65536 bytes per second`；写 "bogus" →
+#      `strconv.ParseFloat: parsing "": invalid syntax`。会报错 ⇒ 这两个键确实被读。
+#      对照：hysteriaSettings.up/down **只打一行 warning**、`run -test` 仍 rc=0 ——
+#      所以"`-test` 通过"完全不能证明带宽被采纳（本仓库吃过这个亏）。
+#   4) 端口跳跃：26.3.27 的位置是 finalmask.quicParams.udpHop={ports,interval}，
+#      interval 是**数字秒**且 ≥5（写 1 → `Interval must be at least 5`）。
+#      **漏写 interval 不报错**，但客户端一拨号就 panic：
+#      udphop.hopLoop → `panic: non-positive interval for NewTicker` ——
+#      等于整个 xray 实例起不来，而 `-test` 依然 rc=0。这条是实测踩出来的坑。
+#      新版文档里的 `finalmask.udp:[{type:"udphop"}]` 在 26.3.27 **不存在**：
+#      整份配置拒收 `failed to build mask with type udphop > unknown config id: udphop`
+#      （同一个 "unknown config id" 句式，但这次是真的没有）。所以这里只发 quicParams
+#      形态：老版本真生效，新版本最坏是"不跳端口但能连"，不会像 mask 形态那样把配置打到起不来。
+#   5) 混淆：节点开 salamander 时客户端必须带
+#      finalmask.udp=[{type:"salamander",settings:{password}}]（全小写 finalmask，
+#      写 finalMask 不报错也不生效=静默失效）；不带就握手失败。
+#   6) ECH：tlsSettings.echConfigList，值是 std base64 的 ECHConfigList
+#      （就是节点 ech pem 里 ECH CONFIGS 块那串）。26.3.27 真的会用它：
+#      填 "AAAA" → 握手 `CRYPTO_ERROR 0x150 (local): tls: malformed ECHConfigList`；
+#      填真值 → 204。所以 ECH 闸门对 xray 也是 True。
+#   7) 自签证书：allowInsecure 已被内核移除（`The feature "allowInsecure" has been removed
+#      and migrated to "pinnedPeerCertSha256"`），钉扎键是 tlsSettings.pinnedPeerCertSha256，
+#      类型是**字符串**（26.3.27 喂数组 → `cannot unmarshal array … of type string`），
+#      值是叶子证书 DER 的 sha256 十六进制（实测钉真证书哈希 → 204）。
+XRAY_BW_MIN_BPS = 65536          # brutalUp/brutalDown 的下限（字节/秒）= 0.5 Mbps
+XRAY_HOP_INTERVAL = 30           # 秒；与 hysteria 原生 / mihomo hop-interval 同一口径
+
+def xray_bandwidth(mbps):
+    """<n> Mbps → xray 认的 "Nmbps" 字符串。低于内核下限就抬到 0.5Mbps。
+
+    不抬的后果不是"这条带宽不生效"，而是**整份 xray 配置拒收**（实例起不来），
+    所以宁可抬高 + 警告，也不能把 0.1Mbps 原样发下去。
+    """
+    try:
+        v = float(mbps)
+    except (TypeError, ValueError):
+        return "", None
+    if v <= 0:
+        return "", None
+    warn = None
+    if v * 1024 * 1024 / 8 < XRAY_BW_MIN_BPS:
+        warn = ("节点带宽 %s Mbps 低于 xray 的硬下限（brutalUp/brutalDown 必须 ≥65536 B/s ≈ 0.5Mbps，"
+                "否则整份配置被拒收），xray 配置里已抬到 0.5 Mbps；其它客户端仍按原值" % mbps)
+        v = 0.5
+    return ("%g" % round(v, 3)) + "mbps", warn
+
+def xray_json():
+    ss = {
+        # 两个都写：26.3.27 认 network，新版认 method（只写一个会在另一边退化）
+        "network": "hysteria", "method": "hysteria",
+        "security": "tls",
+    }
+    tls = {"serverName": sni or host, "alpn": ["h3"]}
+    if insecure and pin:
+        # allowInsecure 已被移除；自签/未知签发者只能钉扎（字符串，不是数组）
+        tls["pinnedPeerCertSha256"] = pin
+    if ech_b64:
+        tls["echConfigList"] = ech_b64
+    ss["tlsSettings"] = tls
+    ss["hysteriaSettings"] = {"version": 2, "auth": auth_disp}
+    fm = {}
+    qp = {}
+    up_txt, up_warn = xray_bandwidth(cli_up)       # client.up   = server.down
+    dn_txt, dn_warn = xray_bandwidth(cli_down)     # client.down = server.up
+    if up_warn:
+        warnings.append(up_warn)
+    if dn_warn and dn_warn != up_warn:
+        warnings.append(dn_warn)
+    if up_txt:
+        qp["brutalUp"] = up_txt
+    if dn_txt:
+        qp["brutalDown"] = dn_txt
+    if is_hop:
+        # interval 是数字秒、必须 ≥5 —— 漏写会让客户端 panic（见上面第 4 条）
+        qp["udpHop"] = {"ports": port_spec, "interval": XRAY_HOP_INTERVAL}
+    if qp:
+        fm["quicParams"] = qp
+    if obfs_pw:
+        # 全小写 finalmask.udp；节点开了 salamander 而客户端不带 = 握手一定失败
+        fm["udp"] = [{"type": "salamander", "settings": {"password": obfs_disp}}]
+    if fm:
+        ss["finalmask"] = fm
+    outbound = {
+        "tag": "hy2-" + name,
+        "protocol": "hysteria",
+        "settings": {"version": 2, "address": host, "port": first_port},
+        "streamSettings": ss,
+    }
+    # 完整可跑配置（xray 不接受"只有 outbound"的片段；其它格式给片段是因为能直接粘）
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {"tag": "socks-in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks",
+             "settings": {"udp": True}},
+            {"tag": "http-in", "listen": "127.0.0.1", "port": 8080, "protocol": "http"},
+        ],
+        "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
+    }
+    return json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+
 # ------------------------------------------------------------------ 分享链接（URI）
 def share_uri():
     q = ["insecure=%d" % (1 if insecure else 0), "sni=%s" % urllib.parse.quote(sni or host, safe=""),
@@ -2849,7 +2971,10 @@ ech_support = {
     "hysteria": {"supported": True, "field": "tls.ech(base64)"},
     "mihomo": {"supported": True, "field": "ech-opts.config(base64)"},
     "sing-box": {"supported": True, "field": "tls.ech.config(ECH CONFIGS pem)"},
-    "xray": {"supported": False, "field": "", "reason": "xray 没有 hysteria2 出站协议（实测 26.11.9: unknown config id: hysteria2）"},
+    # xray 26.3.27 实测：tlsSettings.echConfigList 是**真字段**、真的被用来握手
+    # （填 "AAAA" → CRYPTO_ERROR 0x150 "tls: malformed ECHConfigList"；填真值 → 204）。
+    # 「-test 通过」不算证据（未知字段也会 Configuration OK），上面的负向实验才算。
+    "xray": {"supported": True, "field": "tlsSettings.echConfigList(base64)"},
 }
 
 def gate_for(client):
@@ -2908,13 +3033,34 @@ if want("sing-box"):
                 "tls.ech.config 必须是 PEM（base64 会报 invalid ECH configs pem）",
     }
 if want("xray"):
+    ok, reason = gate_for("xray")
     formats["xray"] = {
-        "supported": False, "label": "xray（不支持）",
-        "config": None, "share_url": None, "lang": "", "download_name": "",
-        "ech": {"supported": False, "embedded": False, "field": "", "value": None},
-        "reason": "xray 没有 hysteria2 出站协议：实测 Xray 26.11.9 `xray run -test` 报 "
-                  "`infra/conf: unknown config id: hysteria2`。HY2 节点无法转成 xray 配置，"
-                  "所以这里不生成（不给假配置）；xray 一侧请继续用 VLESS/VMess/Trojan 等它支持的协议。",
+        "supported": ok, "label": "xray（≥26.x；协议名是 hysteria）",
+        "config": xray_json() if ok else None,
+        "share_url": None,
+        "lang": "json", "download_name": "%s.xray.json" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tlsSettings.echConfigList", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_pw),
+        "reason": reason,
+        "min_version": "xray ≥26.3.27（CC 真机实测通过；finalmask/hysteria 传输是 26.x 才有）",
+        "contract": {
+            "protocol": "hysteria",
+            "settings": ["version", "address", "port"],
+            "streamSettings.effective": "network",
+            "streamSettings.method": "双写（新版认 method；26.3.27 只认 network）",
+            "auth_field": "streamSettings.hysteriaSettings.auth",
+            "bandwidth_field": "streamSettings.finalmask.quicParams.brutalUp/brutalDown（带单位字符串）",
+            "hop_field": "streamSettings.finalmask.quicParams.udpHop{ports,interval(秒,≥5)}",
+            "obfs_field": "streamSettings.finalmask.udp[0]{type:salamander,settings:{password}}",
+            "ech_field": "streamSettings.tlsSettings.echConfigList",
+            "pin_field": "streamSettings.tlsSettings.pinnedPeerCertSha256（字符串/hex，allowInsecure 已移除）",
+        },
+        "note": "给的是**整份**客户端配置（xray 没有片段形态）：outbounds[0] 就是本节点，"
+                "落盘后 `xray run -c <file>` 直接用，SOCKS 127.0.0.1:1080 / HTTP 127.0.0.1:8080。"
+                "两个坑：① `run -test` 通过**不代表**字段生效（未知/搬家的字段只打 warning 或"
+                "被静默丢弃），带宽/端口跳跃/混淆都要看运行时行为；② 端口跳跃的 udpHop.interval "
+                "漏写不会报配置错，但客户端拨号时直接 panic（整个实例起不来）。",
     }
 if want("share-url"):
     formats["share_url"] = {
@@ -2934,7 +3080,8 @@ doc = {
     "port_spec": port_spec,
     "hop": {"enabled": is_hop, "range": port_spec if is_hop else "", "first_port": first_port,
             "last_port": last_port, "range_length": (last_port - first_port + 1) if is_hop else 1,
-            "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport"},
+            "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport",
+            "xray_field": "finalmask.quicParams.udpHop.ports（+interval 秒，必填）"},
     "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
              "password_masked": mask(auth_pw), "reveal": reveal},
     "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),

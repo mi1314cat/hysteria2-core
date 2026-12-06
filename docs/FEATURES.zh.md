@@ -40,7 +40,7 @@
 | 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`（双栈），新装随机挑一个没被占的；`--listen-host` 可改绑 `[::]`/`0.0.0.0`/具体地址 | `hy2-panel-b.sh:195, 1640-1652` |
 | 3.2 | 端口跳跃（port hopping） | ✅ 已实现（**`--hop-count N` 自动找空闲区间；本次补 `kctl server ports free` 只读探测、默认 base 改 10000 以上、修 v4 占用漏判**） | 一次开 N 个 UDP 端口，客户端在区间里来回跳，抗封锁；不用再自己填起止 | `hy2-panel-b.sh:900-1100(校验/探测), 1245(交互), 1650-1662(listen)` + `kctl.sh server ports free` |
 | 3.3 | `obfs` / salamander | ✅ 已实现 | 给流量套一层，让包看起来不像 HY2（只是混淆、不加密） | `hy2-panel-b.sh:998, 1387-1391, 1452, 1706` |
-| 3.4 | `ECH`（加密 SNI） | ✅ 已实现（三模式 `--ech-mode off\|own\|public`；本次核实**一条命令即可生成、`--public-name` 必填**，PCC 默认 `own` 的依据） | 把内层 SNI 加密，middlebox 只看到外层幌子域名；内核/面板默认 `off`，但 own 可由内核现生成；需内核 ≥2.12.3；hysteria/sing-box 用 `tls.ech`、mihomo 用 `ech-opts.config`、xray 无 hy2 出站；**ECH 不是访问控制**（不配的客户端照样连，只是 SNI 明文） | `hy2-panel-b.sh:1105-1191, 1277, 1663, 1883-1888`, `hysteria ech --help` |
+| 3.4 | `ECH`（加密 SNI） | ✅ 已实现（三模式 `--ech-mode off\|own\|public`；本次核实**一条命令即可生成、`--public-name` 必填**，PCC 默认 `own` 的依据） | 把内层 SNI 加密，middlebox 只看到外层幌子域名；内核/面板默认 `off`，但 own 可由内核现生成；需内核 ≥2.12.3；hysteria/sing-box 用 `tls.ech`、mihomo 用 `ech-opts.config`、xray 用 `tlsSettings.echConfigList`；**ECH 不是访问控制**（不配的客户端照样连，只是 SNI 明文） | `hy2-panel-b.sh:1105-1191, 1277, 1663, 1883-1888`, `hysteria ech --help` |
 | 3.5 | SNI 派生 | ✅ 已实现 | 客户端 SNI 自动取证书里的域名；取不到才用伪装域名 | `hy2-panel-b.sh:254, 1439-1441, 1582-1586` |
 | 3.6 | `pinSHA256` / `insecure` | ✅ 已实现 | 自签证书时锁死证书指纹，防中间人；真证书则正常校验证书链 | `hy2-panel-b.sh:1632, 1701, 2486, 1444` |
 | 3.7 | 带宽 `up/down` 与 Brutal | ✅ 已实现 | 填了带宽就走 Brutal（按设定速率硬发），不填就走 BBR | `hy2-panel-b.sh:1091-1131, 1132-1163, 1190-1218, 1164-1185` |
@@ -830,14 +830,17 @@ kctl.sh server node export --name N --format <hysteria|mihomo|sing-box|xray|shar
 | `share-url` | `hysteria2://…` URI | mihomo / Clash 可直接导入；含 `insecure`/`sni`/`alpn`/`obfs`/`upmbps`/`downmbps`/`mport`/`ech` |
 | `mihomo` | `proxies:` yaml 片段 | `type: hysteria2` + `ports`/`hop-interval` + `ech-opts` + `fingerprint` + `up/down` |
 | `sing-box` | `outbounds` JSON 片段 | `server_ports` 必须是**冒号**（`59860:59875`；连字符会 `bad port range`），且要同时给 `hop_interval`；`tls.ech.config` 必须是 **PEM**（base64 会 `invalid ECH configs pem`） |
-| `xray` | **恒 `supported:false`** | xray 没有 hysteria2 出站（实测 `xray run -test` → `infra/conf: unknown config id: hysteria2`）。不编假配置 |
+| `xray` | **整份客户端配置**（xray 没有片段形态） | 协议名是 **`hysteria`**（`version:2`）；传输 `network/method="hysteria"`；auth 只认 `streamSettings.hysteriaSettings.auth`；带宽走 `finalmask.quicParams.brutalUp/brutalDown`（**带单位字符串**）；端口跳跃走 `finalmask.quicParams.udpHop{ports,interval(秒,必填≥5)}`；混淆走 `finalmask.udp[{type:salamander}]`；ECH 走 `tlsSettings.echConfigList`。**需要 xray ≥26.3.27**，CC 真机实测 204。逐条契约/否定实验见 `docs/XRAY-HY2-EXPORT.md` |
 
 **凭据处理**：默认脱敏（`auth`/`obfs` 只给前缀 + `…`），`--reveal` 才给完整；
 但**分享链接例外**——链接里必须是完整凭据才能用，所以 `data.contains_credentials=true`，
 `warnings[]` 里明确写「含完整授权密码，请勿公开发布」。
 
 **端口跳跃**：URI 用 `mport=起-止`；mihomo 用 `ports` + `hop-interval`；sing-box 用
-`server_ports:["起:止"]` + `hop_interval`。三种写法都真机实测过（见 `docs/ECH-GATE.md`）。
+`server_ports:["起:止"]` + `hop_interval`；xray 用 `finalmask.quicParams.udpHop{ports,interval}`
+（**interval 是数字秒、必须 ≥5**：漏写不会报配置错，但客户端一拨号就
+`panic: non-positive interval for NewTicker`，整个实例起不来 —— 而 `xray run -test` 依然 rc=0）。
+四种写法都真机实测过（见 `docs/ECH-GATE.md` / `docs/XRAY-HY2-EXPORT.md`）。
 
 **ECH 闸门**：节点 `ech.keyPath` 存在时，只有**能携带 `tls.ech`** 的客户端才给配置：
 
@@ -846,10 +849,10 @@ kctl.sh server node export --name N --format <hysteria|mihomo|sing-box|xray|shar
 | hysteria v2.12.3 | `tls.ech: <base64>` | ✅ 连上（`connected to server`） |
 | mihomo v1.19.32 | `ech-opts: {enable, config: <base64>}` | ✅ 连上；**换错的 ECH 配置必失败**（`CRYPTO_ERROR 0x150`）→ 证明它真用了 ECH |
 | sing-box v1.14.7 | `tls.ech: {enabled, config: <ECH CONFIGS pem>}` | ✅ 连上；错的 PEM → 同样 `CRYPTO_ERROR 0x150` |
-| xray 26.11.9 | 无 hysteria2 出站 | ❌ 恒 `supported:false` + reason |
+| xray 26.3.27 | `tlsSettings.echConfigList: <base64>` | ✅ 连上；填 `"AAAA"` → `CRYPTO_ERROR 0x150 (local): tls: malformed ECHConfigList` → 证明它真用了 ECH |
 
 **实测推翻了一个用户假设**：节点开 ECH **不是访问控制**——不带 ECH 的客户端（hysteria 原生、
-mihomo、sing-box 都试过）照样能连上，只是 SNI 明文暴露。所以 ECH 闸门的语义是
+mihomo、sing-box、xray 都试过）照样能连上，只是 SNI 明文暴露。所以 ECH 闸门的语义是
 「不给你一份『看起来安全、其实没加密 SNI』的配置」，不是「挡住拿不到 tls.ech 的客户端」。
 细节与错误原文见 `docs/ECH-GATE.md`。
 
@@ -953,7 +956,7 @@ kctl.sh server relay server set --addr <host:port> [--auth <pwd>] [--sni <s>] \
   （hysteria2 URI 也一样生成不了）。这种节点请用 `1 → 1 → 6`（面板自己渲染的那份）或手填 `auth: 用户名:口令`。
 - **ECH 不是访问控制**（实测结论）：服务端开 `ech.keyPath` 后，**不配 `tls.ech` 的客户端照样能连**，只是 SNI 明文；
   三家客户端都能真正用 ECH，但字段不同：hysteria / sing-box 用 `tls.ech`（sing-box 必须是 **ECH CONFIGS PEM**，
-  给 base64 会 FATAL），mihomo 用 `ech-opts: {enable, config}`；**xray 26.x 没有 hysteria2 出站**，恒不支持。
+  给 base64 会 FATAL），mihomo 用 `ech-opts: {enable, config}`，xray 用 `tlsSettings.echConfigList`。
 
 ## 4. 明确不存在的功能（别找了）
 

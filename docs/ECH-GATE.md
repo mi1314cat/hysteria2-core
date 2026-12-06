@@ -1,9 +1,12 @@
 # ECH 闸门的实测依据：谁支持 HY2+ECH，谁不支持
 
-> 结论先行：**节点开 ECH 不是访问控制**。不带 ECH 的客户端（hysteria 原生 / mihomo / sing-box 都测了）
-> 照样能连上，只是 SNI 变成明文；而 **hysteria / mihomo / sing-box 三家都能真的用上 ECH**，
-> 所以 `server node export` 的 ECH 闸门给这三家都出配置（带各自的 ech 字段），只有 **xray** 恒
-> `supported:false`——原因是它根本没有 hysteria2 出站，与 ECH 无关。
+> 结论先行：**节点开 ECH 不是访问控制**。不带 ECH 的客户端（hysteria 原生 / mihomo / sing-box / xray 都测了）
+> 照样能连上，只是 SNI 变成明文；而 **hysteria / mihomo / sing-box / xray 四家都能真的用上 ECH**，
+> 所以 `server node export` 的 ECH 闸门对四家都给配置（带各自的 ech 字段）。
+>
+> ⚠️ 本文件 2026-12-06 更正过一条**错的结论**：早前把 xray 判成"不支持 HY2、恒 supported:false"，
+> 那其实是把协议名写成 `hysteria2` 得出的假结论。Xray 侧协议名是 `hysteria`，
+> 详见 `docs/XRAY-HY2-EXPORT.md`（CC 真机 xray 26.3.27 → 204，含 ECH 的负向实验）。
 
 ## 1. 环境（全部真机，非模拟）
 
@@ -15,7 +18,7 @@
 | 客户端 C | RN 本机回环 | sing-box | `1.14.7`（linux/amd64） |
 | 客户端 D | CC `192.0.2.178`（用户点名要的真机） | mihomo | `v1.19.32`（linux/arm64） |
 | 客户端 E | CC | sing-box | `1.14.7`（linux/arm64） |
-| 参照 | xiaomi 开发机 | xray | `26.11.9` |
+| 客户端 F | CC（同上） | **xray** | `26.3.27`（d2758a0，go1.26.1 linux/arm64） |
 
 测试节点（都是生产机 RN 上真实存在的）：
 
@@ -87,7 +90,7 @@ ok= 1 /10        # 只有 1 个往返成功
 | mihomo v1.19.32（arm64）+ 导出片段，节点 `rnhy2-1`（ECH 开 + 跳跃） | ✅ **第 1 次就 204** | 证明导出片段在真机可用 |
 | mihomo + 导出片段，节点 `rnhy2no`（ECH 关 + 跳跃 59880-59895） | ✅ 第 5 次 204（前 4 次 502 `context deadline exceeded`） | 只放行了首端口 59880，跳跃到未放行端口就失败；这是**防火墙/云安全组**问题，不是配置问题 |
 | sing-box 1.14.7（arm64）+ 导出片段，两个节点 | ❌ 6/6 `http=000`，日志只有 `context deadline exceeded` | 受上面 ≈10% 往返成功率影响；同一份配置在 RN 回环 204、`check` 通过 |
-| xray 26.11.9 | ❌ `xray run -test` → `infra/conf: failed to load outbound detour config for protocol hysteria2 > unknown config id: hysteria2` | xray **没有 hysteria2 出站**，任何格式都造不出来 |
+| xray 26.3.27（协议名 `hysteria`） | ✅ 第 3 次 204（前两次 `timeout: no recent network activity`，链路往返 ≈10% 的已知抖动，见本节开头） | 详见 `docs/XRAY-HY2-EXPORT.md`；**旧的"unknown config id: hysteria2"是因为协议名写错** |
 
 > CC 上的 q=000 不能当作"配置错"的证据：同一份 sing-box 配置在 RN 回环 204。
 > 结论以"RN 回环（确定性）+ CC 上 mihomo 真连成功 + 链路往返质量实测"三条一起看。
@@ -99,14 +102,19 @@ ok= 1 /10        # 只有 1 个往返成功
 | hysteria | ✅ `tls.ech: <base64>` | 给配置 | `formats.hysteria.ech = {supported:true, field:"tls.ech", value:<base64>}` |
 | mihomo | ✅ `ech-opts: {enable:true, config:<base64>}` | 给配置 | `formats.mihomo.ech = {field:"ech-opts.config"}` |
 | sing-box | ✅ `tls.ech: {enabled:true, config:<PEM>}` | 给配置 | `formats["sing-box"].ech = {field:"tls.ech.config", value:<PEM>}` |
-| xray | ❌ 无 hysteria2 出站 | 不给 | 恒 `supported:false` + reason（与 ECH 无关） |
+| xray | ✅ `tlsSettings.echConfigList: <base64>` | 给配置 | `formats.xray.ech = {field:"tlsSettings.echConfigList", value:<base64>}` |
 
 `data.tls.ech.gate` 里同时给出：
 
 - `policy`：闸门**只对"能不能带走 tls.ech"生效，不是访问控制**（含实测说明）；
 - `clients`：每个客户端的 `supported` + 字段名；
 - `unsupported_reason`：给"不支持 ECH 的客户端格式"用的统一理由文案
-  （当前没有这种格式，保留给未来的客户端格式）。
+  （当前四家都支持，没有这种格式，保留给未来的客户端格式）。
+
+> xray 的 ECH 也是**差分实验**证明的：`echConfigList: "AAAA"` → 握手
+> `CRYPTO_ERROR 0x150 (local): tls: malformed ECHConfigList`（内核真的解析了它），
+> 填真值 → 204。**只跑 `xray run -test` 不算证据**——未知/搬家的字段在 26.x 上
+> 常常照样 `Configuration OK`（带宽 `hysteriaSettings.up/down` 就是例子）。
 
 ## 6. 复现命令
 
@@ -119,4 +127,6 @@ bash kctl.sh server node export --name rnhy2-1 --host 198.51.100.10 --reveal --f
 #    mihomo -d <dir> -f <cfg>；curl -x http://127.0.0.1:<port> http://www.gstatic.com/generate_204
 # 5) sing-box: 把 outbounds 片段包成 {"inbounds":[{"type":"mixed",...}],"outbounds":[...],"route":{"final":...}}
 #    sing-box check -c cfg.json && sing-box run -c cfg.json
+# 6) xray: formats.xray.config 已经是**整份**配置，直接
+#    xray run -test -c cfg.json && xray run -c cfg.json（注意 -test 通过不代表字段生效）
 ```
