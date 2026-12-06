@@ -1370,7 +1370,9 @@ ask_ech() {
             fi
             ;;
     esac
-    print_info "ECH 将在安装完成后用 'hysteria ech' 生成密钥 (外层=$ECH_PUBLIC_NAME, 仅官方客户端可用)"
+    print_info "ECH 将在安装完成后用 'hysteria ech' 生成密钥 (外层=$ECH_PUBLIC_NAME)"
+    print_info "  客户端侧: hysteria / sing-box 填 tls.ech (sing-box 必须给 ECH CONFIGS PEM, base64 会 FATAL), mihomo 用 ech-opts.config; xray 没有 hy2 出站"
+    print_info "  ⚠️ ECH 不是访问控制: 不配 tls.ech 的客户端照样能连 (只是 SNI 明文)"
     return 0
 }
 
@@ -1684,7 +1686,7 @@ install_hysteria() {
     print_info "配置文件已保存到：${INSTALL_DIR}/config.yaml"
     [[ -n "$HOP_RANGE" ]] && print_info "端口跳跃：$HOP_RANGE (内核原生, 防火墙自动配置/清理)"
     [[ -n "$OBFS_PASSWORD" ]] && print_info "obfs salamander 混淆：已开启"
-    [[ "$ECH_ENABLED" == "true" ]] && print_info "ECH：已开启 (官方客户端 tls.ech=${ECH_CONFIG:-见 server 日志})"
+    [[ "$ECH_ENABLED" == "true" ]] && print_info "ECH：已开启 (客户端 tls.ech=${ECH_CONFIG:-见 server 日志}; hysteria/sing-box 用 tls.ech, mihomo 用 ech-opts.config; 不配 ECH 的客户端也能连 = 不是访问控制)"
 }
 
 # 创建服务端配置
@@ -2550,9 +2552,11 @@ node_menu() {
   5. 导出全部客户端配置
   6. 查看某节点的客户端配置 + 分享链接
   7. 修改节点配置
+  8. 证书清单 (只读: 每个证书/私钥的 copy|link、源路径、副本是否落后、被哪个节点用)
+  9. 单节点导出 (四类客户端配置 + 分享链接: hysteria / mihomo / sing-box / URI)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-7]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-9]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -2614,6 +2618,8 @@ node_menu() {
                 ensure_node_dirs
                 node_export_all
                 ;;
+            8) cert_list_menu ;;
+            9) node_export_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -4684,14 +4690,15 @@ relay_menu() {
   ${GREEN}3.${PLAIN} 删除中继映射
   ${GREEN}4.${PLAIN} 生成客户端中继配置
   ${GREEN}5.${PLAIN} 配置中继服务端 (IP:端口 + 认证)
-  ${GREEN}6.${PLAIN} 启动中继客户端
+  ${GREEN}6.${PLAIN} 启动中继客户端 (= 应用配置 apply: 重新生成 client-relay.yaml 并重启)
   ${GREEN}7.${PLAIN} 停止中继客户端
   ${GREEN}8.${PLAIN} 查看中继客户端状态
+  ${GREEN}9.${PLAIN} 测目标可达性 (只读: 本机到中继服务端/目标通不通)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   中继客户端: ${rs_text}
   ----------------------"
-        read -p "请输入选项 [0-8]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-9]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$rc" in
             0) return ;;
             1) relay_list ;;
@@ -4702,6 +4709,7 @@ relay_menu() {
             6) relay_start ;;
             7) relay_stop ;;
             8) relay_status ;;
+            9) relay_probe_menu ;;
             *) echo -e "${RED}无效的选项 ${rc}${PLAIN}" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -4713,6 +4721,244 @@ relay_menu() {
 # v2.3 信息架构重构: 一级菜单 = 服务端 / 客户端 / 状态与诊断 / 系统与内核
 # =========================================================
 # 服务端
+# =========================================================
+# 面板 → kctl 薄调用层（复用同一份实现，不复制第二份逻辑）
+#   为什么是"调 kctl"而不是在面板里再写一遍：
+#     · 防火墙放行/撤销（ufw / nftables / iptables 三后端识别 + 改前规则集快照 + 改后复查）
+#       与 `server certs`（copy|link / stale / 服务用户可读性）的**唯一实现**在 kctl.sh，
+#       面板里再写一份必然与它漂移；
+#     · kctl 的这两条命令不会回调面板机器入口，所以面板→kctl 不会递归；
+#     · 找不到 kctl.sh（老机器只装了面板）时**不假装做了**，给出一条可直接粘贴的命令。
+# =========================================================
+panel_kctl_bin() {
+    local c
+    for c in "${PANEL_KCTL:-}" "$INSTALL_DIR/kctl.sh" \
+             /root/catmi/hy2/kctl.sh /usr/local/bin/kctl.sh; do
+        [[ -n "$c" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
+    done
+    c="$(command -v kctl 2>/dev/null)" && [[ -n "$c" ]] && { printf '%s' "$c"; return 0; }
+    return 1
+}
+
+panel_kctl_run() {  # 其余参数原样交给 kctl（自动补 --json）；输出人读摘要
+    local k out rc hint
+    hint="kctl.sh server ${*}"
+    if ! k=$(panel_kctl_bin); then
+        print_error "✗ 本机没找到 kctl.sh（应在 $INSTALL_DIR/kctl.sh）"
+        print_info "  这条能力只有一份实现（kctl.sh），面板不另写。装好 kctl.sh 后重试，或直接执行:"
+        print_info "    bash kctl.sh ${*}"
+        return 7
+    fi
+    out="$(bash "$k" "$@" --json 2>&1)"; rc=$?
+    printf '%s\n' "$out" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    d = json.loads(raw.splitlines()[-1]) if raw else {}
+except Exception:
+    print(raw)
+    raise SystemExit(0)
+ok = d.get("ok")
+code = d.get("code") or ""
+msg = d.get("message") or ""
+print(("  [OK] " if ok else "  [FAIL %s] " % code) + (msg or ("ok" if ok else "失败")))
+data = d.get("data")
+if isinstance(data, dict):
+    def line(label, val):
+        if val in (None, "", [], {}):
+            return
+        print("    %-22s %s" % (label + ":", val))
+    line("防火墙后端", data.get("backend") or data.get("backends_active"))
+    line("节点/端口", data.get("nodes") and len(data.get("nodes")) or data.get("ports_open_count"))
+    line("自动放行规则", data.get("auto_rules"))
+    line("证书数", data.get("count"))
+    line("落后副本", data.get("stale_count"))
+    line("不可读", data.get("unreadable_count"))
+    for n in (data.get("notes") or [])[:6]:
+        print("    · %s" % n)
+    for n in (data.get("nodes") or [])[:8]:
+        if isinstance(n, dict) and n.get("name"):
+            print("    · 节点 %s: listen=%s 首端口放行=%s 区间全放行=%s"
+                  % (n.get("name"), n.get("listen"), n.get("first_port_open"), n.get("hop_range_open")))
+    errs = d.get("errors")
+    if isinstance(errs, list):
+        for e in errs[:6]:
+            print("    ! %s" % e)
+'
+    return "$rc"
+}
+
+# 防火墙 / 端口（唯一实现: kctl server firewall*；空闲端口探测: 面板 pick_free_hop_range）
+firewall_menu() {
+    local fw_port fw_proto fw_comment cnt base proto
+    while true; do
+        echo -e "
+  ${GREEN}防火墙与端口${PLAIN}
+  ----------------------
+  ${GREEN}1.${PLAIN} 查看防火墙状态 (只读: 后端 + 已放行端口 + 每个节点的首端口/跳跃段是否放行)
+  ${GREEN}2.${PLAIN} 放行端口 (按后端自动写规则, 带 pcc-auto-<端口> 标记, 改前先快照)
+  ${GREEN}3.${PLAIN} 撤销放行 (只删带 pcc-auto-<端口> 标记的规则, 你自己的规则一条不动)
+  ${GREEN}4.${PLAIN} 找连续空闲端口 (只读: 填个数, 自动挑五位数以上且 v4/v6 都能 bind 的区间)
+  ${GREEN}0.${PLAIN} 返回
+  ----------------------
+  提示: 云安全组在主机之外, 面板/kctl 都改不到, 要去云控制台放行 (端口跳跃要整段 UDP)"
+        read -p "请输入选项 [0-4]: " fw || { echo "输入被中断, 安全退出"; exit 130; }
+        case "$fw" in
+            0) return ;;
+            1) panel_kctl_run server firewall ;;
+            2)
+                read -r -p "  端口 (单个端口; 跳跃只放首端口): " fw_port || return 130
+                fw_port=$(printf '%s' "$fw_port" | tr -d '[:space:]')
+                [[ "$fw_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$fw_port >= 1 && 10#$fw_port <= 65535 )) \
+                    || { print_error "端口非法: '$fw_port' (1-65535; 区间请只填首端口)"; continue; }
+                read -r -p "  协议 [udp/tcp/both, 默认 udp]: " fw_proto || fw_proto=""
+                fw_proto="${fw_proto:-udp}"
+                case "$fw_proto" in udp|tcp|both) ;; *) print_error "协议只支持 udp|tcp|both"; continue ;; esac
+                read -r -p "  备注 (可选, 写进规则注释便于回收): " fw_comment || fw_comment=""
+                ((${#fw_comment} > 60)) && fw_comment="${fw_comment:0:60}"
+                if [[ -n "$fw_comment" ]]; then
+                    panel_kctl_run server firewall allow --port "$fw_port" --proto "$fw_proto" --comment "$fw_comment"
+                else
+                    panel_kctl_run server firewall allow --port "$fw_port" --proto "$fw_proto"
+                fi ;;
+            3)
+                read -r -p "  要撤销放行的端口: " fw_port || return 130
+                fw_port=$(printf '%s' "$fw_port" | tr -d '[:space:]')
+                [[ "$fw_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$fw_port >= 1 && 10#$fw_port <= 65535 )) \
+                    || { print_error "端口非法: '$fw_port'"; continue; }
+                read -r -p "  协议 [udp/tcp/both, 默认 udp]: " fw_proto || fw_proto=""
+                panel_kctl_run server firewall deny --port "$fw_port" --proto "${fw_proto:-udp}" ;;
+            4)
+                read -r -p "  要连续几个空闲端口 [1-100, 默认 10]: " cnt || cnt=""
+                cnt="${cnt:-10}"
+                read -r -p "  搜索范围 [默认 10000-65000]: " base || base=""
+                base="${base:-10000-65000}"
+                read -r -p "  探测协议 [udp/tcp/both, 默认 both]: " proto || proto=""
+                proto="${proto:-both}"
+                if pick_free_hop_range "$cnt" "$base" "" "$proto"; then
+                    local rng; rng=$(printf '%s' "${HOP_PICK_JSON:-}" | python3 -c '
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+print(d.get("range") or "")' 2>/dev/null)
+                    print_ok "✓ 连续 ${cnt} 个空闲端口: ${rng:-未知}"
+                    print_info "  用这个区间做端口跳跃: 节点里 listen 写 :${rng}；宿主防火墙只需放行首端口, 云安全组要放行整段 UDP"
+                    if [[ -n "$rng" ]]; then
+                        print_info "  一键放行首端口: 选 2) 放行端口 → 填 ${rng%%-*}"
+                    fi
+                else
+                    print_error "✗ 找不到连续空闲窗口: ${HOP_PICK_ERR:-原因未知}"
+                    print_info "  建议: 提高搜索起点 (如 20000-65000) / 减小个数 / 换一段范围再试"
+                fi ;;
+            *) print_error "无效的选项" ;;
+        esac
+        echo && read -p "按回车键继续..." && echo
+    done
+}
+
+# 证书清单（只读；唯一实现: kctl server certs）
+cert_list_menu() {
+    panel_kctl_run server certs
+    print_info "  说明: copy=副本(续期后可能变旧) / link=直引(源文件更新即生效); stale=true 表示副本已落后于源"
+}
+
+# 单节点导出（四类客户端配置 + 分享链接；唯一实现: kctl server node export）
+#   与「6 查看某节点的客户端配置 + 分享链接」的区别: 6 是面板自己渲染的一份（够用）;
+#   这里给的是"按客户端格式分别生成 + 带 sni/insecure/pinSHA256/ECH 闸门 + 分享 URI"的完整套件,
+#   只在装了 kctl.sh 的机器上可用（面板不复制一份渲染逻辑）。
+node_export_menu() {
+    local n fmt host reveal k out
+    n=$(node_pick) || { print_warning "无节点"; return; }
+    echo "  导出格式: 1) 全部(默认) 2) hysteria 原生 yaml 3) mihomo/Clash proxies 4) sing-box outbounds 5) 分享链接(URI)"
+    read -r -p "选择 [1-5, 默认1]: " fmt || fmt=""
+    case "${fmt:-1}" in
+        2) fmt="hysteria" ;; 3) fmt="mihomo" ;; 4) fmt="sing-box" ;; 5) fmt="share-url" ;; *) fmt="all" ;;
+    esac
+    read -r -p "对外地址 (填 IP/域名; 留空=自动: 节点 share.txt > 内核出口源地址 > hostname): " host || host=""
+    host=$(printf '%s' "${host:-}" | tr -d '[:space:]')
+    read -r -p "凭据明文显示? 1) 脱敏(默认) 2) 完整(--reveal): " reveal || reveal=""
+    if ! k=$(panel_kctl_bin); then
+        print_error "✗ 本机没找到 kctl.sh（应在 $INSTALL_DIR/kctl.sh）"
+        print_info "  这条能力只有一份实现（kctl.sh），面板不另写副本来保证不漂移。"
+        print_info "  也可以手工执行: bash kctl.sh server node export --name $n --format $fmt --json"
+        return 7
+    fi
+    # ⚠️ 已知限制（源自 kctl 侧实现，面板不复制一份渲染逻辑，所以这里只提示）：
+    #   `server node export` 目前按**单口令** `auth.password` 渲染客户端 auth；
+    #   对 `auth.type: userpass` 的多用户节点会渲染出空 auth + 一条"没有 auth.password"的警告。
+    #   这种情况请改用 6) 查看该节点的客户端配置，或手填 `auth: 用户名:口令`。
+    local _atype
+    _atype=$(node_auth_summary "$(node_file "$n")" 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("type") or "")
+except Exception: print("")' 2>/dev/null)
+    if [[ "$_atype" == "userpass" ]]; then
+        print_warning "该节点是 userpass 多用户: kctl 导出现在只认单口令 auth.password，导出的 auth 会是空的"
+        print_info "  客户端要自己写 auth: 用户名:口令（用户名见 8 或 kctl server auth users list）"
+        print_info "  或者改用 6) 查看该节点的客户端配置（面板自己渲染的那份）"
+    fi
+    local -a _a=(server node export --name "$n" --format "$fmt")
+    [[ -n "$host" ]] && _a+=(--host "$host")
+    [[ "${reveal:-1}" == "2" ]] && _a+=(--reveal)
+    out="$(bash "$k" "${_a[@]}" --json 2>&1)"
+    printf '%s\n' "$out" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    d = json.loads(raw.splitlines()[-1]) if raw else {}
+except Exception:
+    print(raw); raise SystemExit(0)
+if not d.get("ok"):
+    print("  ✗ [%s] %s" % (d.get("code") or "", d.get("message") or "导出失败"))
+    raise SystemExit(0)
+data = d.get("data") or {}
+fmts = data.get("formats") or {}
+print("  ✓ %s" % (d.get("message") or "ok"))
+print("    节点: %s  对外: %s:%s" % (data.get("name"), data.get("host"), data.get("port")))
+if data.get("hop", {}).get("enabled"):
+    print("    端口跳跃: %s" % (data.get("hop") or {}).get("range"))
+for w in (data.get("warnings") or [])[:8]:
+    print("    ! %s" % w)
+for key, label in (("hysteria", "hysteria 原生 yaml"), ("mihomo", "mihomo / Clash proxies"),
+                   ("sing-box", "sing-box outbounds"), ("share_url", "分享链接 (hysteria2://)")):
+    f = fmts.get(key) or {}
+    if key == "share_url":
+        u = data.get("share_url") or f.get("share_url") or ""
+        if u:
+            print("\n  ---- %s ----\n%s" % (label, u))
+        else:
+            print("\n  ---- %s: 生成不了 (%s) ----" % (label, f.get("reason") or "见 kctl 提示"))
+        continue
+    if f.get("supported") and f.get("config"):
+        if len(f["config"]) > 4000:
+            print("\n  ---- %s (截断, 完整请用 kctl --json) ----\n%s\n... (truncated)" % (label, f["config"][:4000]))
+        else:
+            print("\n  ---- %s ----\n%s" % (label, f["config"]))
+    elif f.get("reason"):
+        print("\n  ---- %s: 不支持 (%s) ----" % (label, f["reason"][:200]))
+    # 没生成、也没原因的（本次 --format 没点它）就不打印，免得看起来像"这个格式不支持"
+print("\n  提示: 分享链接里有完整凭据, 别贴到公开的地方; ECH 不是访问控制（不带 ECH 的客户端照样能连, 只是 SNI 明文）")
+'
+}
+
+# 中继目标可达性（只读；唯一实现: kctl server relay probe）
+relay_probe_menu() {
+    local h p proto
+    relay_server_info 2>/dev/null || true
+    local defh="${RS_ADDR:-}" defp=""
+    [[ "$defh" == *:* && "$defh" != *:*:* ]] && { defp="${defh##*:}"; defh="${defh%%:*}"; }
+    [[ "$defh" == \[*\]:* ]] && { defp="${defh##*]:}"; defh="${defh#[}"; defh="${defh%]}"; }
+    read -r -p "  目标主机 [${defh:-中继服务端地址}]: " h || return 130
+    h="${h:-$defh}"
+    [[ -n "$h" ]] || { print_error "目标主机不能为空"; return 1; }
+    read -r -p "  目标端口 [${defp:-443}]: " p || p=""
+    p="${p:-${defp:-443}}"
+    [[ "$p" =~ ^[0-9]{1,5}$ ]] || { print_error "端口非法: '$p'"; return 1; }
+    read -r -p "  协议 [tcp/udp, 默认 tcp]: " proto || proto=""
+    panel_kctl_run server relay probe --host "$h" --port "$p" --proto "${proto:-tcp}"
+}
+
 server_menu() {
     while true; do
         echo -e "
@@ -4723,10 +4969,11 @@ server_menu() {
   ${GREEN}3.${PLAIN} 服务管理
   ${GREEN}4.${PLAIN} 查看客户端配置 (Clash / 分享链接)
   ${GREEN}5.${PLAIN} 分流管理 (ACL / 出站)
+  ${GREEN}6.${PLAIN} 防火墙与端口 (查看/放行/撤销 + 找空闲端口)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 2)"
-        read -p "请输入选项 [0-5]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-6]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -4734,6 +4981,7 @@ server_menu() {
             3) server_ctl_menu ;;
             4) client_menu ;;
             5) shunt_menu ;;
+            6) firewall_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -4839,9 +5087,10 @@ shunt_menu() {
   ${GREEN}4.${PLAIN} 添加分流规则
   ${GREEN}5.${PLAIN} 删除分流规则
   ${GREEN}6.${PLAIN} 清空此节点分流 (回到 direct 直连)
+  ${GREEN}7.${PLAIN} 按用户分流出站 (同一节点不同出口; 需内核 >=2.14.0)
   ${GREEN}0.${PLAIN} 返回
   ----------------------"
-        read -p "请输入选项 [0-6]: " so || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-7]: " so || { echo "输入被中断, 安全退出"; exit 130; }
         case "$so" in
             0) return ;;
             1) shunt_show "$nf" ;;
@@ -4850,37 +5099,157 @@ shunt_menu() {
             4) shunt_add_rule "$nf" ;;
             5) shunt_del_rule "$nf" ;;
             6) shunt_clear "$nf" "$sn" ;;
+            7) shunt_add_user_rule "$nf" ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
     done
 }
 
+# 列出节点 auth.userpass 里的用户名 (只列名, 绝不回显口令)
+#   面板菜单(按用户分流的候选名单)与 kctl `server auth users list` 共用这一份。
+node_auth_summary() {  # $1=节点 yaml → 一行 JSON {"type","user_count","users":[...]} (只列名, 不含口令)
+    local f="$1"
+    [[ -f "$f" ]] || { printf '{"type":"","user_count":0,"users":[]}'; return 1; }
+    python3 - "$f" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+text = open(p, encoding="utf-8", errors="replace").read()
+users = []
+atype = "password"
+try:
+    import yaml
+except Exception:
+    yaml = None
+if yaml is not None:
+    try:
+        d = yaml.safe_load(text) or {}
+        a = d.get("auth") or {}
+        if isinstance(a, dict):
+            atype = str(a.get("type", "password") or "password")
+            up = a.get("userpass") or {}
+            if isinstance(up, dict):
+                users = [str(k) for k in up.keys()]
+        print(json.dumps({"type": atype, "user_count": len(users), "users": users}, ensure_ascii=False))
+        raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        users, atype = [], "password"
+# 没有 pyyaml / 解析失败: 纯缩进扫描 (只认 block 风格, 与面板自己写出来的格式一致)
+def ind(s):
+    return len(s) - len(s.lstrip(" \t"))
+in_auth = in_up = False
+base_up = -1
+seen_type = False
+for raw in text.splitlines():
+    if not raw.strip() or raw.lstrip().startswith("#"):
+        continue
+    k, s = ind(raw), raw.strip()
+    if k == 0:
+        in_auth, in_up = s.startswith("auth:"), False
+        continue
+    if not in_auth:
+        continue
+    if not in_up:
+        if s.startswith("type:") and not seen_type:
+            atype = s.split(":", 1)[1].strip().strip('"').strip("'") or "password"
+            seen_type = True
+        elif s.startswith("userpass:"):
+            in_up, base_up = True, k
+        continue
+    if k <= base_up:
+        in_up = False
+        continue
+    if ":" in s:
+        users.append(s.split(":", 1)[0].strip())
+print(json.dumps({"type": atype, "user_count": len(users), "users": users}, ensure_ascii=False))
+PYEOF
+}
+
+node_auth_users() {  # $1=节点 yaml → 每行一个用户名; 非 userpass / 读不到 → 空
+    node_auth_summary "$1" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for u in (d.get("users") or []):
+    print(u)'
+}
+
 shunt_show() {
     local nf="$1"
     python3 - "$nf" <<'PYEOF'
 import re, sys
-t=open(sys.argv[1]).read()
-m=re.search(r"^outbounds:\n(?:[\t ].*\n)+", t, flags=re.M)
+t = open(sys.argv[1]).read()
+m = re.search(r"^outbounds:\n(?:[\t ].*\n)+", t, flags=re.M)
 if not m:
     print("出站: 无显式定义 (默认 direct 直连)")
 else:
     print("出站列表:")
     for ln in m.group(0).splitlines():
-        s=ln.strip()
-        if s.startswith(("name:","type:","addr:","url:","username:")):
+        s = ln.strip()
+        # `- name: xxx` 是列表项的第一行（老逻辑只认 "name:"，出站名一直没显示出来）
+        if s.startswith("- name:"):
+            print("   ", s[2:].strip())
+            continue
+        if s.startswith(("name:", "type:", "addr:", "url:", "username:")):
             print("   ", s)
 print()
-m=re.search(r"^acl:\n(?:[\t ].*\n)+", t, flags=re.M)
+m = re.search(r"^acl:\n(?:[\t ].*\n)+", t, flags=re.M)
 if not m:
     print("规则: (无, 全部走默认出口=direct)")
-else:
-    i=0
-    for ln in m.group(0).splitlines():
-        s=ln.strip()
+    raise SystemExit(0)
+body = m.group(0)
+# 语法判定: 2.14+ 的 acl.rules (表达式) / 老 acl.inline (legacy 规则) / 外部文件
+has_rules = re.search(r"^[ \t]+rules:", body, flags=re.M)
+has_inline = re.search(r"^[ \t]+inline:", body, flags=re.M)
+ext = re.search(r"^[ \t]+(file|rulesFile):[ \t]*(.+)$", body, flags=re.M)
+if ext:
+    print("规则: 引用外部文件 %s: %s (面板不改外部文件; 用 hysteria acl translate 看内容)"
+          % (ext.group(1), ext.group(2).strip()))
+    raise SystemExit(0)
+if not has_rules and not has_inline:
+    print("规则: (acl 段为空, 全部走默认出口)")
+    raise SystemExit(0)
+if has_inline:
+    print("规则 (legacy inline 语法):")
+    i = 0
+    for ln in body.splitlines():
+        s = ln.strip()
         if s.startswith("- "):
-            i+=1
-            print(f"  [{i}] {s[2:]}")
+            i += 1
+            print("  [%d] %s" % (i, s[2:]))
+    raise SystemExit(0)
+# acl.rules: 逐条打印 [编号] outbound + match / legacy 块
+print("规则 (acl.rules 表达式语法, 需要内核 >=2.14.0):")
+items = []
+cur = None
+for ln in body.splitlines():
+    if re.match(r"^[ \t]{4}-[ \t]+", ln):
+        if cur is not None:
+            items.append(cur)
+        cur = [ln.strip()[1:].strip()]
+        continue
+    if cur is not None:
+        cur.append(ln.strip())
+if cur is not None:
+    items.append(cur)
+for i, rows in enumerate(items, 1):
+    first = rows[0]
+    if first.startswith("legacy:"):
+        print("  [%d] legacy 规则组:" % i)
+        for r in rows[1:]:
+            if r:
+                print("        %s" % r)
+        if first.split(":", 1)[1].strip() and first.split(":", 1)[1].strip() not in ("|", "|-", ">", ">-"):
+            print("        %s" % first.split(":", 1)[1].strip())
+        continue
+    print("  [%d] %s" % (i, first))
+    for r in rows[1:]:
+        if r:
+            print("      %s" % r)
 PYEOF
 }
 
@@ -5001,10 +5370,70 @@ shunt_tag_prefix_of_rule() {
     return 0
 }
 
+# =====================================================================
+# 按用户分流 (acl.rules + auth.id) —— 内核版本闸 + 用户名闸
+#   上游文档 https://v2.hysteria.network/docs/advanced/ACL/ (2026-12-06 拉取, 原文):
+#     "Starting with version 2.14.0, ACL rules are written as expressions that can look at
+#      the destination, the protocol, the client's address and the client's authentication ID."
+#   写法: acl.rules 下的表达式 `match: auth.id == "alice"`；legacy 语法(2.14 之前)的地址
+#   类型里**没有** user: 这一类匹配器 (只有 IP/CIDR/域名/后缀/geoip/geosite/all)。
+#
+#   2026-12-06 真机实测 (RN, 两用户 + 两出站, 同一节点同一目标 http://127.0.0.1:39002):
+#     hysteria 2.14.0: alice → socks5 出站(假 socks5 收到 CONNECT), bob → direct → 出口确实不同
+#     hysteria 2.12.3(生产机现役):
+#       ① 写 acl.rules + auth.id → **静默忽略**: 配置照常启动("server up and running"), 但
+#          一条规则都没被读进去 → 谁都不匹配 → 默认出站(=outbounds 第一项)接管, A/B 全走 socks5;
+#       ② 写 legacy `viasocks(user:alice)` → 也照常启动, 但 user:alice 永不匹配 → 两者都落到 direct(all)。
+#     也就是说 <2.14.0 上做这件事**不报错、不生效**, 比报错更危险 → 必须硬闸在写入前。
+#   证据: /tmp/hy2-sync/exp/2123-reject.txt、2123-functional.txt、2140-probe.txt
+# =====================================================================
+USER_ACL_MIN_VER="2.14.0"
+USER_ACL_GATE_ERR=""
+USER_ACL_KERNEL_VER="unknown"
+
+user_acl_version_ok() {  # → 0 支持 / 1 不支持 (USER_ACL_GATE_ERR 里写清原因与版本)
+    local bin ver major minor patch
+    USER_ACL_GATE_ERR=""; USER_ACL_KERNEL_VER="unknown"
+    bin="$(_shunt_find_hysteria 2>/dev/null)" || {
+        USER_ACL_GATE_ERR="未找到 hysteria 二进制, 无法确认是否支持按用户分流 (需要 >= ${USER_ACL_MIN_VER})"
+        return 1
+    }
+    ver=$("$bin" version 2>/dev/null | grep -wiE 'Version' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    [[ -n "$ver" ]] || {
+        USER_ACL_GATE_ERR="读不到 hysteria 版本 ($bin), 无法确认是否支持按用户分流 (需要 >= ${USER_ACL_MIN_VER})"
+        return 1
+    }
+    USER_ACL_KERNEL_VER="$ver"
+    major="${ver%%.*}"; minor=$(echo "$ver" | cut -d. -f2); patch=$(echo "$ver" | cut -d. -f3)
+    if (( major > 2 || (major == 2 && (minor > 14 || (minor == 14 && patch >= 0))) )); then
+        return 0
+    fi
+    USER_ACL_GATE_ERR="按用户分流需要 hysteria >= ${USER_ACL_MIN_VER} (当前: ${ver}, 二进制: ${bin}); 该版本 ACL 没有 auth.id 匹配器, 写进去不报错但不生效"
+    return 1
+}
+
+# 用户名 (auth.id) 闸: 名字会以 `auth.id == "<名字>"` 写进 YAML 表达式, 所以只挡会破坏
+# 表达式 / YAML 的字符 (双引号 / 反斜杠 / 控制符), 其余 (含中文) 原样保留。
+shunt_user_name_check() {  # $1=用户名 → 0 合法 / 2 非法 (SHUNT_ERR)
+    local u="${1:-}"
+    SHUNT_ERR=""
+    [[ -n "$u" ]] || { SHUNT_ERR="用户名不能为空 (取 auth.userpass 里的用户名, 区分大小写)"; return 2; }
+    if (( ${#u} > 64 )); then
+        SHUNT_ERR="用户名过长: ${#u} 字符 (最多 64 位)"; return 2
+    fi
+    case "$u" in
+        *'"'*|*'\'*|*[[:cntrl:]]*)
+            SHUNT_ERR="用户名不能含双引号 / 反斜杠 / 控制字符: '$u'（它要写进 auth.id == \"...\" 表达式）"
+            return 2 ;;
+    esac
+    return 0
+}
+
 _shunt_yaml_edit() {
     # $1=mode
     #   check_outbound_add | check_rule_add | check_rule_del | check_clear  (只读, 写前预检)
     #   outbound_add | rule_add | rule_del | clear                          (真正写 yaml)
+    #   check_rule_add_user | rule_add_user            (按用户分流: acl.rules + auth.id)
     # 其余=参数。stdout: 一行 JSON（成功=结果 / 失败={"err":...}）; 退出码 0/2/4/5
     # 写模式一律「临时文件 + os.replace」原子替换, 且写前用 yaml.safe_load 自检新内容。
     python3 - "$@" <<'PYEOF'
@@ -5188,6 +5617,188 @@ def acl_items(lines):
     return sec, inline, items
 
 
+# ---------------------------------------------------------------------
+# acl.rules (2.14+ 表达式语法) 的读写辅助
+#   内核硬约束(真机实测 2.14.0): acl.file / acl.inline / acl.rules / acl.rulesFile
+#   **四选一**, 同时给两个 → "invalid config: acl: only one of acl.file, acl.inline,
+#   acl.rules and acl.rulesFile can be set"。所以给老节点加"按用户"规则时, 必须把
+#   已有 acl.inline 迁进 acl.rules 的 `legacy:` 条目(2.14 起 rules 里允许混 legacy),
+#   不能两段并存。真机实测: `- legacy: |` 多行块按原顺序生效 (证据 2140-legacy-migration.txt)。
+# ---------------------------------------------------------------------
+def acl_mode(lines):
+    """acl 段用的是哪种语法 → (mode, acl段) ; mode ∈ none|inline|rules|file|rulesFile|mixed:..."""
+    sec = section(lines, "acl")
+    if not sec:
+        return "none", None
+    start, end = sec
+    found = []
+    for j in range(start + 1, end):
+        m = re.match(r"^[ \t]+(inline|rules|file|rulesFile)[ \t]*:", lines[j].rstrip("\n"))
+        if m:
+            found.append(m.group(1))
+    if not found:
+        return "none", sec
+    if len(found) > 1:
+        return "mixed:" + "+".join(found), sec
+    return found[0], sec
+
+
+def yaml_expr(expr):
+    """表达式写成 YAML 标量: 能单引号就近单引号(可读), 否则 JSON 双引号转义"""
+    if "'" not in expr and "\\" not in expr and "\n" not in expr:
+        return "'" + expr + "'"
+    return json.dumps(expr, ensure_ascii=False)
+
+
+def user_expr(user):
+    """auth.id 表达式: 用户名按 JSON 转义, 由 yaml_expr 再套一层 YAML 引号"""
+    return "auth.id == " + json.dumps(user, ensure_ascii=False)
+
+
+def user_of_match(expr):
+    """match 表达式形如 auth.id == "alice" 时取出 alice; 否则空串"""
+    m = re.match(r"^\s*auth\.id\s*==\s*(.+?)\s*$", expr or "")
+    if not m:
+        return ""
+    lit = m.group(1)
+    if len(lit) >= 2 and lit[0] == lit[-1] and lit[0] in "\"'":
+        try:
+            return json.loads(lit) if lit[0] == '"' else lit[1:-1].replace("''", "'")
+        except Exception:
+            return lit[1:-1]
+    return ""
+
+
+def parse_rule_entry(block):
+    """acl.rules 的一个顶层条目 → dict(kind/outbound/match/legacy/legacyFile/raw)"""
+    raw = "".join(block)
+    first = re.sub(r"^[ \t]*-[ \t]+", "", block[0].rstrip("\n"))
+    rows = [first] + [ln.rstrip("\n") for ln in block[1:]]
+    d = {"kind": "rule", "outbound": "", "match": "", "legacy": [],
+         "legacyFile": "", "raw": raw, "lines": block}
+    i = 0
+    while i < len(rows):
+        s = rows[i].strip()
+        if not s:
+            i += 1
+            continue
+        if s.startswith("legacy:"):
+            d["kind"] = "legacy"
+            val = s.split(":", 1)[1].strip()
+            if val in ("|", ">", "|-", ">-", "|+", ">+"):
+                base = indent(rows[i])
+                i += 1
+                buf = []
+                while i < len(rows) and (not rows[i].strip() or indent(rows[i]) > base):
+                    if rows[i].strip():
+                        buf.append(rows[i].strip())
+                    i += 1
+                d["legacy"] = buf
+                continue
+            if val:
+                d["legacy"] = [unquote(val)]
+            i += 1
+            continue
+        if s.startswith("legacyFile:"):
+            d["kind"] = "legacyFile"
+            d["legacyFile"] = unquote(s.split(":", 1)[1].strip())
+            i += 1
+            continue
+        m = re.match(r"^(outbound|match|hijack)[ \t]*:[ \t]*(.*)$", s)
+        if m:
+            d[m.group(1)] = unquote(m.group(2).strip())
+        i += 1
+    return d
+
+
+def rules_items(lines):
+    """acl.rules 的顶层条目 → (acl段, rules 行号, [parse_rule_entry...])"""
+    mode, sec = acl_mode(lines)
+    if sec is None:
+        return None, None, []
+    start, end = sec
+    ridx = None
+    for j in range(start + 1, end):
+        if re.match(r"^[ \t]+rules:[ \t]*(#.*)?$", lines[j].rstrip("\n")):
+            ridx = j
+            break
+    if ridx is None:
+        return sec, None, []
+    dash = indent(lines[ridx]) + 2          # 与面板风格一致: `  rules:` 下 `    - outbound:`
+    items = []
+    j = ridx + 1
+    while j < end:
+        s = lines[j]
+        if not s.strip():
+            j += 1
+            continue
+        m = re.match(r"^([ \t]*)-[ \t]+", s)
+        if not m or len(m.group(1)) < dash:
+            break
+        i0 = j
+        j += 1
+        while j < end:
+            t = lines[j]
+            if not t.strip():
+                k = j
+                while k < end and not lines[k].strip():
+                    k += 1
+                if k >= end:
+                    break
+                m2 = re.match(r"^([ \t]*)-[ \t]+", lines[k])
+                if m2 and len(m2.group(1)) <= len(m.group(1)):
+                    break
+                if indent(lines[k]) <= len(m.group(1)) and not m2:
+                    break
+                j = k
+                continue
+            m2 = re.match(r"^([ \t]*)-[ \t]+", t)
+            if m2 and len(m2.group(1)) <= len(m.group(1)):
+                break
+            if indent(t) <= len(m.group(1)) and not m2:
+                break
+            j += 1
+        d = parse_rule_entry(lines[i0:j])
+        d["start"] = i0          # 行号: 删除时按 start/end 精确切片
+        d["end"] = j
+        items.append(d)
+        j = j if j > i0 else i0 + 1
+    return sec, ridx, items
+
+
+def rule_label(d):
+    if d["kind"] == "legacy":
+        return "legacy: " + " | ".join(d["legacy"])
+    if d["kind"] == "legacyFile":
+        return "legacyFile: " + d["legacyFile"]
+    lbl = "outbound: %s" % (d["outbound"] or "?")
+    if d["match"]:
+        lbl += "  match: %s" % d["match"]
+    if d.get("hijack"):
+        lbl += "  hijack: %s" % d["hijack"]
+    return lbl
+
+
+def acl_guard_writable(lines):
+    """给 acl 加/改规则前的语法闸: mixed / file / rulesFile 一律不改 (改必坏)"""
+    mode, _sec = acl_mode(lines)
+    if mode.startswith("mixed:"):
+        fail("该节点 acl 段同时有 %s: 内核只允许 acl.file/inline/rules/rulesFile 四选一, "
+             "这份配置本来就起不来; 请先手工把多余的那段删掉再改" % mode.split(":", 1)[1], 5)
+    if mode in ("file", "rulesFile"):
+        fail("该节点用 acl.%s 引外部规则文件, 面板不碰外部文件; 请先 `hysteria acl translate <文件>` "
+             "把内容翻成 acl.rules 贴进 %s 再改" % (mode, "节点配置"), 5)
+    return mode
+
+
+def fmt_rule_entry(tag, expr, dash="    "):
+    return "%s- outbound: %s\n%s  match: %s\n" % (dash, scalar(tag), dash, yaml_expr(expr))
+
+
+def fmt_legacy_entry(rule, dash="    "):
+    return "%s- legacy: %s\n" % (dash, scalar(rule))
+
+
 def build_rule(tag, match, value):
     # all 是唯一不需要参数的匹配器 (reject(all)); 其余一律 匹配器:表达式
     return "%s(all)" % tag if match == "all" else "%s(%s:%s)" % (tag, match, value)
@@ -5239,21 +5850,88 @@ def mode_check_rule_add(path, match, value, tag):
     # 不用在 outbounds 里显式定义: direct=直连, reject=拒绝, default=outbounds 第一项。
     if tag not in names and tag not in ("direct", "reject", "default"):
         fail("出站不存在: %s (现有: %s; 内建: direct, reject, default)" % (tag, ", ".join(names) or "无"), 4)
+    mode = acl_guard_writable(lines)          # acl.file/rulesFile/混用 → 5, 绝不写坏配置
     rule = build_rule(tag, match, value)
+    if mode == "rules":
+        # 已是规则表达式语法: 老写法只能作为 legacy 条目追加(2.14 起 rules 里允许混 legacy)
+        _acl, _ridx, ritems = rules_items(lines)
+        for d in ritems:
+            if d["kind"] == "legacy" and rule in d["legacy"]:
+                emit({"exists": True, "added": False, "duplicate": True, "rule": rule,
+                      "index": len(ritems), "acl_mode": "rules"})
+        emit({"exists": False, "rule": rule, "index": len(ritems) + 1, "acl_mode": "rules"})
     _acl, _inline, items = acl_items(lines)
     for _s, _e, text in items:
         if text == rule:
-            emit({"exists": True, "added": False, "duplicate": True, "rule": rule, "index": len(items)})
-    emit({"exists": False, "rule": rule, "index": len(items) + 1})
+            emit({"exists": True, "added": False, "duplicate": True, "rule": rule, "index": len(items), "acl_mode": "inline"})
+    emit({"exists": False, "rule": rule, "index": len(items) + 1, "acl_mode": "inline"})
 
 
 def mode_check_rule_del(path, index, value):
     original = read(path)
-    _acl, _inline, items = acl_items(original.splitlines(keepends=True))
+    lines = original.splitlines(keepends=True)
+    mode, _sec = acl_mode(lines)
+    _acl, _inline, items = acl_items(lines)
+    if mode == "rules":
+        _s, _r, ritems = rules_items(lines)
+        if not ritems:
+            fail("该节点没有可删除的 acl.rules 条目", 4)
+        d, n, label, line_no = pick_rule_rules(ritems, index, value)
+        if d["kind"] == "legacy" and len(d["legacy"]) > 1 and line_no:
+            # 多行 legacy 块里删单行: 只去掉那一行, 条目本身保留
+            emit({"found": True, "rule": line_no, "index": n, "remaining": len(ritems),
+                  "acl_mode": "rules", "partial_legacy": True, "label": label})
+        emit({"found": True, "rule": label, "index": n, "remaining": len(ritems) - 1,
+              "acl_mode": "rules", "partial_legacy": False, "label": label})
     if not items:
-        fail("该节点没有可删除的 inline 分流规则", 4)
+        fail("该节点没有可删除的分流规则", 4)
     target, n = pick_rule(items, index, value)
-    emit({"found": True, "rule": target[2], "index": n, "remaining": len(items) - 1})
+    emit({"found": True, "rule": target[2], "index": n, "remaining": len(items) - 1, "acl_mode": "inline"})
+
+
+def pick_rule_rules(ritems, index, value):
+    """按编号/取值在 acl.rules 条目里定位 → (条目, 编号, 展示文本, 命中的 legacy 行文本)
+
+    取值可以是: 表达式原文(`auth.id == "alice"`) / `user:alice` / `alice`
+               / legacy 行原文(`reject(geoip:cn)`) / `legacyFile` 路径
+    """
+    def user_tag(d):
+        return user_of_match(d.get("match", ""))
+
+    def accepts(d):
+        u = user_tag(d)
+        for cand in (d.get("match", ""), d.get("outbound", ""), d.get("legacyFile", "")):
+            if cand and cand == want:
+                return "", d
+        if u:
+            for cand in (u, "user:" + u, "user=" + u):
+                if want.lower() == cand.lower():
+                    return "", d
+        if d["kind"] == "legacy":
+            for ln in d["legacy"]:
+                if ln == want:
+                    return ln, d
+        return None, None
+
+    if index:
+        try:
+            n = int(index)
+        except Exception:
+            fail("规则编号非法: %s" % index, 2)
+        if n < 1 or n > len(ritems):
+            fail("规则编号越界: %d (共 %d 条)" % (n, len(ritems)), 4)
+        d = ritems[n - 1]
+        return d, n, rule_label(d), ""
+    want = (value or "").strip()
+    if not want:
+        fail("需要规则编号或表达式", 2)
+    for i, d in enumerate(ritems):
+        ln, dd = accepts(d)
+        if dd is not None:
+            label = rule_label(d)
+            return d, i + 1, label, ln
+    fail("未找到匹配的规则: %s (编号见 shunt show / server shunt show)" % want, 4)
+
 
 
 def mode_check_clear(path):
@@ -5314,10 +5992,26 @@ def mode_rule_add(path, match, value, tag):
         fail("出站不存在: %s (现有: %s; 内建: direct, reject, default)" % (tag, ", ".join(names) or "无"), 4)
 
     rule = build_rule(tag, match, value)
+    mode = acl_guard_writable(lines)
+    if mode == "rules":
+        # 节点已经在用 acl.rules (多半是因为加了"按用户"规则): 老写法追加成 legacy 条目,
+        # 不再碰 acl.inline —— 内核不允许 inline 与 rules 并存 (实测 2.14.0)。
+        _acl, ridx, ritems = rules_items(lines)
+        for d in ritems:
+            if d["kind"] == "legacy" and rule in d["legacy"]:
+                emit({"added": False, "duplicate": True, "rule": rule, "index": len(ritems), "acl_mode": "rules"})
+        if ridx is None:                      # acl 段存在但没有 rules: (理论上不会走到)
+            fail("acl 段里没有 rules: 列表, 无法追加", 1)
+        pos = block_end(lines, ridx)
+        lines.insert(pos, fmt_legacy_entry(rule))
+        commit(path, original, tidy("".join(lines)))
+        emit({"added": True, "duplicate": False, "rule": rule, "index": len(ritems) + 1,
+              "acl_mode": "rules", "as": "legacy"})
+
     acl_sec, inline, items = acl_items(lines)
     for _s, _e, text in items:
         if text == rule:
-            emit({"added": False, "duplicate": True, "rule": rule, "index": len(items)})
+            emit({"added": False, "duplicate": True, "rule": rule, "index": len(items), "acl_mode": "inline"})
 
     new_line = "    - %s\n" % scalar(rule)
     if acl_sec is None:
@@ -5332,15 +6026,46 @@ def mode_rule_add(path, match, value, tag):
         lines.insert(pos, new_line)
         text = "".join(lines)
     commit(path, original, tidy(text))
-    emit({"added": True, "duplicate": False, "rule": rule, "index": len(items) + 1})
+    emit({"added": True, "duplicate": False, "rule": rule, "index": len(items) + 1, "acl_mode": "inline"})
 
 
 def mode_rule_del(path, index, value):
     original = read(path)
     lines = original.splitlines(keepends=True)
+    mode, _a = acl_mode(lines)
+    if mode == "rules":
+        _s, _r, ritems = rules_items(lines)
+        if not ritems:
+            fail("该节点没有可删除的 acl.rules 条目", 4)
+        d, n, label, hit_line = pick_rule_rules(ritems, index, value)
+        if d["kind"] == "legacy" and hit_line and len(d["legacy"]) > 1:
+            # 多行 legacy 块里删单行: 保留其余行 (整块删会把别的规则一起带走)
+            block = list(d["lines"])
+            keep = []
+            removed = False
+            for ln in block:
+                if not removed and ln.strip() == hit_line:
+                    removed = True
+                    continue
+                keep.append(ln)
+            lines[d["start"]:d["end"]] = keep
+            commit(path, original, tidy("".join(lines)))
+            _s2, _r2, left = rules_items(lines)
+            emit({"removed": True, "rule": hit_line, "index": n, "remaining": len(left),
+                  "acl_mode": "rules", "partial_legacy": True})
+        del lines[d["start"]:d["end"]]
+        # 删空后若 acl 段只剩 `rules:` 空壳, 整段删掉 (回到 direct 默认)
+        sec2, _r2, left2 = rules_items(lines)
+        if sec2 is not None and not left2:
+            leftover = [ln for ln in lines[sec2[0] + 1:sec2[1]] if ln.strip()]
+            if all(re.match(r"^[ \t]*rules:[ \t]*$", ln.rstrip("\n")) for ln in leftover):
+                del lines[sec2[0]:sec2[1]]
+        commit(path, original, tidy("".join(lines)))
+        emit({"removed": True, "rule": label, "index": n, "remaining": len(left2), "acl_mode": "rules"})
+
     _acl, _inline, items = acl_items(lines)
     if not items:
-        fail("该节点没有可删除的 inline 分流规则", 4)
+        fail("该节点没有可删除的分流规则", 4)
     target, n = pick_rule(items, index, value)
 
     del lines[target[0]:target[1]]
@@ -5351,7 +6076,86 @@ def mode_rule_del(path, index, value):
         if all(re.match(r"^[ \t]*inline:[ \t]*$", ln.rstrip("\n")) for ln in leftover):
             del lines[sec2[0]:sec2[1]]
     commit(path, original, tidy("".join(lines)))
-    emit({"removed": True, "rule": target[2], "index": n, "remaining": len(items2)})
+    emit({"removed": True, "rule": target[2], "index": n, "remaining": len(items2), "acl_mode": "inline"})
+
+
+# ---------------------------------------------------------------- 按用户分流
+#   写出来的形态 (示例):
+#     acl:
+#       rules:
+#         - outbound: viasocks
+#           match: 'auth.id == "alice"'
+#         - legacy: |
+#             reject(geoip:cn)        ← 老 inline 规则原样搬进来, 顺序不变
+#         - outbound: direct
+#   顺序: 新的按用户规则**插在最前面**(按用户规则优先于后面那些 catch-all),
+#         老的 legacy 条目留在原位; 老 inline 规则整体搬成第一个 legacy 块。
+def mode_check_rule_add_user(path, user, tag):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    _sec, names = outbound_items(lines)
+    if tag not in names and tag not in ("direct", "reject", "default"):
+        fail("出站不存在: %s (现有: %s; 内建: direct, reject, default)" % (tag, ", ".join(names) or "无"), 4)
+    mode = acl_guard_writable(lines)
+    expr = user_expr(user)
+    if mode == "rules":
+        _a, _r, ritems = rules_items(lines)
+        for i, d in enumerate(ritems):
+            if d["kind"] == "rule" and d["match"] == expr:
+                if d["outbound"].lower() == tag.lower():
+                    emit({"exists": True, "added": False, "duplicate": True,
+                          "rule": "%s(user:%s)" % (tag, user), "match": expr,
+                          "index": i + 1, "acl_mode": "rules"})
+                fail("用户 %s 已经有一条按用户规则 (出站 %s), 先删掉它再换出站" % (user, d["outbound"] or "?"), 5)
+    emit({"exists": False, "rule": "%s(user:%s)" % (tag, user), "match": expr,
+          "index": 1, "acl_mode": "rules", "migrate_from": mode})
+
+
+def mode_rule_add_user(path, user, tag):
+    original = read(path)
+    lines = original.splitlines(keepends=True)
+    _sec, names = outbound_items(lines)
+    if tag not in names and tag not in ("direct", "reject", "default"):
+        fail("出站不存在: %s" % tag, 4)
+    mode = acl_guard_writable(lines)
+    expr = user_expr(user)
+    entry = fmt_rule_entry(tag, expr)
+    if mode in ("none", "inline"):
+        # 迁移: 老 inline 规则逐条搬进 rules 的一个 legacy:| 块 (保持原顺序),
+        # 再把按用户规则插到最前面。内核不允许 inline 与 rules 并存。
+        _a, _inline, items = acl_items(lines)
+        legacy_lines = [t for _s, _e, t in items]
+        body = ["acl:\n", "  rules:\n", entry]
+        if legacy_lines:
+            body.append("    - legacy: |\n")
+            for t in legacy_lines:
+                body.append("        %s\n" % t)
+        _mode2, acl_sec = acl_mode(lines)
+        if acl_sec is None:
+            text = original.rstrip("\n") + "\n\n" + "".join(body)
+        else:
+            lines[acl_sec[0]:acl_sec[1]] = body
+            text = "".join(lines)
+        commit(path, original, tidy(text))
+        emit({"added": True, "duplicate": False, "rule": "%s(user:%s)" % (tag, user),
+              "match": expr, "index": 1, "acl_mode": "rules",
+              "migrated_legacy_rules": len(legacy_lines), "migrate_from": mode})
+
+    # mode == rules: 插到最前面 (按用户规则优先)
+    _a, ridx, ritems = rules_items(lines)
+    for i, d in enumerate(ritems):
+        if d["kind"] == "rule" and d["match"] == expr:
+            if d["outbound"].lower() == tag.lower():
+                emit({"added": False, "duplicate": True, "rule": "%s(user:%s)" % (tag, user),
+                      "match": expr, "index": i + 1, "acl_mode": "rules"})
+            fail("用户 %s 已经有一条按用户规则 (出站 %s), 先删掉它再换出站" % (user, d["outbound"] or "?"), 5)
+    if ridx is None:
+        fail("acl 段里没有 rules: 列表 (acl 段可能是 acl.file/rulesFile), 拒绝写入", 5)
+    lines.insert(ridx + 1, entry)
+    commit(path, original, tidy("".join(lines)))
+    emit({"added": True, "duplicate": False, "rule": "%s(user:%s)" % (tag, user),
+          "match": expr, "index": 1, "acl_mode": "rules"})
+
 
 
 def mode_clear(path):
@@ -5381,6 +6185,10 @@ elif mode == "outbound_add":
     mode_outbound_add(path, *args[1:7])
 elif mode == "rule_add":
     mode_rule_add(path, args[1], args[2], args[3])
+elif mode == "check_rule_add_user":
+    mode_check_rule_add_user(path, args[1], args[2])
+elif mode == "rule_add_user":
+    mode_rule_add_user(path, args[1], args[2])
 elif mode == "rule_del":
     mode_rule_del(path, args[1], args[2])
 elif mode == "clear":
@@ -5437,13 +6245,18 @@ shunt_outbound_add_core() {
 }
 
 shunt_rule_add_core() {
-    # $1=yaml $2=match(domain|suffix|keyword|ip|regexp|geoip|geosite|all) $3=value $4=outbound
+    # $1=yaml $2=match(domain|suffix|keyword|ip|regexp|geoip|geosite|all|user) $3=value $4=outbound
+    #   match=user 时 $3=用户名 (auth.userpass 里的名字), 走 acl.rules + auth.id (需要内核 >=2.14.0)
     local f="$1" match="$2" value="$3" tag="$4"
     SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
     [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    if [[ "$match" == "user" ]]; then
+        shunt_user_rule_add_core "$f" "$value" "$tag"
+        return $?
+    fi
     case "$match" in
         domain|suffix|keyword|ip|regexp|geoip|geosite|all) ;;
-        *) SHUNT_ERR="匹配类型不支持: '$match'"; return 2 ;;
+        *) SHUNT_ERR="匹配类型不支持: '$match' (可用: domain|suffix|keyword|ip|regexp|geoip|geosite|all|user)"; return 2 ;;
     esac
     if [[ "$match" != "all" && -z "$value" ]]; then SHUNT_ERR="表达式不能为空"; return 2; fi
     case "$value" in
@@ -5515,6 +6328,46 @@ shunt_rule_del_core() {
     if (( rc != 0 )); then
         SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
         [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="删除规则失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
+
+shunt_user_rule_add_core() {
+    # $1=yaml $2=用户名 (auth.userpass 里的名字, 区分大小写) $3=出站名
+    # 语义: "这个用户的所有流量走 <出站>" → acl.rules 里插一条 `auth.id == "<用户名>"`。
+    # 三种典型用法: 出站=某个 socks5/http 出站(不同出口) / direct(直连) / reject(封掉该用户)。
+    # 返回: 0 成功 / 2 参数 / 3 内核不支持(<2.14.0) / 4 出站不存在 / 5 冲突 / 1 备份·写入失败
+    local f="$1" user="$2" tag="$3"
+    SHUNT_ERR=""; SHUNT_RESULT_JSON=""; SHUNT_BAK_FILE=""
+    [[ -n "$f" && -f "$f" ]] || { SHUNT_ERR="节点文件不存在: ${f:-<空>}"; return 4; }
+    # 第一道闸: 内核版本 (2.12.3 上写 acl.rules 会被静默忽略 → 必须拒绝)
+    if ! user_acl_version_ok; then
+        SHUNT_ERR="$USER_ACL_GATE_ERR"
+        return 3
+    fi
+    shunt_user_name_check "$user" || return 2
+    shunt_tag_check "$tag" "规则里的出站名" 1 || return 2
+
+    local chk rc
+    chk="$(_shunt_yaml_edit check_rule_add_user "$f" "$user" "$tag")"; rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$chk" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="读取节点配置失败 (rc=$rc)"
+        return "$rc"
+    fi
+    if [[ "$(_shunt_result_field "$chk" exists)" == "true" ]]; then
+        # 幂等: 同一用户同一出站的规则重复添加 → 不写、不备份
+        SHUNT_RESULT_JSON="$chk"
+        return 0
+    fi
+
+    shunt_backup_core "$(shunt_node_label "$f")" "$f" || return 1
+    SHUNT_RESULT_JSON="$(_shunt_yaml_edit rule_add_user "$f" "$user" "$tag")"
+    rc=$?
+    if (( rc != 0 )); then
+        SHUNT_ERR="$(_shunt_result_field "$SHUNT_RESULT_JSON" err)"
+        [[ -z "$SHUNT_ERR" ]] && SHUNT_ERR="写入按用户分流规则失败 (rc=$rc)"
         return "$rc"
     fi
     return 0
@@ -6224,6 +7077,60 @@ shunt_del_rule() {
     shunt_apply "$nf" "$SHUNT_NODE" "$bak"
 }
 
+shunt_add_user_rule() {
+    # 菜单薄封装: 只负责读输入 + 打印, 写入落到 shunt_user_rule_add_core (与 kctl
+    # `server shunt rule add --match user` 同一实现)。
+    local nf="$1" kind mu ob u i
+    if ! user_acl_version_ok; then
+        print_error "✗ ${USER_ACL_GATE_ERR}"
+        print_info "  说明: 内核 <2.14.0 时 acl.rules + auth.id 会被**静默忽略**(配置能启动但不生效),"
+        print_info "        所以这里拒绝写入。升级入口: 4.系统与内核 → 1.内核安装/升级(会重启全部节点)。"
+        return 1
+    fi
+    print_info "当前内核: ${USER_ACL_KERNEL_VER} (按用户分流需要 >= ${USER_ACL_MIN_VER})"
+    local -a _us=(); mapfile -t _us < <(node_auth_users "$nf")
+    if ((${#_us[@]})); then
+        echo "  该节点 auth.userpass 里的用户 (改用户要重启节点):"
+        i=0
+        for u in "${_us[@]}"; do i=$((i + 1)); echo "    $i) $u"; done
+        echo "    （也可以直接输入列表外的用户名）"
+    else
+        print_warning "该节点的 auth 不是 userpass 多用户 (或没有用户): 按用户分流只对 auth.type=userpass 生效"
+    fi
+    read -r -p "用户名 (auth.id, 区分大小写): " mu || return 130
+    mu=$(echo "$mu" | xargs 2>/dev/null || true)
+    [[ -n "$mu" ]] || { print_error "用户名不能为空"; return 1; }
+    echo "  三种做法:"
+    echo "    1) 这个用户走**某个出站**(不同出口; 出站名见 1.查看当前分流)"
+    echo "    2) 这个用户走 direct 直连 (其余人走出站)"
+    echo "    3) 直接封掉这个用户 (reject)"
+    read -r -p "选择 [1-3, 默认1]: " kind || return 130
+    case "${kind:-1}" in
+        1) read -r -p "  出站名 (socks5/http 出站, 或 direct/reject): " ob || return 130
+           ob=$(echo "$ob" | xargs) ;;
+        2) ob="direct" ;;
+        3) ob="reject" ;;
+        *) print_error "无效选择"; return 1 ;;
+    esac
+    [[ -n "$ob" ]] || { print_error "出站名不能为空"; return 1; }
+    if ! shunt_user_rule_add_core "$nf" "$mu" "$ob"; then
+        print_error "✗ 写入失败: ${SHUNT_ERR:-未知错误}"
+        return 1
+    fi
+    local added rule migr
+    added="$(_shunt_result_field "$SHUNT_RESULT_JSON" added)"
+    rule="$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"
+    migr="$(_shunt_result_field "$SHUNT_RESULT_JSON" migrated_legacy_rules)"
+    local bak="${SHUNT_BAK_FILE:-}"
+    if [[ "$added" == "true" ]]; then
+        print_ok "✓ 已写入按用户规则 $rule (备份: ${SHUNT_BAK_FILE:-无})"
+        [[ "${migr:-0}" != "0" ]] && print_info "  已把 $migr 条老的 inline 规则整体搬进 acl.rules 的 legacy 块 (内核不允许 inline 与 rules 并存)"
+    else
+        print_warning "规则 $rule 已存在, 未重复写入 (幂等)"
+    fi
+    shunt_apply "$nf" "$SHUNT_NODE" "$bak"
+}
+
 shunt_apply() {
     # $1=yaml $2=节点名(默认当前分流节点) $3=回滚备份(写前那份; 空=取该节点最新备份)
     local nf="$1" sn="${2:-$SHUNT_NODE}" bak="${3:-}"
@@ -6767,10 +7674,10 @@ hy2_json_list() {  # 换行分隔文本 → JSON 数组
 hy2_machine_emit() {  # $1=payload(JSON 文本)
     printf '__HY2_JSON__%s\n' "$1"
 }
-hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组]
-    local code="$1" msg="$2" rc="${3:-1}" errs="${4:-[]}"
-    printf '__HY2_JSON__{"ok":false,"code":%s,"message":%s,"errors":%s}\n' \
-        "$(hy2_json_str "$code")" "$(hy2_json_str "$msg")" "$errs"
+hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组] [$5=data JSON]
+    local code="$1" msg="$2" rc="${3:-1}" errs="${4:-[]}" data="${5:-null}"
+    printf '__HY2_JSON__{"ok":false,"code":%s,"message":%s,"errors":%s,"data":%s}\n' \
+        "$(hy2_json_str "$code")" "$(hy2_json_str "$msg")" "$errs" "$data"
     return "$rc"
 }
 
@@ -7000,12 +7907,17 @@ hy2_machine_shunt_rule_add() {
     rc=$?
     case "$rc" in
         0)
-            local added idx
+            local added idx acl_mode migr
             added=$(_shunt_result_field "$SHUNT_RESULT_JSON" added)
             idx=$(_shunt_result_field "$SHUNT_RESULT_JSON" index)
-            hy2_machine_emit "{\"ok\":true,\"added\":$added,\"duplicate\":$([[ "$added" == "true" ]] && printf false || printf true),\"name\":$(hy2_json_str "$name"),\"rule\":$(hy2_json_str "$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"),\"match\":$(hy2_json_str "$match"),\"value\":$(hy2_json_str "$value"),\"outbound\":$(hy2_json_str "$ob"),\"index\":${idx:-0},\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
+            acl_mode=$(_shunt_result_field "$SHUNT_RESULT_JSON" acl_mode)
+            migr=$(_shunt_result_field "$SHUNT_RESULT_JSON" migrated_legacy_rules)
+            hy2_machine_emit "{\"ok\":true,\"added\":$added,\"duplicate\":$([[ "$added" == "true" ]] && printf false || printf true),\"name\":$(hy2_json_str "$name"),\"rule\":$(hy2_json_str "$(_shunt_result_field "$SHUNT_RESULT_JSON" rule)"),\"match\":$(hy2_json_str "$match"),\"value\":$(hy2_json_str "$value"),\"outbound\":$(hy2_json_str "$ob"),\"index\":${idx:-0},\"acl_syntax\":$(hy2_json_str "${acl_mode:-inline}"),\"migrated_legacy_rules\":${migr:-0},\"file\":$(hy2_json_str "$f"),\"backup\":$(hy2_json_str "${SHUNT_BAK_FILE:-}"),\"applied\":false}" ;;
         2) hy2_machine_err INVALID_ARGUMENT "${SHUNT_ERR:-参数非法}" 2 ;;
+        3) hy2_machine_err UNSUPPORTED "${SHUNT_ERR:-内核不支持按用户分流}" 3 "[]" \
+               "{\"required_kernel\":$(hy2_json_str "$USER_ACL_MIN_VER"),\"kernel_version\":$(hy2_json_str "$USER_ACL_KERNEL_VER"),\"feature\":\"shunt-user\"}" ;;
         4) hy2_machine_err NOT_FOUND "${SHUNT_ERR:-出站或节点不存在}" 4 ;;
+        5) hy2_machine_err CONFLICT "${SHUNT_ERR:-规则冲突}" 5 ;;
         1)
             if [[ -z "${SHUNT_BAK_FILE:-}" ]]; then
                 hy2_machine_err BACKUP_FAILED "${SHUNT_ERR:-备份失败, 已拒绝写入}" 1
@@ -7105,6 +8017,32 @@ hy2_machine_shunt_apply() {
         *) hy2_machine_err INTERNAL "${SHUNT_ERR:-apply 失败}" 1 ;;
     esac
     return "$rc"
+}
+
+hy2_machine_auth_users() {
+    # 只读: 列出节点 auth.userpass 的用户名 (只列名, 绝不回显口令)
+    #   kctl `server auth users list --name N` 的唯一实现入口
+    local name=""
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    [[ -n "$name" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name" 2; return 2; }
+    local f rc summary
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+    summary="$(node_auth_summary "$f" 2>/dev/null)"
+    [[ -n "$summary" ]] || summary='{"type":"","user_count":0,"users":[]}'
+    hy2_machine_emit "{\"ok\":true,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"auth\":$summary}"
+    return 0
 }
 
 hy2_machine_shunt_clear() {
@@ -7317,6 +8255,7 @@ _hy2_machine_dispatch() {
         __shunt_rule_del)     hy2_machine_shunt_rule_del "$@" ;;
         __shunt_apply)        hy2_machine_shunt_apply "$@" ;;
         __shunt_clear)        hy2_machine_shunt_clear "$@" ;;
+        __auth_users)         hy2_machine_auth_users "$@" ;;
         __relay_mapping_add)    hy2_machine_relay_mapping_add "$@" ;;
         __relay_mapping_remove) hy2_machine_relay_mapping_remove "$@" ;;
         __relay_apply)          hy2_machine_relay_apply "$@" ;;
@@ -7336,7 +8275,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

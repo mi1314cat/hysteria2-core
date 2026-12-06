@@ -143,6 +143,18 @@ bash kctl.sh server shunt outbound add --name n1 --tag web01 --type http \
      --addr 10.0.0.9 --port 8080 [--user U --pass P] --json
 bash kctl.sh server shunt rule add --name n1 --match domain|keyword|ip|regexp \
      --value netflix.example.com --outbound socks01 --json     # 重复规则幂等：added:false + exit 0
+# 按用户分流：同一个节点、不同用户走不同出口（**需要内核 >= 2.14.0**）
+#   写 acl.rules 的 `auth.id == "<用户名>"`；老 inline 节点会自动把老规则迁进 rules 的 legacy 块
+#   （内核只允许 acl.file/inline/rules/rulesFile 四选一）。内核 <2.14.0 → UNSUPPORTED/exit 3：
+#   实测 2.12.3 会把 acl.rules **静默忽略**（配置照常启动，但一条规则都不生效），所以硬闸拒绝写。
+#   面板入口：1 服务端 → 5 分流管理 → 7 按用户分流出站
+bash kctl.sh server shunt rule add --name n1 --match user --value alice --outbound socks01 --json
+#   --value 是 auth.userpass 里的用户名（区分大小写）；重复添加幂等 added:false；
+#   出站不存在 → exit 4；acl.file/rulesFile 节点拒绝写 → exit 5；写完不重启（再跑 server shunt apply）
+bash kctl.sh server auth users list --name n1 --json    # 只读：列 auth.userpass 用户名（不含口令）
+bash kctl.sh server auth users list --json              # 不给 --name = 全部节点
+bash kctl.sh server nodes --json                        # 每节点带 auth{type,password_set,user_count,users[]}
+
 bash kctl.sh server shunt rule delete --name n1 (--index 2 | --value 'domain:a.example.com') --json
 bash kctl.sh server shunt apply --name n1 [--backup BAK] --json   # 校验+内核预检通过才重启; 轮询 is-active 确认 active,
                                                                   # 失败自动回滚到写前备份并再次确认 active
