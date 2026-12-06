@@ -894,6 +894,32 @@ ask_cert() {
 # 参数校验核心 (交互面板与 kctl 机器入口共用, 唯一实现)
 # ================================
 
+# 从 yaml 的 listen 值里取出"端口/区间"部分 (唯一实现)
+#   ":32111" / "[::]:32112" / "0.0.0.0:32111" / "127.0.0.1:32111" / "32111" → 32111
+#   ":30000-31000" → 30000-31000
+# 老写法 `sed 's/^[^0-9]*//'` 只对"以非数字开头"的 listen 成立 —— `--listen-host 0.0.0.0`
+# 生成的 "0.0.0.0:32111" 会原样留下, 被误判成非法; 改成"去引号/空格后取最后一个冒号之后"。
+listen_portspec() {
+    local v="${1:-}"
+    v=$(printf '%s' "$v" | tr -d ' "'"'"'')
+    [[ -z "$v" ]] && { printf '%s' ""; return 0; }
+    if [[ "$v" == *:* ]]; then printf '%s' "${v##*:}"; else printf '%s' "$v"; fi
+}
+
+# 是否合法 IP 字面量 (IPv4/IPv6; 用于 --listen-host)
+hy2_is_ip_literal() {
+    local a="${1:-}"
+    [[ -z "$a" ]] && return 1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import ipaddress,sys
+try: ipaddress.ip_address(sys.argv[1])
+except Exception: raise SystemExit(1)' "$a" 2>/dev/null && return 0 || return 1
+    fi
+    [[ "$a" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && return 0
+    [[ "$a" == *:* && "$a" =~ ^[0-9a-fA-F:]+$ ]] && return 0
+    return 1
+}
+
 # 端口跳跃区间校验: <区间> [strict|warn]
 #   0 = 合法 (HOP_RANGE/HOP_START/HOP_END 就绪; 跨度 >10000 时 HOP_WARN 为提示语)
 #   2 = 非法 (HOP_ERR 为原因; strict 模式把"跨度过大"也算非法 → kctl exit 2)
@@ -913,6 +939,191 @@ hop_validate_range() {
         [[ "$strictness" == "strict" ]] && { HOP_ERR="$HOP_WARN (超过 10000 上限)"; return 2; }
     fi
     HOP_RANGE="$range"; HOP_START="$start"; HOP_END="$end"
+    return 0
+}
+
+# ================================
+# 空闲端口区间探测 (只读) —— "--hop-count N / 填个数自动找区间" 的唯一实现
+#   调用: pick_free_hop_range <count> [基准区间] [强制起点]
+#     成功: 0; 结果 JSON 写 HOP_PICK_JSON, 供上层取 range/skipped/scanned_ms
+#     参数/基准非法: 2 (HOP_PICK_ERR);  找不到连续空闲窗口: 5 (CONFLICT, HOP_PICK_ERR 带建议)
+#   口径与面板既有实现一致:
+#     · 已占用来源 1: generate_port 用的 `ss -lun/-ltn` 口径 (只看首端口, 因为内核对区间只 bind 起点)
+#     · 已占用来源 2: 别的节点 yaml 里 `listen:` 的整个区间 (内核 nft REDIRECT 会把整段都收走)
+#     · 探测方式: 对每个候选端口做 TCP+UDP 双栈 bind (0.0.0.0 / [::]), 与
+#       _shunt_preflight_candidate 里的 port_free 同一思路, 但收敛为"双栈一次探"
+#   只读: 不 bind 常驻、不写文件、不碰防火墙; TOCTOU 由内核启动时二次校验兜底
+# ================================
+pick_free_hop_range() {
+    local count="${1:-}" base="${2:-30000-31000}" forced="${3:-}" base_start base_end
+    HOP_PICK_JSON=""; HOP_PICK_ERR=""
+    [[ -n "$count" ]] || { HOP_PICK_ERR="缺少跳跃端口个数"; return 2; }
+    if ! [[ "$count" =~ ^[0-9]+$ ]] || (( count < 1 || count > 100 )); then
+        HOP_PICK_ERR="跳跃端口个数应为 1-100 的整数 (当前 '$count')"; return 2
+    fi
+    if ! hop_validate_range "$base" strict; then
+        HOP_PICK_ERR="基准区间非法: $HOP_ERR"; return 2
+    fi
+    base_start="$HOP_START"; base_end="$HOP_END"
+    if [[ -n "$forced" ]]; then
+        if ! [[ "$forced" =~ ^[0-9]+$ ]] || (( forced < 1024 || forced > 65535 )); then
+            HOP_PICK_ERR="固定起点端口非法: '$forced' (1024-65535)"; return 2
+        fi
+        if (( forced + count - 1 > 65535 )); then
+            HOP_PICK_ERR="固定起点 $forced + $count 个端口越过 65535"; return 2
+        fi
+    fi
+    if (( forced == 0 )) && (( base_end - base_start + 1 < count )); then
+        HOP_PICK_ERR="基准区间 $base_start-$base_end 只有 $((base_end - base_start + 1)) 个端口, 装不下 $count 个: 换更大的基准区间或用 --hop-base 指定"
+        return 2
+    fi
+    local json rc
+    json=$(python3 - "$count" "$base_start" "$base_end" "$forced" "$HY2_ETC" <<'PY'
+import errno, json, os, re, socket, subprocess, sys, time
+
+t0 = time.time()
+count = int(sys.argv[1]); bstart = int(sys.argv[2]); bend = int(sys.argv[3])
+forced = int(sys.argv[4] or 0); etc = sys.argv[5]
+BUDGET = float(os.environ.get("HY2_HOP_SCAN_BUDGET", "3"))   # 扫描时间预算(秒)
+MAX_CAND = 500
+
+
+def out(doc, rc):
+    print(json.dumps(doc, ensure_ascii=False))
+    sys.exit(rc)
+
+
+def reason_of(p):
+    return reason.get(p, "")
+
+
+# ---- 已占用: ss 口径 (与 generate_port 一致) + 其它节点 listen 区间 ----
+reason = {}
+ss_out = ""
+for args in (["ss", "-H", "-lun"], ["ss", "-H", "-ltn"]):
+    try:
+        ss_out += subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        pass
+for line in ss_out.splitlines():
+    f = line.split()
+    if len(f) < 4:
+        continue
+    loc = f[3] if f[0] in ("UNCONN", "LISTEN", "ESTAB", "CLOSE-WAIT", "SYN-SENT", "TIME-WAIT") else f[0]
+    m = re.search(r":(\d+)$", loc)
+    if m:
+        reason[int(m.group(1))] = "ss 里已有监听"
+
+# 其它节点 yaml 的 listen 区间: 内核对区间只在起点 bind, 但整段都会被 nft REDIRECT 收走
+node_ranges = []
+try:
+    for fn in sorted(os.listdir(etc)):
+        if not fn.endswith(".yaml"):
+            continue
+        try:
+            text = open(os.path.join(etc, fn), encoding="utf-8", errors="replace").read()
+        except Exception:
+            continue
+        m = re.search(r'^[ \t]*listen:[ \t]*["\']?[^:"\']*:(\d+)(?:-(\d+))?', text, re.M)
+        if not m:
+            continue
+        s = int(m.group(1)); e = int(m.group(2) or m.group(1))
+        node_ranges.append((fn, s, e))
+        for p in range(s, min(e, 65535) + 1):
+            reason.setdefault(p, "被节点 %s 的 listen %d-%d 占用" % (fn[:-5], s, e))
+except Exception:
+    pass
+
+cache = {}
+
+
+def bindable(p):
+    """TCP+UDP 都要能 bind 才算空闲; 优先双栈 :: (v6only=0) 一次覆盖 v4/v6"""
+    if p in cache:
+        return cache[p]
+    ok = True
+    probed_any = False
+    for fam, addr, dual in ((socket.AF_INET6, "::", True), (socket.AF_INET, "0.0.0.0", False)):
+        fam_usable = True
+        for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            s = socket.socket(fam, typ)
+            try:
+                if dual:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s.bind((addr, p))
+            except OSError as e:
+                if fam == socket.AF_INET6 and e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                    fam_usable = False
+                    break
+                ok = False
+            finally:
+                s.close()
+        if ok and fam_usable:
+            probed_any = True
+            break
+    cache[p] = ok
+    return ok
+
+
+def window_blocked(start):
+    blocked = []
+    for p in range(start, start + count):
+        if not bindable(p):
+            blocked.append({"port": p, "why": reason_of(p) or "TCP/UDP bind 失败 (有程序在监听)"})
+    return blocked
+
+
+cands = [forced] if forced else range(bstart, min(bend, 65535) - count + 2)
+skipped = []
+n_cand = 0
+truncated = False
+for start in cands:
+    n_cand += 1
+    if n_cand > MAX_CAND:
+        truncated = True
+        break
+    if time.time() - t0 > BUDGET:
+        truncated = True
+        break
+    blocked = window_blocked(start)
+    if not blocked:
+        out({
+            "ok": True, "range": "%d-%d" % (start, start + count - 1), "start": start,
+            "end": start + count - 1, "count": count,
+            "base": [bstart, bend], "forced_start": forced or None,
+            "mode": "forced" if forced else "scan",
+            "scanned_ms": int((time.time() - t0) * 1000),
+            "candidates_scanned": n_cand, "candidates_truncated": truncated,
+            "skipped": skipped[:20], "skipped_count": len(skipped),
+            "probed_ports": len(cache),
+            "other_node_ranges": [{"node": n, "listen": "%d-%d" % (s, e)} for n, s, e in node_ranges],
+            "methods": ["ss -lun/-ltn", "TCP+UDP bind (0.0.0.0 & [::])", "/etc/hysteria/*.yaml listen 区间"],
+        }, 0)
+    skipped.append({"start": start, "range": "%d-%d" % (start, start + count - 1),
+                    "blocked_count": len(blocked), "blocked": blocked[:5]})
+
+hint = ("；换基准区间 (--hop-base 起始-结束, 如 %d-%d) 或减小 N" %
+        (bstart + 1000, bstart + 2000)) if not forced else \
+       ("；固定起点 %d 起连续 %d 个端口里有被占用的: 换一个 --port, 或去掉 --port 让面板自动找" % (forced, count))
+out({
+    "ok": False, "code": "CONFLICT",
+    "message": "在基准区间 %d-%d 里找不到连续 %d 个全空闲的端口%s" % (bstart, bend, count, hint),
+    "count": count, "base": [bstart, bend], "forced_start": forced or None,
+    "scanned_ms": int((time.time() - t0) * 1000), "candidates_scanned": n_cand,
+    "skipped": skipped[:20], "skipped_count": len(skipped), "probed_ports": len(cache),
+    "suggestion": hint.lstrip("；"),
+}, 5)
+PY
+)
+    rc=$?
+    HOP_PICK_JSON="$json"
+    if (( rc != 0 )); then
+        HOP_PICK_ERR=$(printf '%s' "$json" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("message",""))' 2>/dev/null)
+        [[ -n "$HOP_PICK_ERR" ]] || HOP_PICK_ERR="端口区间探测失败"
+        return "$rc"
+    fi
+    HOP_RANGE=$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["range"])' 2>/dev/null)
+    hop_validate_range "$HOP_RANGE" strict || { HOP_PICK_ERR="探测结果非法: $HOP_ERR"; return 1; }
     return 0
 }
 
@@ -948,13 +1159,66 @@ ech_gen_pem() {
 }
 
 # ================================
+# ECH 公网发布核查 (只读) —— "公开 ECH" 模式的唯一实现
+#   背景(实测): ECH 的 configList 里带的是**服务端持有的私钥对应的公钥**。
+#     · 别人的域名发布的 ech=（cloudflare.com / crypto.cloudflare.com / tls-ech.dev…）
+#       对应的是**人家边缘节点的私钥**，你的自建 hysteria 服务端解不开 → 用了必定握手失败。
+#     · 所以"公开 ECH" = 你自己把**本节点的** ECHConfigList 发布到你自己域名的 HTTPS/SVCB 记录里,
+#       好处只是分发（客户端/工具可从 DNS 拿到, 可轮换），不是"借用大厂的 ECH"。
+#   ech_dns_config_list <域名>  → stdout 第一个 ech= 的 base64; 没有则空 + ECH_DNS_ERR
+#   ech_public_verify <域名> <configList> → 0 一致 / 2 域名没发布 ECH / 5 发布了但不是本节点这把
+# ================================
+_ech_b64norm() {  # 去掉空白与 base64 尾部 padding 再比 (dig 出来的常不带 '=')
+    printf '%s' "$1" | tr -d ' \t\r\n' | sed 's/=*$//'
+}
+
+ech_dns_config_list() {
+    local d="${1:-}" doh=""
+    ECH_DNS_ERR=""; ECH_DNS_SOURCE=""
+    [[ -n "$d" ]] || { ECH_DNS_ERR="域名为空"; return 1; }
+    if command -v dig >/dev/null 2>&1; then
+        doh=$(dig +short +time=3 +tries=1 HTTPS "$d" 2>/dev/null \
+              | tr ' ' '\n' | grep -oE 'ech=[A-Za-z0-9+/=_-]+' | head -1 | cut -d= -f2-)
+        [[ -n "$doh" ]] && ECH_DNS_SOURCE="dig +short HTTPS $d"
+    fi
+    if [[ -z "$doh" ]] && command -v curl >/dev/null 2>&1; then
+        doh=$(curl -s --max-time 6 -H 'accept: application/dns-json' \
+              "https://cloudflare-dns.com/dns-query?name=${d}&type=HTTPS" 2>/dev/null \
+              | grep -oE '"data":"[^"]*ech=[A-Za-z0-9+/=_-]+' | head -1 | sed 's/.*ech=//')
+        [[ -n "$doh" ]] && ECH_DNS_SOURCE="DoH (cloudflare-dns.com) HTTPS $d"
+    fi
+    if [[ -z "$doh" ]]; then
+        ECH_DNS_ERR="域名 $d 的 HTTPS/SVCB 记录里没有 ech= 参数 (该域名没有发布 ECH)"
+        return 1
+    fi
+    printf '%s' "$doh"
+    return 0
+}
+
+ech_public_verify() {
+    local d="${1:-}" cfg="${2:-}" published
+    ECH_PUB_ERR=""; ECH_PUB_CONFIG=""
+    [[ -n "$d" && -n "$cfg" ]] || { ECH_PUB_ERR="公开 ECH 校验缺参数 (域名或 configList 为空)"; return 2; }
+    if ! published=$(ech_dns_config_list "$d"); then
+        ECH_PUB_ERR="$ECH_DNS_ERR。公开 ECH 要求该域名真的发布了 ECH: 先把本节点的 ECHConfigList 发布成 $d 的 HTTPS 记录 ech=（先把 --ech-mode own 生成的 configList 登记到 DNS），或用 --ech-mode own 直接分发给客户端"
+        return 2
+    fi
+    ECH_PUB_CONFIG="$published"
+    if [[ "$(_ech_b64norm "$published")" == "$(_ech_b64norm "$cfg")" ]]; then
+        return 0
+    fi
+    ECH_PUB_ERR="域名 $d 发布的 ECHConfigList 与本节点私钥不匹配 (来源: ${ECH_DNS_SOURCE:-DNS})。公网 ECH 的私钥在发布者手里, 自建服务端解不开 —— 不能借用 Cloudflare/大厂域名的公开 ECH; 只能把本节点自己的 configList 发布到你的域名, 或改用 --ech-mode own"
+    return 5
+}
+
+# ================================
 # 端口跳跃 (hysteria 2.8+ 原生端口区间监听, 默认不开启)
 # 开启后 listen=:起始-结束 (内核自动配 nft/iptables, 关闭时自动清理)
 # 6 道防呆与 X/M 内核版一致
 # ================================
 ask_port_hopping() {
     HOP_RANGE=""
-    local yn range used_ports conflicts
+    local yn range used_ports conflicts pick_err
     printf "是否开启 UDP 端口跳跃? (默认: 否, y/N): " >&2
     read -r yn
     case "$(clean_input2 "$yn")" in
@@ -964,10 +1228,25 @@ ask_port_hopping() {
 
     used_ports=$(ss -ulHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un)
     while true; do
-        printf "跳跃范围 (默认: 30000-31000, 起始端口将作为主监听端口): " >&2
+        printf "跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 30000-31000 里自动找连续 10 个空闲端口): " >&2
         read -r range
         range=$(clean_input2 "$range")
         [[ -z "$range" ]] && range="30000-31000"
+
+        # —— 只填数字 = 选个数, 自动找空闲连续区间 (pick_free_hop_range 唯一实现) ——
+        if [[ "$range" =~ ^[0-9]+$ ]]; then
+            if pick_free_hop_range "$range" "30000-31000"; then
+                # pick_free_hop_range 内部已写好 HOP_RANGE/HOP_START/HOP_END
+                range="$HOP_RANGE"
+                local pick_ms skipped_n
+                pick_ms=$(printf '%s' "$HOP_PICK_JSON" | python3 -c 'import json,sys;print(json.load(sys.stdin)["scanned_ms"])' 2>/dev/null)
+                skipped_n=$(printf '%s' "$HOP_PICK_JSON" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("skipped_count",0))' 2>/dev/null)
+                print_info "已自动选中连续 $((HOP_END - HOP_START + 1)) 个空闲端口: $range (扫描 ${pick_ms:-?} ms, 跳过 ${skipped_n:-0} 个含占用端口的候选)"
+                break
+            fi
+            print_error "$HOP_PICK_ERR"
+            continue
+        fi
 
         if ! hop_validate_range "$range" warn; then
             print_error "$HOP_ERR"
@@ -981,6 +1260,12 @@ ask_port_hopping() {
         if iptables -t nat -S PREROUTING 2>/dev/null | grep -qE "dport ${HOP_START}:${HOP_END}"; then
             print_error "iptables 已有 $HOP_START:$HOP_END 的转发规则 (可能与内核自动规则冲突)"; continue
         fi
+        # 内核在 nft 可用时**不写 iptables**, 而是自建 `table ip|ip6 hysteria_<hash>`
+        # (实测 v2.12.3: `nft list ruleset` 里 `udp dport 起始+1-结束 redirect to :起始`) → 这里必须也查 nft
+        if command -v nft >/dev/null 2>&1 && \
+           nft list ruleset 2>/dev/null | grep -qE "udp dport [0-9]+-([0-9]+) redirect to :${HOP_START}$"; then
+            print_error "nft 已有指向 :$HOP_START 的端口跳跃转发规则 (可能与内核自动规则冲突)"; continue
+        fi
 
         break
     done
@@ -990,6 +1275,7 @@ ask_port_hopping() {
     print_info "端口跳跃已开启: $range (主端口 $HOP_START, 由 hysteria 内核自动配置防火墙)"
     command -v nft >/dev/null || command -v iptables >/dev/null || \
         print_warning "未检测到 nft/iptables, hysteria 内核将无法自动配置端口转发"
+    print_warning "宿主防火墙/云安全组仍需自己放行整段 UDP (本面板不会替你改 ufw/nft/iptables; 详见 docs/FEATURES.zh.md §3.2.1)"
 }
 
 # ================================
@@ -1380,8 +1666,16 @@ install_hysteria() {
 create_server_config() {
     local _out="${1:-${HY2_ETC}/config.yaml}"
     # 端口跳跃: hysteria 原生端口区间监听 (开启时 listen=:起始-结束)
-    local HY2_LISTEN=":$PORT"
-    [[ -n "$HOP_RANGE" ]] && HY2_LISTEN=":${HOP_RANGE}"
+    # 监听地址: LISTEN_HOST 为空 = 双栈 wildcard (":端口" 内核会绑 v4+v6);
+    #   "::" / "0.0.0.0" / 具体地址 → 写成 "[::]:端口" / "0.0.0.0:端口" (真机 v2.12.3 接受)
+    local _lh="${LISTEN_HOST:-}"
+    _lh="${_lh#[}"; _lh="${_lh%]}"
+    local HY2_BIND=""
+    if [[ -n "$_lh" ]]; then
+        [[ "$_lh" == *:* ]] && HY2_BIND="[$_lh]" || HY2_BIND="$_lh"
+    fi
+    local HY2_LISTEN="${HY2_BIND}:$PORT"
+    [[ -n "$HOP_RANGE" ]] && HY2_LISTEN="${HY2_BIND}:${HOP_RANGE}"
 
     # obfs 混淆块 (默认无)
     local OBFS_BLOCK=""
@@ -1593,7 +1887,7 @@ node_export_client() {
 
     # 端口/跳跃 (剥引号; 单口或区间)
     local clean
-    clean=$(echo "$listen" | sed 's/[" ]//g; s/^[^0-9]*//')
+    clean=$(listen_portspec "$listen")
     local rest port_start is_range=false
     if [[ "$clean" =~ ^[0-9]+\-[0-9]+$ ]]; then
         is_range=true
@@ -1864,23 +2158,27 @@ node_add() {
 #   与 node_add 的区别: 不读任何 stdin, 参数由 argv 给出; 配置生成复用 create_server_config。
 #   $1=name $2=domain $3=cert $4=key $5=port $6=obfs_password $7=bandwidth(up:down)
 #   $8=hop(起始-结束|空)  端口跳跃区间, 起点即主监听端口 (port 与 hop 至少给一个)
-#   $9=ech(on|off)        ECH 开关 (需内核 ≥2.12.3)
-#   ${10}=ech_domain      ECH 外层 public-name (默认 = 伪装域名)
+#   $9=ech(on|off)        ECH 开关 (需内核 ≥2.12.3); 等价于 --ech-mode own/off
+#   ${10}=ech_domain      own: ECH 外层 public-name(幌子); public: 要校验 DNS 的域名
 #   ${11}=congestion      bbr|reno (空 = 内核默认)
 #   ${12}=bbr_profile     standard|aggressive|conservative (仅 bbr)
 #   ${13}=cert_mode       copy|link|auto (空 = auto: 续期目录直引, 其它复制)
+#   ${14}=ech_mode        off|own|public (空 = 由 $9 推导: on→own, 否则 off)
+#   ${15}=ech_public_name 外层幌子域名 (own/public 均可, 空 = ${10} 或伪装域名)
 #   成功: 返回 0, 输出 NI_FILE/NI_CERT/NI_KEY/NI_SNI/NI_UNIT/NI_UNIT_TEMPLATE/NI_CLIENT/NI_BW
-#         以及 NI_HOP/NI_ECH/NI_ECH_PUB/NI_CONGESTION/NI_BBR_PROFILE/NI_CERT_MODE/NI_CERT_SOURCE/
-#         NI_CERT_NOTE/NI_CERT_WARN
-#   失败: 返回 1(内部/校验) 2(参数) 5(已存在), 原因写 NI_ERR, 校验错误逐行写 NI_ERRORS
+#         以及 NI_HOP/NI_ECH/NI_ECH_PUB/NI_ECH_MODE/NI_ECH_CONFIG/NI_ECH_DNS_VERIFIED/
+#         NI_CONGESTION/NI_BBR_PROFILE/NI_CERT_MODE/NI_CERT_SOURCE/NI_CERT_NOTE/NI_CERT_WARN
+#   失败: 返回 1(内部/校验) 2(参数) 5(冲突: 节点已存在 / 公网 ECH 与本节点密钥不符), 原因写 NI_ERR
 #   行为: 预检失败会回滚本次新建的 yaml/自签证书/ECH 密钥/导出目录 (不留半成品, 不伪造成功)
 # =====================================================================
 node_add_noninteractive() {
     local name="${1:-}" domain="${2:-}" cert="${3:-}" key="${4:-}" port="${5:-}" obfs_pw="${6:-}" bw="${7:-}"
     local hop="${8:-}" ech="${9:-}" ech_domain="${10:-}" congestion="${11:-}" bbr_profile="${12:-}" cert_mode="${13:-}"
+    local ech_mode="${14:-}" ech_public_name="${15:-}" listen_host="${16:-}"
     NI_ERR=""; NI_ERRORS=""; NI_FILE=""; NI_CERT=""; NI_KEY=""; NI_SNI=""
     NI_UNIT=""; NI_UNIT_TEMPLATE=false; NI_CLIENT=""; NI_BW=""; NI_GENERATED_CERT=false
     NI_HOP=""; NI_ECH=false; NI_ECH_PUB=""; NI_CONGESTION=""; NI_BBR_PROFILE=""
+    NI_ECH_MODE=""; NI_ECH_CONFIG=""; NI_ECH_DNS_VERIFIED=false; NI_LISTEN_HOST=""
     NI_CERT_MODE=""; NI_CERT_SOURCE=""; NI_CERT_NOTE=""; NI_CERT_WARN=""; NI_CERT_STEP=""
     local sname; sname=$(sanitize_node_name "$name")
     if [[ -z "$name" || "$sname" == "__illegal__" || "$sname" != "$name" ]]; then
@@ -1912,6 +2210,15 @@ node_add_noninteractive() {
     if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
         NI_ERR="端口非法: '$port' (应为 1-65535)"; return 2
     fi
+    # —— 监听地址 (--listen-host): 空 = 双栈 wildcard; :: / 0.0.0.0 / 具体 IPv4|IPv6 ——
+    listen_host="${listen_host#[}"; listen_host="${listen_host%]}"
+    if [[ -n "$listen_host" ]]; then
+        if [[ "$listen_host" == *[[:space:]]* ]] || ! hy2_is_ip_literal "$listen_host"; then
+            NI_ERR="--listen-host 非法: '$listen_host' (只接受 :: / 0.0.0.0 / IPv4 / IPv6 字面量)"; return 2
+        fi
+    fi
+    LISTEN_HOST="$listen_host"; NI_LISTEN_HOST="$listen_host"
+
     # —— 拥塞控制枚举 (内核只认 bbr|reno; bbrProfile 只认 standard|aggressive|conservative) ——
     case "$congestion" in
         "") SRV_CONGESTION="default" ;;
@@ -1926,16 +2233,36 @@ node_add_noninteractive() {
         *) NI_ERR="--bbr-profile 只允许 standard|aggressive|conservative (当前 '$bbr_profile')"; return 2 ;;
     esac
     # —— ECH 开关 + 外层域名 (版本闸门在生成密钥前统一判) ——
+    # --ech-mode off|own|public 是新入口; --ech on|off 保留为兼容别名 (on == own)
     case "$ech" in
         ""|off) ech="off" ;;
         on) ;;
         *) NI_ERR="--ech 只允许 on|off (当前 '$ech')"; return 2 ;;
     esac
+    case "$ech_mode" in
+        "") [[ "$ech" == "on" ]] && ech_mode="own" || ech_mode="off" ;;
+        off|own|public) ;;
+        *) NI_ERR="--ech-mode 只允许 off|own|public (当前 '$ech_mode')"; return 2 ;;
+    esac
+    # 两种写法同时给且互相矛盾 → 参数错误 (不猜用户意图)
+    if [[ "$ech" == "on" && "$ech_mode" == "off" ]]; then
+        NI_ERR="--ech on 与 --ech-mode off 互相矛盾: 二选一"; return 2
+    fi
+    [[ "$ech_mode" == "off" && -n "$ech_domain" ]] && { NI_ERR="--ech-domain 需要 --ech-mode own|public (当前 off)"; return 2; }
     if [[ -n "$ech_domain" ]]; then
-        [[ "$ech" == "on" ]] || { NI_ERR="--ech-domain 需要同时给 --ech on"; return 2; }
         [[ "$ech_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || {
             NI_ERR="--ech-domain 域名非法: '$ech_domain' (只允许字母/数字/./-)"; return 2; }
     fi
+    if [[ "$ech_mode" == "public" && -z "$ech_domain" ]]; then
+        NI_ERR="--ech-mode public 必须给 --ech-domain <要校验 DNS 的域名>"; return 2
+    fi
+    if [[ -n "$ech_public_name" ]]; then
+        [[ "$ech_mode" != "off" ]] || { NI_ERR="--ech-public-name 需要 --ech-mode own|public"; return 2; }
+        [[ "$ech_public_name" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || {
+            NI_ERR="--ech-public-name 域名非法: '$ech_public_name'"; return 2; }
+    fi
+    [[ "$ech_mode" == "on" ]] && ech_mode="own"
+    [[ "$ech_mode" != "off" ]] && ech="on"
     # —— 证书安装模式 ——
     case "${cert_mode:-auto}" in
         copy|link|auto) cert_mode="${cert_mode:-auto}" ;;
@@ -1998,21 +2325,37 @@ node_add_noninteractive() {
     NI_HOP="$HOP_RANGE"; NI_CONGESTION="$SRV_CONGESTION"; NI_BBR_PROFILE="$SRV_BBR_PROFILE"
 
     # —— ECH 密钥 (唯一实现 ech_gen_pem; 版本闸门 ≥2.12.3) ——
+    #    own   : 生成密钥对, 客户端靠 configList 引导 (推荐)
+    #    public: 生成密钥对 + 校验该域名的 HTTPS 记录确实发布了**本节点这把** configList
+    #            (别人的公开 ECH 私钥不在你手里, 服务端解不开 → 直接拒绝并说明)
     if [[ "$ech" == "on" ]]; then
         if ! ech_version_ok; then
-            NI_ERR="--ech on 不可用: $ECH_GATE_ERR"; return 2
+            NI_ERR="--ech-mode $ech_mode 不可用: $ECH_GATE_ERR"; return 2
         fi
-        local pn="${ech_domain:-$MASQ_DOMAIN}"
+        local pn="${ech_public_name:-${ech_domain:-$MASQ_DOMAIN}}"
+        [[ "$ech_mode" == "public" && -z "$ech_public_name" && -n "$ech_domain" ]] && pn="$MASQ_DOMAIN"
         ECH_PEM="${HY2_ETC}/ech-${sname}.pem"
         if ! ech_gen_pem "$ECH_PEM" "$pn" >/dev/null; then
             NI_ERR="ECH 密钥生成失败: $ECH_GEN_ERR"; return 2
         fi
-        ECH_ENABLED=true; NI_ECH=true; NI_ECH_PUB="$pn"
+        ECH_ENABLED=true; NI_ECH=true; NI_ECH_PUB="$pn"; NI_ECH_MODE="$ech_mode"; NI_ECH_CONFIG="$ECH_CONFIG"
+        if [[ "$ech_mode" == "public" ]]; then
+            local prc
+            ech_public_verify "$ech_domain" "$ECH_CONFIG"; prc=$?
+            if (( prc != 0 )); then
+                rm -f "$ECH_PEM" 2>/dev/null
+                ECH_ENABLED=false; ECH_PEM=""; NI_ECH=false
+                NI_ERR="公开 ECH 校验失败: $ECH_PUB_ERR"
+                return "$prc"     # 2 = 域名没发布 ECH / 5 = 发布了但不是本节点密钥
+            fi
+            NI_ECH_DNS_VERIFIED=true
+        fi
     fi
 
     # —— 复用既有配置生成器写节点 yaml (唯一实现, 不重复拼配置) ——
     create_server_config "$sf" || { NI_ERR="配置写入失败: $sf"; return 1; }
     NI_FILE="$sf"; NI_CERT="$CERT_PATH"; NI_KEY="$KEY_PATH"
+    NI_LISTEN=$(node_get "$sf" listen 2>/dev/null)
     NI_SNI=$(extract_cert_domain "$CERT_PATH")
     [[ "$NI_SNI" == *.* ]] || NI_SNI="$MASQ_DOMAIN"
     NI_UNIT="hysteria-server@${sname}.service"
@@ -2262,7 +2605,7 @@ validate_node_cfg() {
     # listen
     local listen; listen=$(node_get "$f" listen)
     [[ -z "$listen" ]] && { echo "listen 字段缺失/为空"; errs=$((errs+1)); }
-    local clean=$(echo "$listen" | sed 's/[" ]//g; s/^[^0-9]*//')
+    local clean; clean=$(listen_portspec "$listen")
     [[ -n "$clean" && "$clean" =~ ^[0-9]+(-[0-9]+$)?$ ]] || { echo "listen 格式非法: $listen"; errs=$((errs+1)); }
     # 起止端口：必须 local（旧写法的 local 变量名是 sp_v/ep_v 的笔误，sp/ep 实际泄漏成全局）
     local sp ep
@@ -2309,12 +2652,15 @@ validate_node_cfg() {
         # ---- ①其它 hysteria 节点 yaml 的端口 (剥离自身 listen) ----
         local other_used="" clash=""
         while IFS= read -r ul; do
-            local norm=$(echo "$ul" | sed 's/[": ]//g')
+            # 旧写法 `sed 's/[": ]//g'` 对 "[::]:32112" 会得到 "[]32112"、对 "0.0.0.0:32171" 得到
+            # "0.0.0.032171", 后面拿它做算术就会报 "syntax error: invalid arithmetic operator" → 统一用 listen_portspec
+            local norm; norm=$(listen_portspec "${ul#listen:}")
             [[ -z "$norm" || "$norm" == "$clean" ]] && continue
             other_used+=" $norm "
-        done < <(grep -h '^listen:' "${HY2_ETC}"/*.yaml 2>/dev/null | sed 's/^listen: *//')
+        done < <(grep -h '^listen:' "${HY2_ETC}"/*.yaml 2>/dev/null)
         for up in $other_used; do
             local us="${up%%-*}" ue="${up##*-}"
+            [[ "$us" =~ ^[0-9]+$ ]] || continue
             (( sp <= ue && ${ep:-$sp} >= us )) && { clash+=" hy节点$us"; }
         done
         # ---- ②非 hysteria 进程的 UDP 监听 (hysteria 的 ss 行含 users:(("hysteria" 排除) ----
@@ -3236,7 +3582,7 @@ relay_server_set() {
         local rn; rn=$(node_pick) || { print_warning "无节点"; return; }
         local rnf="/etc/hysteria/${rn}.yaml"
         [[ "$rn" == "default" ]] && rnf="/etc/hysteria/config.yaml"
-        new_addr="127.0.0.1:$(node_get "$rnf" listen 2>/dev/null | head -n1 | sed 's/^[^0-9]*//;s/-.*$//' | tr -d '\"')"
+        new_addr="127.0.0.1:$(listen_portspec "$(node_get "$rnf" listen 2>/dev/null)" | sed 's/-.*$//')"
         new_auth=$(node_get "$rnf" auth 2>/dev/null | head -n1 | tr -d '\"')
         new_sni=$(node_get "$rnf" masq 2>/dev/null | head -n1 | tr -d '\"')
         printf "已就绪: 地址=%s 认证=%s SNI=%s (回车往下)\n" "$new_addr" "$new_auth" "$new_sni"
@@ -5128,7 +5474,7 @@ show_status_overview() {
         sym=""
         for n in "${NODE_NAMES[@]:-}"; do
             [[ -z "$n" ]] && continue
-            local nls=$(node_get "$(node_file "$n")" listen 2>/dev/null | tr -d '"' | sed 's/^[^0-9]*//; s/-.*//')
+            local nls=$(listen_portspec "$(node_get "$(node_file "$n")" listen 2>/dev/null)" | sed 's/-.*//')
             [[ -n "$nls" && "$csr" == *":$nls" ]] && { sym="$n"; break; }
         done
         if [[ -n "$sym" ]]; then
@@ -5252,18 +5598,50 @@ hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组]
     return "$rc"
 }
 
+hy2_machine_pick_hop_range() {
+    # kctl `--hop-count N` 的唯一实现入口: 只读探测, 不写任何文件、不改防火墙
+    #   --count N        连续空闲端口个数 (1-100)
+    #   --base 起-止     基准区间 (默认 30000-31000, 与面板交互默认一致)
+    #   --start P        强制起点 (= 已指定 --port 时, 只试这一个窗口)
+    local count="" base="30000-31000" start=""
+    while (($#)); do
+        case "$1" in
+            --count|--base|--start)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --count) count="$2" ;; --base) base="$2" ;; --start) start="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    pick_free_hop_range "$count" "$base" "$start"
+    local rc=$?
+    if (( rc != 0 )); then
+        local code="INVALID_ARGUMENT"
+        (( rc == 5 )) && code="CONFLICT"
+        hy2_machine_emit "{\"ok\":false,\"code\":\"$code\",\"message\":$(hy2_json_str "${HOP_PICK_ERR:-端口区间探测失败}"),\"payload\":${HOP_PICK_JSON:-null}}"
+        return "$rc"
+    fi
+    hy2_machine_emit "$HOP_PICK_JSON"
+    return 0
+}
+
 hy2_machine_node_create() {
     local name="" domain="" cert="" key="" port="" obfs="" bw=""
     local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
+    local ech_mode="" ech_public_name="" listen_host=""
     while (($#)); do
         case "$1" in
             --name|--domain|--cert|--key|--port|--obfs|--bandwidth|\
-            --hop|--ech|--ech-domain|--congestion|--bbr-profile|--cert-mode)
+            --hop|--ech|--ech-domain|--ech-mode|--ech-public-name|--congestion|--bbr-profile|--cert-mode|--listen-host)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
                 case "$1" in
                     --name) name="$2" ;; --domain) domain="$2" ;; --cert) cert="$2" ;;
                     --key) key="$2" ;; --port) port="$2" ;; --obfs) obfs="$2" ;; --bandwidth) bw="$2" ;;
                     --hop) hop="$2" ;; --ech) ech="$2" ;; --ech-domain) ech_domain="$2" ;;
+                    --ech-mode) ech_mode="$2" ;; --ech-public-name) ech_public_name="$2" ;;
+                    --listen-host) listen_host="$2" ;;
                     --congestion) congestion="$2" ;; --bbr-profile) bbr_profile="$2" ;;
                     --cert-mode) cert_mode="$2" ;;
                 esac
@@ -5280,7 +5658,8 @@ hy2_machine_node_create() {
         hy2_machine_err INVALID_ARGUMENT "缺少 --port (或改用 --hop 起始-结束, 起点即主端口)" 2; return 2
     fi
     node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw" \
-        "$hop" "$ech" "$ech_domain" "$congestion" "$bbr_profile" "$cert_mode"
+        "$hop" "$ech" "$ech_domain" "$congestion" "$bbr_profile" "$cert_mode" \
+        "$ech_mode" "$ech_public_name" "$listen_host"
     local rc=$?
     if (( rc != 0 )); then
         local errs="[]"
@@ -5292,7 +5671,7 @@ hy2_machine_node_create() {
         hy2_machine_emit "{\"ok\":false,\"code\":$(hy2_json_str "$code"),\"message\":$(hy2_json_str "${NI_ERR:-创建失败}"),\"name\":$(hy2_json_str "$name"),\"cert_mode\":$(hy2_json_str "${NI_CERT_MODE:-}"),\"failed_step\":$(hy2_json_str "${NI_CERT_STEP:-}"),\"errors\":$errs}"
         return "$rc"
     fi
-    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
+    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"listen\":$(hy2_json_str "$NI_LISTEN"),\"listen_host\":$(hy2_json_str "$NI_LISTEN_HOST"),\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_mode\":$(hy2_json_str "$NI_ECH_MODE"),\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"ech_config_list\":$(hy2_json_str "$NI_ECH_CONFIG"),\"ech_dns_verified\":$NI_ECH_DNS_VERIFIED,\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
     return 0
 }
 
@@ -5594,6 +5973,7 @@ _hy2_machine_dispatch() {
     case "$sub" in
         __node_create)     hy2_machine_node_create "$@" ;;
         __node_delete)     hy2_machine_node_delete "$@" ;;
+        __pick_hop_range)  hy2_machine_pick_hop_range "$@" ;;
         __config_validate) hy2_machine_config_validate "$@" ;;
         __shunt_outbound_add) hy2_machine_shunt_outbound_add "$@" ;;
         __shunt_rule_add)     hy2_machine_shunt_rule_add "$@" ;;
@@ -5616,7 +5996,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__config_validate|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
+        __node_create|__node_delete|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

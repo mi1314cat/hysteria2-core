@@ -40,17 +40,31 @@ bash kctl.sh version|capabilities|status|service status [--json]
 # 服务端节点（只读）
 bash kctl.sh server nodes --json
 # {"data":{"count":2,"nodes":[{"name":"default","listen":":443","sni":"bing.com",
-#   "protocol":"hysteria2","active":true,"state":"active","unit":"hysteria-server.service"}, ...]}}
+#   "protocol":"hysteria2","active":true,"state":"active","unit":"hysteria-server.service",
+#   "ech":{"enabled":true,"config_list":"AEH+...","public_name":"cloudflare.com"},
+#   "ipv6":{"kernel_src_v6":"2001:...","os_src_mismatch":true,"quic_risk":"os_src_mismatch_mitigated"}}, ...]}}
 
 # 证书清单（只读；copy/link、源路径、副本是否已落后于源、hysteria 用户是否可读）
 bash kctl.sh server certs --json
 
+# 防火墙探测（只读；backend/installed/active/units/signals/ports_open/每节点 hop_range_open）
+# 认 ufw、nftables、iptables 三套；也认自定义单元 nftables-ufw-panel.service（RemainAfterExit → active(exited) 算已加载）
+bash kctl.sh server firewall --json
+
 # 新增节点（写入 /etc/hysteria/<name>.yaml；复用面板 create_server_config，创建后不启停服务）
 bash kctl.sh server node create --name n1 --port 24443 --domain bing.com \
      [--obfs <密码>] [--bandwidth 100mbps:200mbps]
-# 端口跳跃 / ECH / 拥塞控制（全部有校验，非法 exit 2 且不写文件）
+# 端口跳跃 / ECH / 拥塞控制 / 监听地址（全部有校验，非法 exit 2 且不写文件）
 bash kctl.sh server node create --name n2 --hop 30000-31000 --domain bing.com
-bash kctl.sh server node create --name n3 --port 24445 --domain bing.com --ech on --ech-domain cloudflare.com
+# ⭐ 只填个数：在 --hop-base(默认 30000-31000) 里只读探测，找连续 N 个全空闲端口（TCP+UDP 双栈 bind）
+#    返回 data.hop_pick{range,skipped,scanned_ms}；找不到 → CONFLICT/exit 5 并给建议；与 --hop 互斥
+bash kctl.sh server node create --name n2b --hop-count 10 --domain bing.com [--hop-base 30000-31000]
+bash kctl.sh server node create --name n3 --port 24445 --domain bing.com --ech-mode own --ech-domain cloudflare.com
+# ECH 三模式：off(默认) / own(hysteria ech 生成密钥，客户端用 configList) / public(还要求域名 DNS 里发布的 ech= 就是本节点这把)
+bash kctl.sh server node create --name n3b --port 24446 --domain bing.com \
+     --ech-mode public --ech-domain your.domain.com
+# 监听地址：省略 = 双栈 ":端口"；:: = "[::]:端口"；0.0.0.0 = 只 v4（实测 v2.12.3 接受 [::] 形态）
+bash kctl.sh server node create --name n3c --port 24447 --listen-host :: --domain bing.com
 bash kctl.sh server node create --name n4 --port 24446 --domain bing.com \
      --congestion bbr --bbr-profile aggressive
 # 真证书：默认 auto = 续期目录(/home/web/certs、/root/.acme.sh、/etc/letsencrypt/live ...)用 link(符号链接直引，

@@ -37,10 +37,10 @@
 
 | # | 能力 | 状态 | 一句话解释 | 代码证据 |
 |---|---|---|---|---|
-| 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`，新装随机挑一个没被占的 | `hy2-panel-b.sh:195, 1398` |
-| 3.2 | 端口跳跃（port hopping） | ✅ 已实现 | 一次开 1000 个 UDP 端口，客户端在这些端口间来回跳，抗封锁 | `hy2-panel-b.sh:954, 1398, 1448, 1668, 1689` |
+| 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`（双栈），新装随机挑一个没被占的；`--listen-host` 可改绑 `[::]`/`0.0.0.0`/具体地址 | `hy2-panel-b.sh:195, 1640-1652` |
+| 3.2 | 端口跳跃（port hopping） | ✅ 已实现（**本次新增 `--hop-count N` 自动找空闲区间**） | 一次开 N 个 UDP 端口，客户端在区间里来回跳，抗封锁；不用再自己填起止 | `hy2-panel-b.sh:900-1040(校验/探测), 1193(交互), 1640-1652(listen)` |
 | 3.3 | `obfs` / salamander | ✅ 已实现 | 给流量套一层，让包看起来不像 HY2（只是混淆、不加密） | `hy2-panel-b.sh:998, 1387-1391, 1452, 1706` |
-| 3.4 | `ECH`（加密 SNI） | ✅ 已实现 | 把 SNI 也加密，middlebox 看不到你访问哪个域名；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:1016, 1333-1349, 1393-1395, 1616-1623, 2488` |
+| 3.4 | `ECH`（加密 SNI） | ✅ 已实现（**本次新增三模式 `--ech-mode off\|own\|public`**） | 把内层 SNI 加密，middlebox 只看到外层幌子域名；**没有默认值**，密钥必须自己生成；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:1105-1191, 1277, 1663, 1883-1888` |
 | 3.5 | SNI 派生 | ✅ 已实现 | 客户端 SNI 自动取证书里的域名；取不到才用伪装域名 | `hy2-panel-b.sh:254, 1439-1441, 1582-1586` |
 | 3.6 | `pinSHA256` / `insecure` | ✅ 已实现 | 自签证书时锁死证书指纹，防中间人；真证书则正常校验证书链 | `hy2-panel-b.sh:1632, 1701, 2486, 1444` |
 | 3.7 | 带宽 `up/down` 与 Brutal | ✅ 已实现 | 填了带宽就走 Brutal（按设定速率硬发），不填就走 BBR | `hy2-panel-b.sh:1091-1131, 1132-1163, 1190-1218, 1164-1185` |
@@ -56,7 +56,9 @@
 | 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:2360-2529, 1992-1937` |
 | 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3699-3881` |
 | 3.19 | 日志注入与清理 | ✅ 已实现 | 把服务端日志落到文件并按天裁剪（`log.sh`/`unlog.sh`） | `log.sh:1-227, unlog.sh:1-177` |
-| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + **本次新增 `server certs`、建节点 hop/ech/congestion/cert-mode** | `kctl.sh` 全文 |
+| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + **本次新增 `server firewall`、`--hop-count`/`--listen-host`/`--ech-mode`、`server nodes` 带 ECH configList 与 IPv6 QUIC 风险** | `kctl.sh` 全文 |
+| 3.21 | 端口跳跃 × 防火墙 | ✅ 已核实（本次） | 内核**只放行到首端口**这件事不用你做；宿主防火墙也只需首端口，但**云安全组要整段** → 见 §3.2.1 | `hy2-panel-b.sh:1662`(旧注释) + 真机 nft 表 `hysteria_<hash>` |
+| 3.22 | 多 IPv6 的 QUIC 源地址问题 | ✅ 已核实（本次，真机复现 + 排除） | 裸 UDP 服务会"回包源地址 ≠ 你连的地址"，HY2 不会（quic-go 用 IPV6_PKTINFO 保住源地址）→ 见 §3.1.1 | `kctl.sh` `server nodes` 的 `ipv6.quic_risk` |
 
 ---
 
@@ -72,28 +74,163 @@
 
 ### 3.1 监听端口
 
-- **是什么**：服务端在这台机器的哪个 UDP 端口等别人连。写在节点 yaml 的 `listen: ":端口"`（`hy2-panel-b.sh:1398`）。
+- **是什么**：服务端在这台机器的哪个 UDP 端口等别人连。写在节点 yaml 的 `listen: ":端口"`（`hy2-panel-b.sh:1640-1652`）。
 - **什么时候用**：必填，没得选。不填端口时面板会用 `generate_port` 随机挑一个 10000-20000 之间、`ss` 显示没被占用的端口（`hy2-panel-b.sh:195-224`，生成后还会再问你要不要自定义）。
 - **怎么填**：`1 服务端 → 1 多节点管理 → 2 新增节点`，或整机重装时的安装流程，或 `kctl.sh server node create --port`。
+- **监听地址（⭐ 本次新增）**：`--listen-host <地址>` 可以不写、`::`、`0.0.0.0` 或具体 IPv4/IPv6。
+  - 不写 = `listen: ":32111"`，内核绑 **v4+v6 双栈**（`ss` 里显示 `*:32111`）。
+  - `--listen-host ::` = `listen: "[::]:32112"`（`ss` 里显示 `[::]:32112`）。**真机验证**：v2.12.3 接受，启动日志 `server up and running {"listen": "[::]:32112"}`。
+  - `--listen-host 0.0.0.0` = 只绑 v4。
+  - 端口/区间解析统一走新助手 `listen_portspec`（`hy2-panel-b.sh:900` 附近：去引号/空格后取最后一个 `:` 之后），`:端口`、`[::]:端口`、`0.0.0.0:端口`、`127.0.0.1:端口` 都能正确取到端口，所以改监听地址**不影响**客户端导出里的端口。真机验证：`0.0.0.0:32171` / `127.0.0.1:32173` / `[::]:32174` 三种都能 `server up and running`，`ss` 显示的绑定地址也确实不同（`0.0.0.0:32171` 只 v4、`[::]:32174` 只 v6）。
 - **风险**：换端口 = 所有客户端都要重新导入；云厂商安全组/防火墙要**同时**放行 UDP（HY2 走 QUIC/UDP，不是 TCP）。
+
+#### 3.1.1 多 IPv6 机器的 QUIC 源地址问题（本次真机复现 + 给 HY2 定性）
+
+**现象**（用户以前在别的内核上踩过，最迷惑的地方）：同一台机器 **TCP 系代理正常、`ping6` 通，只有 Hysteria2 / TUIC 这类 QUIC 连不上**，客户端报 `timeout: no recent network activity`（握手超时）。
+
+**根因（操作系统行为，不是 hysteria 配置问题）**：机器上有多个全局 IPv6 时（HE 隧道、临时地址、`warp` 之类），服务端监听 `[::]` 或 `:端口` 只决定"收哪个地址的包"；**回包的源地址由内核按路由挑**——默认挑"默认路由那条链路的第一个地址"，跟你客户端拨号的目标地址经常不是同一个。客户端（QUIC 栈）把"回包源地址 ≠ 我连的地址"的包直接丢掉 → 表现就是握手超时。
+
+**本次在 RN（RackNerd + HE 隧道，7 个全局 v6）上的实测**：
+
+```
+ip -6 route show default
+  default via 2001:db8::1 dev he-ipv6 metric 1024 onlink pref medium     # 没有 src
+ip -6 addr show scope global      # he-ipv6 上有 6 个全局 v6 + warp 1 个 = 7 个
+ip -6 route get 2001:4860:4860::8888
+  2001:4860:4860::8888 from :: via 2001:db8::1 dev he-ipv6 src 2001:db8::1
+```
+
+1. **裸 UDP 服务会坏**（用 python 绑 `[::]:32212` 复现，和 hysteria 的监听形态一致）：
+   从开发机（`2409:...` 中国移动）分别发给 RN 的 `bf47:...`（内核选中的那个 src）和 `::2`（另一个全局 v6）：
+   ```
+   target=2001:db8::1...:32212  reply from=2001:db8::1...:32212   ← 一致，通
+   target=2001:db8::1        reply from=2001:db8::1...:32212   ← 源地址不符
+   ```
+   也就是说：**目标 `::2`，回来的包却标着 `bf47`** —— QUIC 客户端会丢，TCP 不会（TCP 连接的本地地址就是握手时的目标地址，不重新选源）。
+2. **HY2 不受影响（这是关键结论）**：同一台机器、同一个 HE 隧道，用真实 hysteria 客户端从开发机连 `[2001:db8::1]:32212`（非内核默认 src 的地址）→ `connected to server`，`curl` 拿到出口 IP。原因在二进制里能直接看到：`github.com/apernet/quic-go.(*oobConn).ReadMsgUDP` / `OOBCapablePacketConn` + 日志字符串 `Activating reading of packet info for IPv4 and IPv6.` —— hysteria 的 QUIC 传输读 `IPV6_PKTINFO`，**回包源地址 = 客户端拨号的目标地址**，不再让内核瞎挑。
+   （同机再用设置了 `IPV6_PKTINFO` 的 python 回包做对照：`target=::2` 时 `reply from=::2`，机制吻合。）
+3. **所以**：`ping6 通但 QUIC 超时` 在 HY2 上**不是**源地址问题；先按 §3.2.1 查防火墙，再查 SNI/证书。
+
+**PCC 怎么展示**：`kctl server nodes` 每个节点新增 `ipv6{...}`：
+
+| 字段 | 含义 |
+|---|---|
+| `addr_v6_effective` | 该节点对外用的 v6；**多个全局 v6 且监听 `[::]`/双栈时为 `null`**（不瞎猜） |
+| `kernel_src_v6` | `ip -6 route get <公网 v6>` 得到的、内核实际会用的回包源地址 |
+| `safe_v6_addr` | 唯一"闭着眼也不会踩坑"的 v6（= `kernel_src_v6`） |
+| `os_src_mismatch` | OS 层面是否存在"目标 ≠ 内核 src"（多 v6 机器上通常 `true`） |
+| `oob_src_preserved` / `hysteria_version` | HY2 是否具备源地址保留能力（≥2.12.3 实测 `true`） |
+| `quic_risk` | `ok` / `os_src_mismatch_mitigated`（OS 有错配但 HY2 已适配）/ `src_mismatch` / `no_v6_route` / `unknown` |
+| `quic_risk_note` / `fix_hint` | 中文说明 + **只给建议命令文本**，kctl 绝不执行 |
+| `globals` / `globals_detail` | 本机全局 v6 清单（带 dev 名/前缀） |
+
+建议的节点卡片角标：`仅 v4`（`listen_host_kind=v4`）/ `双栈`（`dual`）/ `v6 可达`（`v6`）+（`os_src_mismatch=true` 时）一个黄色小字"多 v6：仅 <safe_v6_addr> 最稳"，`quic_risk` 为 `no_v6_route` 时直接红字"无 v6 出口"。
+
+**修法（用户自己确认后执行，kctl 只给文本）**：
+```
+ip -6 route replace default via <GW> dev <DEV> src <你要固定的那个 v6>
+```
+持久化三选一：`systemd-networkd` 的 `.network` 里 `[Route] GatewayOnLink=yes Source=<addr>`、`/etc/network/interfaces` 的 `post-up ip -6 route replace ...`、或自建 unit `RemainAfterExit=yes` 跑同一条命令。**回滚**：`ip -6 route replace default via <GW> dev <DEV>`（去掉 `src`），或恢复对应配置文件后 `systemctl restart systemd-networkd`/`ifup`。
+注意副作用：把 src 固定成某一个地址后，**其它 v6 地址就不再被用作回包源**，如果你的业务依赖"哪个地址进、哪个地址出"，这个改法会改变行为。
 
 ### 3.2 端口跳跃（port hopping）
 
 - **是什么**：服务端不只监听一个 UDP 端口，而是监听一整段（如 `30000-31000`），内核启动时自己下 `nftables`/`iptables` 规则把整段端口重定向到第一个端口；客户端在这些端口之间定时切换，每次重连换一个口。**写进 yaml 的样子**是 `listen: ":30000-31000"`。
 - **解决什么问题**：单端口容易被 QoS/封锁打点，跳跃让封锁方很难持续命中，换端口不用改配置。
-- **什么时候用**：端口经常被墙、UDP 被限速；**别用**在云厂商安全组上限很严的机器（整段要放行）、或端口跨度开得过大（几万个端口 = 上万条防火墙规则）。
+- **什么时候用**：端口经常被墙、UDP 被限速；**别用**在云厂商安全组上限很严的机器上（整段要放行）、或端口跨度开得过大（几万个端口 = 上万条防火墙规则）。
 - **参数怎么填**：
-  - 范围格式 `起始-结束`，要求 `1024 ≤ 起始 ≤ 结束 ≤ 65535`（校验唯一实现在 `hop_validate_range`，`hy2-panel-b.sh:1327-1342`）；
-  - **起始端口就是主监听端口**（`hy2-panel-b.sh:988`，`PORT="$HOP_START"`），别人首要连的是它；
-  - 默认建议 `30000-31000`；跨度 >10000 只警告（交互菜单）/ 直接拒绝（kctl `--hop`，exit 2）（`hy2-panel-b.sh:910-913`）。
-- **三道防呆**（都在 `ask_port_hopping` 里，`hy2-panel-b.sh:1383-1421`）：① 与 `ss` 里已监听的 UDP 端口冲突 → 拒绝；② `iptables -t nat -S PREROUTING` 里已有该段 dport 规则 → 拒绝（怕和内核自动规则打架）；③ 没有 `nft`/`iptables` 时警告"内核配不了转发"。
+  - 范围格式 `起始-结束`，要求 `1024 ≤ 起始 ≤ 结束 ≤ 65535`（校验唯一实现在 `hop_validate_range`，`hy2-panel-b.sh:900`）；
+  - **起始端口就是主监听端口**（`hy2-panel-b.sh:1640-1652` 里 `listen` 用它拼），别人首要连的是它；
+  - 默认建议 `30000-31000`；跨度 >10000 只警告（交互菜单）/ 直接拒绝（kctl `--hop`，exit 2）。
+- **⭐ 只填个数：`--hop-count N`（本次新增，用户原话"我填 10，它自己找一万到一万零十那种"）**：
+  - 交互菜单里现在**直接输一个数字**就是"要几个端口"：`跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 30000-31000 里自动找连续 10 个空闲端口)`；
+  - kctl：`kctl.sh server node create --hop-count 10 [--hop-base 30000-31000] [--port P]`；
+  - 探测唯一实现是面板的 `pick_free_hop_range`（`hy2-panel-b.sh:931`），**只读**，不 bind 常驻、不写文件、不碰防火墙。判定口径与面板既有实现一致：
+    ① `ss -lun/-ltn` 已监听端口（`generate_port` 的口径）；
+    ② 别的节点 yaml 里的 `listen` **整个区间**（内核会把整段 REDIRECT 走，不只是首端口）；
+    ③ 对每个候选端口做 **TCP+UDP 双栈 bind**（`0.0.0.0`/`[::]`，与 `_shunt_preflight_candidate` 里 `port_free` 同思路，收敛成一次双栈探测）；
+  - 基准区间默认 `30000-31000`（与交互默认一致），`--hop-base` 可换；扫描有时间预算（默认 3s，`HY2_HOP_SCAN_BUDGET` 可调）和候选上限；
+  - **返回**：`data.hop_pick = {range, base, mode(scan|forced), scanned_ms, candidates_scanned, skipped[{start,range,blocked[{port,why}]}], skipped_count, probed_ports, other_node_ranges[], methods[]}`；
+  - **失败**：`CONFLICT` / exit 5 + 建议文本（`换基准区间 --hop-base 起始-结束` 或 `减小 N`）；给了 `--port` 时只试"从该端口起连续 N 个"，被占就 exit 5 并建议换端口；
+  - **互斥**：`--hop` 与 `--hop-count` 同时给 → exit 2；`--hop-base` 只能配 `--hop-count`。
+  - 真机证据（RN，`/tmp/hy2-v6/hopcount-result.txt`）：`--hop-count 10` → 选中 `30000-30009`（`scanned_ms≈40`, `skipped_count=0`）；`--port 32150 --hop-count 5` 且 32151 被别人占 → `CONFLICT`/exit 5，`skipped[0].blocked=[{port:32151, why:"ss 里已有监听"}]`。
+- **三道防呆**（都在 `ask_port_hopping` 里，`hy2-panel-b.sh:1193`）：① 与 `ss` 里已监听的 UDP 端口冲突 → 拒绝；② `iptables -t nat -S PREROUTING` 里已有该段 dport 规则 → 拒绝；③ **本次补上 nft 检测**——内核在 nft 可用时**根本不写 iptables**，而是自建 `table ip|ip6 hysteria_<hash>`（真机证据见 §3.2.1），旧代码只查 iptables 会漏判；④ 没有 `nft`/`iptables` 时警告"内核配不了转发"。
 - **菜单**：`4 系统与内核 → 3 整机初始化/重装`（会问）或 `1 服务端 → 1 多节点管理 → 2 新增节点`（会问）。**没有独立开关菜单**，建节点时顺手选。
-- **kctl**：✅ 支持（本次新增）——`kctl.sh server node create --hop 30000-31000`。校验在 kctl 与面板 `hop_validate_range` 两处（同一套规则）：格式 `数字-数字`、`1024 ≤ 起 ≤ 止 ≤ 65535`、跨度 ≤ 10000；非法 → `INVALID_ARGUMENT` / exit 2 且不写任何文件。**起点即主监听端口**，所以 `--port` 可省略；若同时给了 `--port` 则必须等于起点，否则 exit 2。实测内核 v2.14.0 接受 `listen: ":35100-35110"` 并打印 `server up and running`（证据 `/tmp/hy2-params/`）。
+- **kctl**：✅ `--hop 30000-31000`（自己填）或 `--hop-count N`（只填个数，自动找）、`--hop-base`。校验在 kctl 与面板 `hop_validate_range` 两处（同一套规则）。真机实测：v2.12.3 接受 `listen: ":35100-35110"` 与自动挑出的 `:32200-32205`，均打印 `server up and running`。
 - **客户端侧三种写法**（都会自动生成，不用你手写）：
-  - mihomo/Clash：`ports: 30000-31000` + `hop-interval: 10`（`hy2-panel-b.sh:1448, 1689`）；
-  - 官方内核：`transport.udp.hopInterval: 30s`（`hy2-panel-b.sh:1668, 2496`）；
-  - 分享链接：末尾 `&mport=30000-31000`（`hy2-panel-b.sh:1669, 1735`）。
-- **风险**：① 防火墙后端缺失 → 内核起不来或只有首端口可用（客户端连其它端口全失败）；② 安全组只放行了首端口 → 跳跃等于没开；③ 跳跃开着时，客户端写的 `hopInterval` 是**固定 30s**，不支持 `minHopInterval/maxHopInterval` 随机区间（内核支持，但面板不生成）；④ 关掉跳跃后内核会自动清理防火墙规则，但如果进程被 `kill -9` 可能残留，需要手工清。
+  - mihomo/Clash：`ports: 30000-31000` + `hop-interval: 10`；
+  - 官方内核：`transport.udp.hopInterval: 30s`（`hy2-panel-b.sh:1834+` 的导出逻辑里）；
+  - 分享链接：末尾 `&mport=30000-31000`。
+- **风险**：① 防火墙后端缺失 → 内核起不来或只有首端口可用（客户端连其它端口全失败）；② **安全组只放行首端口 → 跳跃等于没开**（宿主防火墙不同，见 §3.2.1）；③ 跳跃开着时，客户端写的 `hopInterval` 是**固定 30s**，不支持 `minHopInterval/maxHopInterval` 随机区间；④ 关掉跳跃后内核会自动清理自己建的 nft 表，但被 `kill -9` 可能残留（`nft list ruleset | grep hysteria_` 能查）。
+
+#### 3.2.1 端口跳跃 × 防火墙：到底谁在放行？（本次代码 + 真机核实）
+
+**一句话**：**面板一行防火墙规则都不写**；端口跳跃的转发规则是 **hysteria 内核自己**在启动时下的；而"端口对公网是否可达"取决于**你机器上已有的 ufw/nftables/iptables/云安全组**，面板既不识别也不代劳。
+
+**1）面板代码里有没有 `fw_*` / nft / iptables 下发？——没有。**
+`grep -nE "nft |iptables|fw_" hy2-panel-b.sh` 的全部命中只有三类：
+- `hy2-panel-b.sh:1193-1250`（`ask_port_hopping`）：**只读预检**，`iptables -t nat -S PREROUTING | grep dport`、`nft list ruleset | grep ...` 用来**防冲突**，不下发；
+- `hy2-panel-b.sh:1662` 注释与提示文本（"由 hysteria 内核自动配置防火墙"）；
+- `hy2-panel-b.sh:4627+`（`_shunt_preflight_candidate`）里用 `grep -aq "nft \[\|Netlink\|operation not permitted"` 判断预检日志里的权限问题。
+→ 面板**没有** `fw_*` 函数、**没有** `ufw allow`、**没有** `nft add rule`、**也不识别** `nftables-ufw-panel.service` 这类自定义单元。放行要你自己做（或用你机器上那套 catSafety 脚本）。
+
+**2）内核用哪一套？怎么选？区间怎么放？**
+真机（v2.12.3）`nft list ruleset` 直接看到内核自建的表，一个节点两张（v4/v6 各一）：
+```
+table ip hysteria_99639d27 {
+    chain prerouting { type nat hook prerouting priority dstnat; policy accept;
+        fib daddr type local udp dport 32201-32205 redirect to :32200 }
+    chain output     { type nat hook output     priority dstnat; policy accept;
+        fib daddr type local udp dport 32201-32205 redirect to :32200 }
+}
+table ip6 hysteria_89127436 { ... 同上 ... }
+```
+- 后端选择：**有 nft 就用 nft（自建 `table ip/ip6 hysteria_<hash>`）**，没有 nft 才退回 iptables（二进制里同时有 `iptables` / `--to-destination` 字符串）。
+- 放行方式：**区间语法一条规则**（`udp dport 32201-32205 redirect to :32200`），**不是逐条**；而且**只写 `起始+1 ~ 结束`**，首端口本身就是监听口，不需要重定向。
+- 关键点：这些是 **nat/prerouting（dstnat）** 规则，**hook 在 filter/INPUT 之前** —— 这正是下面第 3 点的根据。
+
+**3）宿主防火墙到底要不要放行整段？——不需要，只要首端口。**
+真机 A/B（同机、同证书、同内核，客户端在开发机）：
+- `pcc22` 节点监听 `32200-32205`，ufw **只放行 32200/udp**（`ufw status` 里没有 32203），客户端连 **32203** → `connected to server`，`curl` 拿到出口 IP → **靠 REDIRECT 就通了**（因为 nat 先把 dport 改写成 32200，filter 只看到 32200）。
+- 对照：`32121`（ufw 未放行、也没有跳跃）→ `FATAL failed to initialize client {"error": "connect error: timeout: no recent network activity"}`。
+→ **宿主侧（ufw/nft/iptables INPUT）只需放行区间首端口**；**云安全组/NAT 网关在主机之外，看不到 REDIRECT，必须放行整段 UDP**（否则客户端跳到第 2 个端口就被云防火墙丢了，症状与 §3.1.1 的源地址问题一模一样：握手超时）。
+
+**4）诊断口径（`kctl server firewall`，只读）**
+`kctl.sh server firewall --json` 输出：
+```
+{"backend":"ufw|nftables|iptables|none|multiple",
+ "installed":{"ufw":true,"nftables":true,"iptables":true,"firewalld":false},
+ "active":{"ufw":true,"nftables":true},
+ "units":{"ufw":{"active":"active","enabled":"enabled"},
+          "nftables":{...},"nftables-ufw-panel.service":{"active":"active","enabled":"static"}},
+ "signals":{"ufw":[...],"nftables":[...]},
+ "ports_open":[{source,action,start,end,proto,raw}...],
+ "nodes":[{name,listen,port,hop,first_port_open,hop_range_open,missing_sample[]}...],
+ "hop_range_open":false, "notes":[...]}
+```
+判定口径（与用户机器现状对齐，**多套并存如实报 multiple**）：
+- ufw 装了：`command -v ufw` 或 `command -v iptables`；在跑：`ufw status` 含 `Status: active` **或** `iptables -S` 有 `^-A ...ufw` **或** `nft list table inet filter` 命中 `ct state`/`comment "ufw`/`"ufw`；
+- nft 装了：`command -v nft`；在跑：`systemctl is-active nftables` **或** `systemctl is-active nftables-ufw-panel.service` **或** `nft list ruleset` 命中 `polkadot|ufw-panel|ct state`；
+- **一定要认 `nftables-ufw-panel.service`**：它是 `RemainAfterExit` 型单元，`active(exited)` 表示"规则已加载"，**不是防火墙没开**（kctl 把 `exited` 也算 running）；
+- 若 nftables 的唯一命中是 `ct state` 一条，kctl 会额外提示"那通常是 ufw 自己的 inet filter 规则，真正常驻的其实只有 ufw"。
+RN 实测：`backend=multiple`，`signals.ufw=['ufw status = Status: active','iptables -S 里有 ufw 链']`，`signals.nftables=['nft list ruleset 命中 ct state (注意: ufw 的 inet filter 规则也长这样)']`，`units.nftables=inactive/disabled` → 真正管事的只有 ufw；`rnhy2-1`（59860-59875）`first_port_open=true` 但 `hop_range_open=false`（59861-59875 没放行，靠 REDIRECT 仍可用）。
+
+**5）没放行时的现象，以及和 §3.1.1 源地址问题怎么区分**
+两者客户端报错**一模一样**：`connect error: timeout: no recent network activity`。判别步骤：
+
+| 检查 | 防火墙丢包 | 源地址错配 |
+|---|---|---|
+| 服务器 `ss -lunp \| grep <端口>` | 有监听 | 有监听（两者都有，不能区分） |
+| 服务器 `tcpdump -ni any udp port <端口>` / `conntrack -L -p udp` | **看不到任何入包** | **能看到入包，也能看到回包** |
+| 客户端 `tcpdump -ni any udp port <端口>` | 只有发出的包，**没有 ICMP unreachable**（DROP 不回声） | **有回包，但回包源地址 ≠ 你连的地址** |
+| `ip -6 route get <目标>` | `src` 与目标无关 | `src` ≠ 目标（见 §3.1.1） |
+| `kctl server firewall` | `first_port_open=false` / 云安全组未开 | `first_port_open=true` |
+| 换个"已放行"的端口试同一节点 | 通 → 就是防火墙 | 仍超时 → 不是防火墙 |
+
+**6）结论（写给你看的）**
+- 开端口跳跃后，**宿主防火墙不用手工开整段**（首端口放行即可，内核 REDIRECT 兜住）；**云安全组必须整段**。
+- 换机器/换面板不会自动帮你开端口：`ufw`/`nft`/云控制台都得你自己（或你的自动化脚本）放行。
+- 不要用 `iptables -t nat -S` 去判断"内核有没有配跳跃"——nft 后端下那里是空的，要 `nft list ruleset | grep hysteria_`。
 
 ### 3.3 `obfs` / salamander 混淆
 
@@ -107,16 +244,57 @@
 
 ### 3.4 `ECH`（Encrypted Client Hello，加密 SNI）
 
-- **是什么**：正常 TLS 握手时，你访问的域名（SNI）是明文，middlebox 能看到并据此封锁。ECH 把内层 SNI 也加密，外面只露出一个"外层伪装域名"（`public-name`）。
-- **什么时候用**：域名/SNI 被精准封锁时。**别用**：① 客户端不是官方 hysteria 内核（mihomo/v2rayN 不认 `ech` 参数，`hy2-panel-b.sh:1464`）；② 内核 < 2.12.3；③ 你的证书是自签且客户端要靠"锁指纹"——ECH 与指纹锁定可以共存，但排障更麻烦。
-- **参数怎么填**：
-  - 开关 + 外层伪装域名：`ask_ech`（`hy2-panel-b.sh:1016-1074`）会先探测内核版本（`ech_version_ok`，`hy2-panel-b.sh:919-930`；低于 2.12.3 直接跳过），再让你选 public-name（默认=当前伪装域名，或 cloudflare/google/apple/microsoft/amazon，或自己输）。
-  - 密钥文件：安装时用 `hysteria ech --public-name <名> -o /etc/hysteria/ech.pem --overwrite` 生成（`hy2-panel-b.sh:1334-1345`）；节点级是 `/etc/hysteria/ech-<名>.pem`（`hy2-panel-b.sh:1812-1822`）。
-  - 客户端拿到的是"configList"（base64 串），写进客户端 `tls.ech`；服务端只写 `ech: {keyPath: <pem>}`（`1393-1395`）。
-  - 分享链接里是 `&ech=<base64>`，面板做了百分号编码（base64 里的 `+ / =` 会被第三方解析器吃掉，`hy2-panel-b.sh:1462-1464`）。
-- **菜单**：建节点/重装时问（`1 服务端 → 1 → 2`，`4 系统与内核 → 3`）。
-- **kctl**：✅ 支持（本次新增）——`--ech on|off`，可配 `--ech-domain cloudflare.com` 指定外层 `public-name`（默认=伪装域名）。版本闸门在面板里用**真内核版本**判：`ech_version_ok`（`hy2-panel-b.sh:1345-1359`）要求 ≥ 2.12.3，否则 `--ech on` 直接 exit 2；密钥由唯一实现 `ech_gen_pem`（`hy2-panel-b.sh:1362-1376`）生成到 `/etc/hysteria/ech-<节点>.pem`（`root:hysteria 0640`）。实测 v2.14.0 + `ech: keyPath:` 能 `server up and running`。
-- **风险**：① 客户端换成 mihomo 之类的会**忽略** ech 参数，然后因为 SNI 被打而连不上，很难查；② 外层域名要挑"没被墙、支持 ECH"的大站，乱填等于没开；③ 换 ECH 密钥 = 所有客户端都要重新导入链接；④ 面板解析 configList 时先用 PEM 里的 `BEGIN ECH CONFIGS`，拿不到就退回从 `hysteria ech` 的 stdout 抓长 base64（`hy2-panel-b.sh:938-941`）——万一两个都失败，链接就不带 ech，只会给一句警告。
+- **是什么**：正常 TLS 握手时，你访问的域名（SNI）是明文，middlebox 能看到并据此封锁。ECH 把**内层** ClientHello（含真实 SNI）加密，外面只露出一个"外层幌子域名"（`public-name`）。注意它只保护**握手里的 SNI**；开了 obfs 的话整条连接已经不像 QUIC，ECH 带来的额外收益很小（官方文档原话）。
+- **⭐ 有没有默认值？没有。** 真机 `hysteria ech --help` / 官方文档都写明：**必须自己生成一对密钥**（服务端私钥 + 客户端 configList）。面板里的"默认"只是 `--ech-mode off`（不写 `ech:` 块）。**不存在"填个 Cloudflare 就能用"的默认 ECH。**
+
+#### 3.4.1 三种模式怎么选（`--ech-mode off|own|public`，本次新增）
+
+| 模式 | 服务端做什么 | 客户端要什么 | 适合谁 | 命令 |
+|---|---|---|---|---|
+| **① off（默认）** | 不写 `ech:`；SNI 明文 | 无 | 大多数情况；尤其客户端是 mihomo/v2rayN（不认 `ech`） | 默认 |
+| **② own（自有 ECH，推荐）** | `hysteria ech --public-name <幌子域名>` 生成 `/etc/hysteria/ech-<节点>.pem`；yaml 只写 `ech: {keyPath: ...}` | 把 **configList**（base64）填进 `tls.ech`；`tls.sni` 仍是**真实证书域名** | 想藏真实域名、客户端是官方 hysteria（≥2.12.3）；用 `--ech-domain <幌子>` 指定外层（默认=伪装域名） | `--ech-mode own --ech-domain cloudflare.com` |
+| **③ public（公网发布）** | 同上生成自有密钥，**额外校验**：`<域名>` 的 HTTPS/SVCB 记录里的 `ech=` 必须**等于本节点这把 configList** | 客户端从 DNS/DoH 取同一个 configList 填 `tls.ech`（**官方客户端不会自动取**，见下） | 你想"把 configList 发布到自己域名、方便批量分发/轮换" | `--ech-mode public --ech-domain <你连的域名>` |
+
+**"Cloudflare / hello 之类的公开 ECH 能不能用？"——不能，这是本次最需要说清的一条。**
+ECH 的 configList 里装的是**服务端私钥对应的公钥**。全网能查到的 `ech=`（`crypto.cloudflare.com`、`tls-ech.dev`、`defo.ie` …）对应的是**人家边缘节点的私钥**，你自己的 hysteria 服务端**解不开**。真机验证：
+```
+dig +short HTTPS cloudflare.com            → 没有 ech=        （面板旧文案举例的域名根本没发布）
+dig +short HTTPS www.cloudflare.com        → 没有 ech=
+dig +short HTTPS crypto.cloudflare.com     → ech=AEX+DQBBqQ...（public_name=cloudflare-ech.com，是 Cloudflare 的密钥）
+dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 ECH 测试域）
+```
+把 Cloudflare 的 configList 填给我们的客户端去连我们自己的服务端 → 直接失败：
+`FATAL failed to initialize client {"error": "connect error: CRYPTO_ERROR 0x150 (remote): tls: internal error"}`。
+所以 `--ech-mode public --ech-domain crypto.cloudflare.com` 被 kctl 明确拒绝（`CONFLICT`/exit 5，`data.message` 里写明"公网 ECH 的私钥在发布者手里"）；`--ech-domain cloudflare.com` 因为没有 `ech=` 而 `INVALID_ARGUMENT`/exit 2。真机证据：`/tmp/hy2-v6/ech-public-and-conflict.txt`。
+想用模式③，唯一正确做法：**先用 own 生成密钥，把它的 configList 发布成你自己域名的 HTTPS 记录 `ech=`**，再跑 public 校验（面板就是比对这个）。
+另外：官方 hysteria 客户端**不会**自己去查 DNS 的 ECH 记录（二进制里只有 `LoadECHKeys`（服务端读 pem）/`ParseECHConfigList`（客户端解析 base64 或文件路径），没有 SVCB/DoH 取值路径），所以 `tls.ech` 必须显式给（字符串或文件路径，文件里可以是 base64 或 `ECH CONFIGS` PEM 块）。
+
+#### 3.4.2 "用了自有 ECH 之后，SNI 是不是就失效了？"——**没有失效，只是看不见**
+
+- **内层 SNI（`tls.sni`）= 真实域名，仍然决定一切**：ECH 只把它**加密**（放在 ECH payload 里），服务端解密后照旧按这个 SNI 出示证书，**客户端证书校验仍然针对内层 SNI**。所以 SNI 依旧必须等于证书里的域名（CN/SAN），写错照样 `CRYPTO_ERROR 0x150`。真机证据（RN，本机回环，`/tmp/hy2-v6/ech-client-result.txt`）：
+  - `sni=node-a.example.com` + `ech=<本节点 configList>` → `connected to server`，`curl` 拿到出口 IP；
+  - `sni=wrong.example.com` + 同一个 ech → `FATAL ... CRYPTO_ERROR 0x150 (remote)` ← **SNI 错了就死，说明它没失效**。
+- **外层 SNI = `public-name`（幌子）**：中间设备只能看到这个（面板默认 = 伪装域名，可 `--ech-domain` 指定）。它**不参与**正常路径的证书校验（ECH 被拒时才会按外层名强校验一次，且此时 `insecure` 不生效——官方文档明确）。
+- **所以结论**：ECH 是"把内层 SNI 藏起来 + 外层用一个公开幌子"，**不是**"不要 SNI"。证书/SNI/校验规则一条都不变。
+- **兼容性（重要）**：**开了 ECH 的服务端仍然接受不开 ECH 的客户端**（真机验证：`ech` 关掉的客户端照样 `connected to server`）。反过来，客户端配了 ECH 而服务端不认 → **fail-closed**，连不上（真机 D 组测试）。
+- **坑**：v2.12.3 客户端日志里的 `"ech": false` **恒为 false**（上游 issue #1684，维护者确认只是日志 bug，ECH 实际生效）——别拿它当判据。
+
+#### 3.4.3 参数、文件、以及 kctl 怎么用
+
+- **服务端配置**：只有 `ech: {keyPath: <pem>}` 一行（`hy2-panel-b.sh:1663`）。pem 里有**两块**：`BEGIN ECH KEYS`（私钥，别外传）+ `BEGIN ECH CONFIGS`（= 客户端要的 configList）。`root:hysteria 0640`。
+- **configList 从哪取？（回答"server nodes / certs 能不能取到"）**
+  - 内核启动会打印：`INFO ECH enabled, set the following config list on clients (tls.ech) {"configList": "AEH+DQA9..."}`（真机 journal 实测，与 pem 的 `ECH CONFIGS` 逐字节一致）；
+  - **但不用翻日志**：`kctl server nodes` 现在直接从 pem 的 `ECH CONFIGS` 块解析 → `nodes[].ech = {enabled, key_path, config_list, public_name, parse_ok, config_list_detail{version,config_id,kem_id}}`（`public_name` 是从 configList 里解出来的外层幌子，真机解出 `www.microsoft.com` / `cloudflare.com`）;`kctl server certs` 也会把 `ech*.pem` 列成 `kind=ech`（含服务用户可读性、被哪个节点引用）。
+  - 客户端 yaml/分享链接里的 `tls.ech` / `&ech=` 由 `node_export_client` 从同一个 pem 现读（`hy2-panel-b.sh:1883-1888`），所以晚导出也不会丢。
+- **版本闸门**：`ech_version_ok`（`hy2-panel-b.sh:1105`）要求内核 ≥ **2.12.3**，否则 `--ech-mode own/public` 直接 exit 2。
+- **kctl 契约**：
+  - `--ech-mode off|own|public`（与旧 `--ech on|off` 兼容：`on` == `own`；`--ech on` + `--ech-mode off` → exit 2）；
+  - `--ech-domain D`：own = 外层幌子；public = 要校验 DNS 的域名（**必填**）；
+  - `--ech-public-name P`：外层幌子（own/public 都能用，public 时与 `--ech-domain` 解耦）；
+  - 返回 `data.ech / ech_mode / ech_public_name / ech_config_list / ech_dns_verified / ech_dns_verified`；
+  - `public` 失败：域名没 `ech=` → `INVALID_ARGUMENT`/exit 2；有 `ech=` 但不是本节点密钥 → `CONFLICT`/exit 5；两种都不会留下 pem/yaml（已回滚）。
+- **菜单**：建节点/重装时问（`1 服务端 → 1 → 2`，`4 系统与内核 → 3`），交互里仍是 own 模式那套（选外层 public-name）。
+- **风险**：① 客户端换成 mihomo 之类会**忽略** ech 参数，然后因为真实 SNI 被打而连不上，很难查；② 外层幌子域名乱填（不可解析/被封）等于没开；③ 换 ECH 密钥 = 所有客户端都要重新导入链接；④ 自签证书 + ECH：ECH 被拒时 `insecure` 不生效，会直接证书报错，排障更难，建议 ECH 配真证书；⑤ 面板解析 configList 时先用 PEM 里的 `BEGIN ECH CONFIGS`，拿不到才退回从 `hysteria ech` stdout 抓长 base64（`hy2-panel-b.sh:1119-1133`）。
 
 ### 3.5 SNI 与证书（自签 / 真证书 / SNI 派生）
 
@@ -473,9 +651,10 @@
   | `kctl.sh status [--json]` | 读 | 否 | 服务状态 + 节点列表（含 `listen`/`sni`/`state`） |
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
-  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service` |
+  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`，🆕 `ech{...config_list...}` 与 `ipv6{...quic_risk...}` |
+  | `kctl.sh server firewall [--json]` | 读 | 否 | 🆕 防火墙探测：`backend`(ufw/nftables/iptables/none/multiple)、`installed`/`active`/`units`/`signals`、`ports_open[]`、每节点 `first_port_open`/`hop_range_open`、`notes[]`；认 `nftables-ufw-panel.service` |
   | `kctl.sh server certs [--json]` | 读 | 否 | 🆕 证书清单：`copy`/`link`、源路径、`stale`、服务用户是否可读、被哪些节点引用；**只读，不复制、不改权限** |
-  | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` `--ech on\|off` `--ech-domain D` `--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |
+  | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` \| **`--hop-count N [--hop-base A-B]`**、**`--ech-mode off\|own\|public`** `--ech-domain D` `--ech-public-name P`（旧 `--ech on\|off` 兼容）、**`--listen-host ::\|0.0.0.0\|IP`**、`--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |
   | `kctl.sh server node delete/remove` | **写** | **是** | 删节点；幂等；先备份到 `/tmp/hy2-node-del-bak`；`default` 拒绝 |
   | `kctl.sh server config validate --name` | 读 | **是**（要读私钥权限） | 包装 `validate_node_cfg`，返回 `{ok, errors[]}` |
   | `kctl.sh server relay list [--json]` | 读 | **否** | 🆕 中继四个产物的结构化状态 |
@@ -533,8 +712,13 @@
 | `validate_node_cfg` 的 `local sp_v ep_v` 笔误 | ✅ **已修** | 变量名写错导致 `sp`/`ep` 泄漏成全局；已改 `local sp ep`（`hy2-panel-b.sh:2267`）。 |
 | 两个面板 15 个函数逐字重复 | ⚠️ **已知，未动** | `print_info/print_error/print_warning/select_masq_domain/server_port/server_domain/view_client_config/relay_list/relay_add/relay_del/relay_server_info/relay_gen_config/relay_service_unit/relay_stop/relay_status` 在两个文件里**逐字节相同**。合并必须让其中一个 `source` 另一个，而两个面板都是"下载后 `bash` 直接跑"的单文件形态（`src/README.md` 写得很清楚），**改调用面 = 改生产入口**，所以按约束**只报告不合并**。 |
 | 服务端配置有两套生成器 | ✅ **本次已修** | 以前 `create_server_config`（安装/kctl 用）和 `node_add` 的手写 heredoc 是两份几乎一样的配置生成代码。本次让 `node_add` 也调用 `create_server_config`（`hy2-panel-b.sh:1379-1426`），**只剩一份配置生成实现**；顺带消除了两处差异（`disablePathMTUDiscovery` 等）。 |
-| `relay.conf` 编号与 `sed` 行号可能错位 | ⚠️ 已知 | 面板按"非空行"编号，`relay_del` 却 `sed -i "<编号>d"` 删物理行号；`relay.conf` 里若有空行/注释就会删错行。新加的 `kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物理行号），便于核对。 |
+| `relay.conf` 编号与 `sed` 行号可能错位 | ⚠️ 已知 | 面板按"非空行"编号，`relay_del` 却 `sed -i "<编号>d"` 删物理行号；`relay.conf` 里若有空行/注释就会删错行。新加的 `kctl server firewall
+kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物理行号），便于核对。 |
 | 客户端/服务端共用 `/usr/local/bin/hysteria` | ⚠️ 设计如此 | `client_kernel_install` 换内核会覆盖服务端二进制（见 §3.18 风险 2）。 |
+| 面板的"跳跃冲突"预检只查 iptables | ✅ **本次已修** | 内核在 nft 可用时**只写 nft**（自建 `table ip/ip6 hysteria_<hash>`），`iptables -t nat -S` 里什么都没有 → 旧检测形同虚设。现在 `ask_port_hopping` 额外 `nft list ruleset \| grep 'redirect to :<起始>'`（`hy2-panel-b.sh:1193+`）。 |
+| ECH 文案"填 Cloudflare 就能用"是错的 | ✅ **本次已修（文档 + 代码闸门）** | `cloudflare.com` / `www.cloudflare.com` 根本没有 `ech=`；`crypto.cloudflare.com` 有，但那是 Cloudflare 的私钥，自建服务端解不开（真机 0x150）。现在 `--ech-mode public` 会先查 DNS 再比对公钥，不一致直接 exit 5。 |
+| `validate_node_cfg` 里端口冲突的 listen 归一化 | ✅ **本次已修** | 旧代码 `sed 's/[": ]//g'`：对 `"[::]:32112"` 得到 `[]32112`、对 `0.0.0.0:32171` 得到 `0.0.0.032171`，再拿去算术就报 `syntax error: invalid arithmetic operator`。现在统一用 `listen_portspec`，并给算术前加了数字守卫。 |
+| 文档里的 `文件:行号` 引用 | ⚠️ 会漂移 | 本次改动插入约 300 行，**第 3.1/3.2/3.2.1/3.4/3.20 节与总表的行号已按新代码刷新**，更早的小节（3.5 之后细节）可能整体下移；`docs/check-features.sh` 只校验"不越界"。核对请以函数名为准：`grep -n '^函数名()' hy2-panel-b.sh`。 |
 
 ---
 

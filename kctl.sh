@@ -26,12 +26,20 @@
 #   kctl.sh status [--json]
 #   kctl.sh service status [--json]
 #   kctl.sh service start|stop|restart          -> UNSUPPORTED
-#   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale)
+#   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale,
+#                                                  ech{...config_list...}, ipv6{quic_risk...})
 #   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
+#   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes)
 #   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down]
-#                               [--hop 起-止] [--ech on|off] [--ech-domain D]
+#                               [--hop 起-止 | --hop-count N [--hop-base 起-止]] [--listen-host ::|0.0.0.0|IP]
+#                               [--ech on|off | --ech-mode off|own|public] [--ech-domain D] [--ech-public-name P]
 #                               [--congestion bbr|reno] [--bbr-profile standard|aggressive|conservative]
 #                               [--cert-mode copy|link|auto] [--json]
+#     --hop-count N (1-100): 只填个数, 面板自动在 --hop-base(默认 30000-31000)里找连续 N 个空闲端口;
+#                            与 --hop 互斥(exit 2); 找不到 → CONFLICT/exit 5 + 建议(换基准/减小 N);
+#                            给了 --port 时只试"从该端口起连续 N 个", 被占 → exit 5 建议换端口
+#     --ech-mode public: 需 --ech-domain, 校验该域名 HTTPS 记录的 ech= 就是本节点 configList;
+#                        域名没发布 ECH → exit 2; 发布的是别人的密钥(如 Cloudflare) → exit 5
 #   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
 #   kctl.sh server node remove --name N [--json]        （delete 的别名）
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
@@ -183,18 +191,32 @@ cmds = {
     "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso,
                      "readonly": True, "root_required": False,
                      "note": "每个节点额外给出 cert_mode(copy|link|selfsigned|in-place)、cert_source、"
-                             "cert_stale(副本是否已落后于源证书)、cert_readable_by_service"},
+                             "cert_stale(副本是否已落后于源证书)、cert_readable_by_service；"
+                             "ech{enabled,key_path,config_list,public_name,parse_ok}(configList 直接从 pem 的 "
+                             "ECH CONFIGS 块取, 不用翻内核启动日志)；"
+                             "ipv6{addr_v6_effective,kernel_src_v6,src_v6_match,quic_risk,quic_risk_note,fix_hint}"
+                             "(多 IPv6 机器上回包源地址与节点地址不一致 → QUIC 握手超时, 只读诊断不改路由)"},
     "server.node.create": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name", "--domain", "--cert", "--key", "--port",
                     "--obfs", "--bandwidth",
-                    "--hop", "--ech", "--ech-domain", "--congestion", "--bbr-profile", "--cert-mode"],
-        "defaults": {"cert_mode": "auto", "ech": "off",
+                    "--hop", "--hop-count", "--hop-base", "--listen-host",
+                    "--ech", "--ech-mode", "--ech-domain", "--ech-public-name",
+                    "--congestion", "--bbr-profile", "--cert-mode"],
+        "defaults": {"cert_mode": "auto", "ech": "off", "ech_mode": "off",
                      "congestion": "未设置(内核默认)", "bbr_profile": "未设置(内核按 standard)",
-                     "hop": "未开启(单端口)"},
+                     "hop": "未开启(单端口)", "hop_base": "30000-31000"},
         "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务。"
                 "--hop 起始-结束: 1024≤起≤止≤65535 且跨度≤10000, 起点即主监听端口"
                 "(--port 可省略, 给了就必须等于起点); "
+                "--hop-count N (1-100) ⚠与 --hop 互斥(同时给 exit 2): 只填个数, 由面板"
+                "pick_free_hop_range 在 --hop-base(默认 30000-31000)里只读探测(ss + TCP/UDP 双栈 bind)"
+                "找连续 N 个全空闲端口, 起点仍是主监听端口; 给了 --port 就只试『从该端口起连续 N 个』,"
+                "被占 → CONFLICT/exit 5 并给建议; 结果 data.hop_pick 带 range/skipped/scanned_ms; "
+                "--listen-host ::|0.0.0.0|IP: 监听地址(空 = 双栈 \":端口\"; 实测 v2.12.3 接受 listen: \"[::]:32112\"); "
+                "--ech-mode off|own|public: own = hysteria ech 生成自有密钥对(自动登记 configList);"
+                "public = 额外校验 --ech-domain 的 HTTPS 记录里的 ech= 就是本节点这把"
+                "(域名没发布 ECH → exit 2; 发布了但密钥不同(如借用 Cloudflare) → exit 5); "
                 "--ech on|off: 面板用真内核版本判闸, 需 ≥2.12.3(--ech-domain 指定外层 public-name); "
                 "--congestion bbr|reno + --bbr-profile standard|aggressive|conservative"
                 "(仅 bbr; 内核字段名 bbrProfile, reno 带 profile → exit 2); "
@@ -211,6 +233,14 @@ cmds = {
                 "服务用户是否可读、副本是否已落后于源(cert_stale)、被哪个节点引用；"
                 "不复制、不改权限、不改任何文件",
     },
+    "server.firewall": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "只读探测本机防火墙: backend(ufw|nftables|iptables|none|multiple)、installed/active/units、"
+                "ports_open(ufw/iptables/nft 三处解析出的放行条目)、每个节点的 first_port_open 与 "
+                "hop_range_open、notes。能识别用户机器的自定义单元 nftables-ufw-panel.service"
+                "(RemainAfterExit → active(exited) 表示规则已加载, 不是没开)。"
+                "不写规则、不改任何配置"},
     "server.node.delete": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "idempotent": True,
@@ -742,7 +772,7 @@ PY
 _kctl_cmd_server_nodes() {
   local etc facts; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
   _kctl_emit "$(python3 - "$etc" "$facts" <<'PY'
-import glob, json, os, subprocess, sys
+import glob, json, os, re, subprocess, sys
 
 etc, facts_raw = sys.argv[1], sys.argv[2]
 try:
@@ -756,6 +786,86 @@ def run(cmd, timeout=5):
         return r.stdout.strip()
     except Exception:
         return ""
+
+def ech_config_info(b64):
+    """解析 ECHConfigList(单条) → {version, config_id, kem_id, public_name}; 失败返回 None。
+    这不是'能不能连'的判定, 只是把 pem 里已经登记的 configList 给人看 (含外层幌子域名)。"""
+    import base64
+    try:
+        raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+    except Exception:
+        return None
+    try:
+        if len(raw) < 4:
+            return None
+        total = int.from_bytes(raw[0:2], "big")
+        body = raw[2:2 + total]
+        if len(body) < 4:
+            return None
+        ver = int.from_bytes(body[0:2], "big")
+        clen = int.from_bytes(body[2:4], "big")
+        c = body[4:4 + clen]
+        i = 1                                     # config_id
+        config_id = c[0]
+        kem_id = int.from_bytes(c[i:i + 2], "big"); i += 2
+        pk_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + pk_len
+        cs_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + cs_len
+        i += 1                                    # maximum_name_length
+        pn_len = c[i]; i += 1
+        public_name = c[i:i + pn_len].decode("ascii", "replace")
+        return {"version": "0x%04x" % ver, "config_id": config_id, "kem_id": "0x%04x" % kem_id,
+                "public_name": public_name}
+    except Exception:
+        return None
+
+
+def ip6_globals():
+    """本机全局 IPv6 (排除 link-local / 回环)"""
+    out = run(["ip", "-6", "addr", "show", "scope", "global"])
+    addrs, dev = [], ""
+    for line in out.splitlines():
+        line = line.rstrip()
+        if line and not line[0].isspace():
+            m = re.match(r"^\d+:\s+(\S+?)[@:]", line)
+            dev = m.group(1) if m else ""
+            continue
+        m = re.match(r"^\s+inet6\s+([0-9a-fA-F:]+)/(\d+)", line)
+        if m:
+            a = m.group(1).lower()
+            if a.startswith("fe80") or a == "::1":
+                continue
+            addrs.append({"addr": a, "prefix": int(m.group(2)), "dev": dev,
+                          "scope": "global"})
+    return addrs
+
+
+def v6_src_for(dst):
+    """内核回包/出包实际会选的源地址: ip -6 route get <dst>"""
+    out = run(["ip", "-6", "route", "get", dst], timeout=4)
+    m = re.search(r"\bsrc\s+([0-9a-fA-F:]+)", out)
+    if not m:
+        return "", out
+    return m.group(1).lower(), out
+
+
+def listen_host_kind(listen):
+    """:p / 0.0.0.0:p → dual; [::]:p → v6; 具体地址 → 对应族"""
+    h = listen
+    if h.startswith("["):
+        host = h[1:h.find("]")] if "]" in h else ""
+      # host 可以是 :: (v6 all) 或具体 v6
+        if host in ("::", "0:0:0:0:0:0:0:0"):
+            return "v6", ""
+        return ("v6" if ":" in host else "v4"), host
+    if ":" in h:
+        host = h.rsplit(":", 1)[0]
+        if host in ("", "*"):
+            return "dual", ""
+        if host in ("0.0.0.0",):
+            return "v4", ""
+        return ("v6" if ":" in host else "v4"), host
+    return "unknown", ""
+
 
 def cert_domain(crt):
     if not crt or not os.path.isfile(crt):
@@ -772,6 +882,8 @@ def cert_domain(crt):
             return cn.lower()
     return ""
 
+install_dir = (os.environ.get("HY2_INSTALL_DIR") or os.environ.get("INSTALL_DIR")
+              or "/root/catmi/hy2")
 nodes = []
 for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
     base = os.path.basename(path)[:-5]
@@ -798,7 +910,45 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
     if state not in ("active", "inactive", "failed", "activating", "deactivating"):
         state = "unknown"
     cf = (facts.get("nodes") or {}).get(name) or {}
+    # ---- ECH: 服务端只写 keyPath; configList 就在 pem 的 ECH CONFIGS 块里 (不再靠翻启动日志) ----
+    ech_path = ""
+    for raw in text.splitlines():
+        if raw.strip().startswith("keyPath:") and "ech" in raw[:40].lower():
+            ech_path = raw.split("keyPath:", 1)[1].strip().strip('"').strip("'")
+    if not ech_path:
+        # yaml 里 ech: 下一行的 keyPath (不依赖缩进风格)
+        lines = text.splitlines()
+        for i, raw in enumerate(lines):
+            if raw.strip() == "ech:":
+                for nxt in lines[i + 1:i + 4]:
+                    if nxt.strip().startswith("keyPath:"):
+                        ech_path = nxt.split("keyPath:", 1)[1].strip().strip('"').strip("'")
+                        break
+    ech_info = {"enabled": False, "key_path": ech_path, "config_list": "",
+                "config_list_source": "", "public_name": "", "parse_ok": None,
+                "dns_verified": None, "note": ""}
+    if ech_path:
+        ech_info["enabled"] = True
+        try:
+            pem = open(ech_path, encoding="utf-8", errors="replace").read()
+        except Exception:
+            pem = ""
+        m = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+        if m:
+            ech_info["config_list"] = "".join(m.group(1).split())
+            ech_info["config_list_source"] = "pem:ECH CONFIGS"
+        if ech_info["config_list"]:
+            info = ech_config_info(ech_info["config_list"])
+            if info:
+                ech_info["public_name"] = info["public_name"]
+                ech_info["parse_ok"] = True
+                ech_info["config_list_detail"] = info
+            else:
+                ech_info["parse_ok"] = False
+        else:
+            ech_info["note"] = "ech 已配置但没能从 pem 里取到 ECH CONFIGS 块"
     entry = {
+        "ech": ech_info,
         "name": name,
         "file": path,
         "listen": listen,
@@ -817,6 +967,114 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "cert_readable_by_service": cf.get("cert_readable_by_service"),
         "cert_key_readable_by_service": cf.get("cert_key_readable_by_service"),
     }
+    # ---- IPv6 / QUIC 源地址诊断 (只读; 绝不改路由) ----
+    # 背景: 机器上有多个全局 IPv6 时, hysteria 监听 [::]/:: 只决定"收"; 回包的源地址由内核按路由挑。
+    #       若内核挑的 src ≠ 客户端拨号的目标地址, QUIC 客户端会因"回包源地址不符"丢包 → 握手超时。
+    #       这是操作系统路由行为, 不是 hysteria 配置问题; 修法是给 v6 默认路由固定 src。
+    host_kind, host_addr = listen_host_kind(listen)
+    # hysteria 用的是 apernet/quic-go 的 OOBCapablePacketConn: 读 IP_PKTINFO/IPV6_PKTINFO,
+    # 回包源地址 = 客户端拨号的目标地址 (不按路由挑) → 多 v6 机器上 QUIC 照样能握手。
+    # 实测 v2.12.3: 从外部连"非默认 src 的 v6 地址"能连上; 同机裸 UDP 服务则回包源地址不符。
+    hbin = ""
+    for cand in ("/usr/local/bin/hysteria", "/usr/bin/hysteria"):
+        if os.path.isfile(cand):
+            hbin = cand
+            break
+    hver = ""
+    if hbin:
+        m = re.search(r"(\d+\.\d+\.\d+)", run([hbin, "version"], timeout=5))
+        hver = m.group(1) if m else ""
+    oob_ok = None
+    if hver:
+        try:
+            p1, p2, p3 = (int(x) for x in hver.split("."))
+            oob_ok = (p1, p2, p3) >= (2, 12, 3)      # 2.12.3 起实测带 OOB 源地址保留
+        except Exception:
+            oob_ok = None
+    globals6 = ip6_globals()
+    g6_addrs = [a["addr"] for a in globals6]
+    src6, route_line = v6_src_for("2606:4700:4700::1111")      # 内核出/回包实际会用的 v6 源地址
+    if not src6:
+        src6, route_line = v6_src_for("2001:4860:4860::8888")
+    share_host = ""
+    for cand in (os.path.join(install_dir, "nodes", name, "share.txt"),
+                 os.path.join(install_dir, "nodes", name, "client.yaml")):
+        try:
+            m = re.search(r"@\[([0-9a-fA-F:]+)\]:", open(cand, encoding="utf-8", errors="replace").read())
+            if m:
+                share_host = m.group(1).lower()
+                break
+        except Exception:
+            continue
+    addr_eff = None
+    if host_kind == "v6" and host_addr:
+        addr_eff = host_addr
+    elif host_kind == "v4":
+        addr_eff = None
+    elif share_host:
+        addr_eff = share_host
+    elif len(g6_addrs) == 1:
+        addr_eff = g6_addrs[0]
+    # else: 双栈/全 v6 且本机多个 v6 → 对外用哪个是"多选", 不能瞎猜, addr 留 null
+
+    risk, note, match = "unknown", "", None
+    if not g6_addrs:
+        risk = "no_v6_route"
+        note = "本机没有全局 IPv6 地址: 客户端用 v6 连必然失败 (Network is unreachable)"
+    elif not src6:
+        risk = "no_v6_route"
+        note = "ip -6 route get 取不到 IPv6 源地址 (可能没有 v6 默认路由): v6 出/回包不可用"
+    elif host_kind == "v4":
+        risk, match = "ok", None
+        note = "节点只监听 IPv4, 不涉及 IPv6 源地址问题"
+    elif addr_eff:
+        match = (addr_eff == src6)
+        if match:
+            risk = "ok"
+            note = "内核回包源地址与节点地址一致 (%s), QUIC 无源地址错配风险" % src6
+        else:
+            risk = "src_mismatch"
+            note = ("内核回包源地址 %s ≠ 节点地址 %s: 客户端连该 v6 会 QUIC 握手超时。"
+                    "修法(需你确认后执行, kctl 不会改): ip -6 route replace default via <GW> dev <DEV> src %s"
+                    % (src6, addr_eff, addr_eff))
+    else:
+        # 多 v6 / 双栈: 内核默认会用一个固定的 src 回包 (裸 UDP 服务会因此错配)
+        bad = [a for a in g6_addrs if a != src6]
+        if not bad:
+            risk, match = "ok", True
+            note = "所有全局 IPv6 都与内核回包源地址一致 (%s)" % src6
+        else:
+            match = False
+            if oob_ok:
+                risk = "os_src_mismatch_mitigated"
+                note = ("OS 层面: 本机有 %d 个全局 IPv6, 内核默认用 %s 回包 (裸 UDP 服务会有源地址错配); "
+                        "但 hysteria %s 用 quic-go 的 OOB(IPV6_PKTINFO) 保留回包源地址 = 客户端拨号的目标地址, "
+                        "实测从外部连 %s 也能正常握手。同一台机器上非 OOB 的 UDP 服务(某些 sing-box/TUIC 版本)才会"
+                        "出现『ping 通、QUIC 握手超时』。若仍超时, 按 quic_risk_note 的判别步骤先排除防火墙"
+                        % (len(g6_addrs), src6, hver, g6_addrs[0]))
+    entry["ipv6"] = {
+        "globals": g6_addrs,
+        "globals_detail": globals6,
+        "listen_host_kind": host_kind,          # dual | v4 | v6 | unknown
+        "share_host_v6": share_host,
+        "addr_v6_effective": addr_eff,          # 多个 v6 时为 null (不能瞎猜)
+        "kernel_src_v6": src6 or None,
+        "os_src_mismatch": (None if host_kind in ("v4", "unknown") or not g6_addrs else
+                            any(a != src6 for a in (g6_addrs if not addr_eff else [addr_eff]))),
+        "hysteria_version": hver or None,
+        "oob_src_preserved": oob_ok,            # quic-go OOB: 回包源地址 = 拨号目标地址
+        "mitigation": "hysteria/quic-go 的 OOBCapablePacketConn 用 IPV6_PKTINFO 保留回包源地址; "
+                      "实测 v2.12.3 从外部连非默认 v6 地址可正常 QUIC 握手",
+        "safe_v6_addr": src6 or None,           # 唯一能正常回包的 v6 (多个 v6 时)
+        "src_v6_match": match,
+        "quic_risk": risk,
+        "quic_risk_note": note,
+        "route_probe": route_line,
+        "fix_hint": (None if risk not in ("src_mismatch", "os_src_mismatch_mitigated") else
+                     "ip -6 route replace default via <GW> dev <DEV> src %s  # 只读建议, kctl 不会执行" %
+                     (addr_eff or "<节点对外 v6>")),
+    }
+
     stale = entry["cert_stale"]
     notes = []
     if stale is True:
@@ -864,6 +1122,223 @@ print(json.dumps({
     "nodes": nodes,
     "note": "只读视图: 不复制、不改权限。stale=true 表示副本内容已和源证书不一致（续期后没重新复制）；"
             "link 模式请确认源文件在续期后仍对服务用户可读（续期目录建议 setfacl -d -m u:<svc>:r--）。",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ firewall (只读)
+# 端口跳跃/节点的 UDP 端口到底被谁放行了? 只读探测, 不写任何规则。
+# 判定口径 (与用户机器现状对齐, 三套并存时如实报 multiple):
+#   ufw 装了: command -v ufw 或 command -v iptables
+#   ufw 在跑: ufw status 含 "Status: active" 或 iptables -S 有 ^-A|ufw
+#             或 nft list table inet filter 命中 'ct state|comment "ufw|"ufw'
+#   nft 装了: command -v nft
+#   nft 在跑: systemctl is-active nftables / nftables-ufw-panel.service
+#             或 nft list ruleset 命中 'polkadot|ufw-panel|ct state'
+#   启用的单元: systemctl is-enabled ufw / nftables (enabled|static|indirect)
+# ★ 一定要识别用户机器上的自定义单元 nftables-ufw-panel.service:
+#   RemainAfterExit=yes → active(exited) 表示规则已加载, 不是"防火墙没开"
+_kctl_cmd_server_firewall() {
+  local etc; etc="$(_kctl_etc_dir)"
+  _kctl_emit "$(python3 - "$etc" <<'PY'
+import json, os, re, subprocess, sys
+
+etc = sys.argv[1]
+
+
+def run(cmd, timeout=6):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+
+def have(b):
+    return bool(run(["bash", "-c", "command -v %s 2>/dev/null" % b]).strip())
+
+
+def unit_state(u):
+    act = run(["systemctl", "is-active", u]).strip().splitlines()
+    act = act[0].strip() if act else ""
+    en = run(["systemctl", "is-enabled", u]).strip().splitlines()
+    en = en[0].strip() if en else ""
+    for bad in ("not be booted", "Failed to", "No such file"):
+        if bad in act:
+            act = "unknown"
+        if bad in en:
+            en = "unknown"
+    return {"unit": u, "active": act or "unknown", "enabled": en or "unknown",
+            "running": act in ("active", "activating", "reloading", "exited")}
+
+
+installed = {"ufw": have("ufw") or have("iptables"), "iptables": have("iptables"),
+             "nft": have("nft"), "firewalld": have("firewall-cmd")}
+ufw_status = run(["ufw", "status"])
+ufw_verbose = run(["ufw", "status", "verbose"])
+iptables_S = run(["iptables", "-S"])
+nft_ruleset = run(["nft", "list", "ruleset"])
+nft_inet = run(["nft", "list", "table", "inet", "filter"])
+
+signals = {"ufw": [], "nftables": []}
+if "Status: active" in ufw_status:
+    signals["ufw"].append("ufw status = Status: active")
+if re.search(r"^-A\s+\S*ufw", iptables_S, re.M):
+    signals["ufw"].append("iptables -S 里有 ufw 链")
+if re.search(r'ct state|comment "ufw|"ufw', nft_inet):
+    signals["ufw"].append("nft inet filter 命中 ufw 规则 (ct state/comment ufw)")
+if unit_state("nftables")["running"]:
+    signals["nftables"].append("systemctl is-active nftables")
+if unit_state("nftables-ufw-panel.service")["running"]:
+    signals["nftables"].append("systemctl is-active nftables-ufw-panel.service (自定义 RemainAfterExit 单元)")
+if re.search(r"polkadot|ufw-panel", nft_ruleset):
+    signals["nftables"].append("nft list ruleset 命中 polkadot/ufw-panel")
+if re.search(r"ct state", nft_ruleset):
+    signals["nftables"].append("nft list ruleset 命中 ct state (注意: ufw 的 inet filter 规则也长这样)")
+
+active = {"ufw": bool(installed["ufw"]) and bool(signals["ufw"]),
+          "nftables": bool(installed["nft"]) and bool(signals["nftables"])}
+active["iptables"] = bool(installed["iptables"]) and bool(iptables_S.strip()) and not active["ufw"]
+
+units = {u: unit_state(u) for u in ("ufw", "nftables", "nftables-ufw-panel.service")}
+
+backends = [b for b, v in active.items() if v]
+if len(backends) > 1:
+    backend = "multiple"
+elif backends:
+    backend = backends[0]
+else:
+    backend = "none"
+
+
+def port_range(spec):
+    spec = spec.strip()
+    m = re.match(r"^(\d+)(?:[:\-](\d+))?$", spec)
+    if not m:
+        return None
+    a = int(m.group(1)); b = int(m.group(2) or m.group(1))
+    return (a, b)
+
+
+opened = []
+# ---- ufw ----
+for line in ufw_status.splitlines():
+    m = re.match(r"^\s*(\S+)\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+    if m:
+        spec = m.group(1)
+        action = m.group(2)
+        rng = None
+        proto = ""
+        if "/" in spec:
+            spec2, proto = spec.split("/", 1)
+            rng = port_range(spec2)
+        else:
+            rng = port_range(spec)
+            for p in ("tcp", "udp"):
+                if " %s " % p in line or line.rstrip().endswith(p):
+                    proto = p
+                    break
+        if rng:
+            opened.append({"source": "ufw", "action": action, "start": rng[0], "end": rng[1],
+                           "proto": proto or "any", "raw": line.strip()})
+# ---- iptables (ufw 落下来的 ACCEPT 也在这里) ----
+for line in iptables_S.splitlines():
+    if "ACCEPT" not in line and "REDIRECT" not in line:
+        continue
+    m = re.search(r"--dport\s+(\d+)(?::(\d+))?", line)
+    if not m:
+        continue
+    proto = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+    kind = "ACCEPT" if "ACCEPT" in line else "REDIRECT"
+    opened.append({"source": "iptables", "action": kind, "start": int(m.group(1)),
+                   "end": int(m.group(2) or m.group(1)), "proto": proto, "raw": line.strip()})
+# ---- nft (内核自己建的 hysteria_<hash> 表是 REDIRECT; ufw 的 inet filter 是 ACCEPT) ----
+for line in nft_ruleset.splitlines():
+    m = re.search(r"(udp|tcp)?\s*dport\s+(\d+)(?:-(\d+))?\s+(accept|redirect to :(\d+))", line)
+    if not m:
+        continue
+    proto = m.group(1) or "any"
+    opened.append({"source": "nft", "action": "REDIRECT" if m.group(4).startswith("redirect") else "ACCEPT",
+                   "start": int(m.group(2)), "end": int(m.group(3) or m.group(2)),
+                   "proto": proto, "raw": line.strip(),
+                   "note": "内核自建 hysteria_* 表: 把区间端口 REDIRECT 到主端口 (不是放行)"})
+
+
+def covered(port, proto):
+    for o in opened:
+        if o["action"] != "ACCEPT":
+            continue
+        if o["start"] <= port <= o["end"] and o["proto"] in (proto, "any"):
+            return o
+    return None
+
+
+# ---- 每个节点的端口/区间放行情况 ----
+nodes = []
+for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
+    if not fn.endswith(".yaml"):
+        continue
+    name = "default" if fn == "config.yaml" else fn[:-5]
+    text = ""
+    try:
+        text = open(os.path.join(etc, fn), encoding="utf-8", errors="replace").read()
+    except Exception:
+        pass
+    m = re.search(r'^[ \t]*listen:[ \t]*["\']?[^:"\']*:(\d+)(?:-(\d+))?', text, re.M)
+    if not m:
+        continue
+    start = int(m.group(1)); end = int(m.group(2) or m.group(1))
+    first = covered(start, "udp")
+    if end == start:
+        full = first
+        missing = []
+    else:
+        missing = [p for p in range(start, end + 1) if not covered(p, "udp")][:10]
+        full = first if not missing else None
+    nodes.append({
+        "name": name, "listen": "%d-%d" % (start, end) if end != start else str(start),
+        "port": start, "hop": end != start,
+        "first_port_open": bool(first),
+        "hop_range_open": bool(full) if end != start else bool(first),
+        "missing_sample": missing,
+    })
+
+notes = []
+if not os.geteuid() == 0:
+    notes.append("非 root 运行: ufw status / nft list ruleset 可能读不到, 判定会不完整 (用 root 再跑一次)")
+if not installed["ufw"] and not installed["nft"] and not installed["iptables"]:
+    notes.append("没装 ufw/nft/iptables: 本机没有主机防火墙, 端口是否可达取决于云厂商安全组")
+if units["nftables-ufw-panel.service"]["active"] == "active":
+    notes.append("检测到 nftables-ufw-panel.service (active): 这是 RemainAfterExit 型单元, "
+                 "active(exited) 表示规则已加载, 不要当成'防火墙没开'")
+if signals["nftables"] and all("ct state" in x for x in signals["nftables"]):
+    notes.append("nftables 的判定只靠 'ct state' 一条命中, 而这条通常是 ufw 自己的 inet filter 规则: "
+                 "真正常驻的防火墙其实只有 ufw (systemd nftables 单元未启用) —— 两套同时命中时按 multiple 如实报, 但排障只看 ufw")
+if any(n["hop"] for n in nodes):
+    notes.append("端口跳跃: 宿主侧只需放行区间**首端口** —— 内核在 PREROUTING(dstnat) 就把其它端口 "
+                 "REDIRECT 到首端口, 且 nat 先于 filter/INPUT; 但**云安全组/NAT 网关在主机之外, 必须放行整段 UDP**")
+if any(n["hop"] and not n["hop_range_open"] and n["first_port_open"] for n in nodes):
+    notes.append("有节点开着跳跃但区间没在宿主防火墙整段放行: 宿主侧仍可用(靠 REDIRECT), "
+                 "云安全组若只放首端口 → 客户端跳到其它端口时被丢, 表现为 QUIC 握手超时")
+if any(n["hop"] and not n["first_port_open"] for n in nodes):
+    notes.append("有节点的跳跃**首端口**都没放行: 客户端必然连不上")
+
+print(json.dumps({
+    "backend": backend,
+    "backends_active": backends,
+    "installed": {"ufw": installed["ufw"], "nftables": installed["nft"],
+                  "iptables": installed["iptables"], "firewalld": installed["firewalld"]},
+    "active": active,
+    "units": units,
+    "signals": signals,
+    "ufw_status_head": [l for l in ufw_status.splitlines()][:4],
+    "ports_open": opened[:80],
+    "ports_open_count": len(opened),
+    "nodes": nodes,
+    "hop_range_open": all(n["hop_range_open"] for n in nodes if n["hop"]) if any(n["hop"] for n in nodes) else None,
+    "notes": notes,
+    "scope": "只读: 不写 ufw/nft/iptables 规则, 不改任何配置",
 }, ensure_ascii=False))
 PY
 )" "ok"
@@ -1301,6 +1776,7 @@ print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (
 _kctl_cmd_node_create() {
   local name="" domain="" cert="" key="" port="" obfs="" bw=""
   local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
+  local hop_count="" hop_base="" ech_mode="" ech_public_name="" hop_pick="" listen_host=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --name)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
@@ -1311,6 +1787,11 @@ _kctl_cmd_node_create() {
       --obfs)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs 缺少取值" "null" 2; return 2; }; obfs="$2"; shift 2 ;;
       --bandwidth)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bandwidth 缺少取值" "null" 2; return 2; }; bw="$2"; shift 2 ;;
       --hop)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop 缺少取值" "null" 2; return 2; }; hop="$2"; shift 2 ;;
+      --hop-count)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop-count 缺少取值" "null" 2; return 2; }; hop_count="$2"; shift 2 ;;
+      --hop-base)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop-base 缺少取值" "null" 2; return 2; }; hop_base="$2"; shift 2 ;;
+      --ech-mode)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-mode 缺少取值" "null" 2; return 2; }; ech_mode="$2"; shift 2 ;;
+      --ech-public-name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-public-name 缺少取值" "null" 2; return 2; }; ech_public_name="$2"; shift 2 ;;
+      --listen-host) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--listen-host 缺少取值" "null" 2; return 2; }; listen_host="$2"; shift 2 ;;
       --ech)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech 缺少取值" "null" 2; return 2; }; ech="$2"; shift 2 ;;
       --ech-domain) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 缺少取值" "null" 2; return 2; }; ech_domain="$2"; shift 2 ;;
       --congestion) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--congestion 缺少取值" "null" 2; return 2; }; congestion="$2"; shift 2 ;;
@@ -1329,6 +1810,40 @@ _kctl_cmd_node_create() {
   fi
   [[ -n "$cert_mode" && ( -z "$cert" ) ]] && { _json_fail INVALID_ARGUMENT "--cert-mode 只能与 --cert/--key 一起用" "null" 2; return 2; }
 
+  # ---- 端口跳跃: --hop 与 --hop-count 互斥 (同时给 → exit 2, 不猜用户意图) ----
+  [[ -n "$hop" && -n "$hop_count" ]] && {
+    _json_fail INVALID_ARGUMENT "--hop 与 --hop-count 互斥: --hop 是你自己填起止 (如 30000-31000), --hop-count 是只填个数让面板自动找空闲区间 (如 10); 二选一" "null" 2
+    return 2; }
+  [[ -n "$hop_base" && -z "$hop_count" ]] && {
+    _json_fail INVALID_ARGUMENT "--hop-base 只能与 --hop-count 一起用" "null" 2; return 2; }
+  if [[ -n "$hop_count" ]]; then
+    [[ "$hop_count" =~ ^[0-9]+$ ]] && (( hop_count >= 1 && hop_count <= 100 )) || {
+      _json_fail INVALID_ARGUMENT "--hop-count 应为 1-100 的整数 (当前 '$hop_count')" "null" 2; return 2; }
+    [[ -n "$port" ]] && { [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口非法: '$port'" "null" 2; return 2; }; }
+    _kctl_require_root || return $?
+    _kctl_require_installed || return $?
+    # 自动找区间: 只读探测, 唯一实现在面板 pick_free_hop_range (ss + TCP/UDP 双栈 bind)
+    local -a _pargs=(__pick_hop_range --count "$hop_count")
+    [[ -n "$hop_base" ]] && _pargs+=(--base "$hop_base")
+    [[ -n "$port" ]] && _pargs+=(--start "$port")
+    _hy2_machine_call "${_pargs[@]}"
+    local prc=$?
+    if [[ $prc -eq 7 ]]; then _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7; fi
+    hop_pick="$_HY2_PAYLOAD"
+    local pick_ok; pick_ok="$(_hy2_payload_field ok)"
+    # _hy2_payload_field 把 JSON 布尔交给 python print → "True"/"False"; 两种写法都认
+    if [[ "$pick_ok" != "true" && "$pick_ok" != "True" ]]; then
+      local pcode pmsg; pcode="$(_hy2_payload_field code)"; pmsg="$(_hy2_payload_field message)"
+      # 面板 / 探测脚本: 2 参数, 5 找不到连续空闲窗口 (CONFLICT) → 原样透给 PCC
+      [[ "$pcode" == "CONFLICT" ]] || pcode="INVALID_ARGUMENT"
+      local prc2=2; [[ "$pcode" == "CONFLICT" ]] && prc2=5
+      _json_fail "$pcode" "${pmsg:-找不到连续空闲端口区间}" "${_HY2_PAYLOAD:-null}" "$prc2"
+      return "$prc2"
+    fi
+    hop=$(printf '%s' "$_HY2_PAYLOAD" | python3 -c 'import json,sys;print(json.load(sys.stdin)["range"])' 2>/dev/null)
+    [[ "$hop" =~ ^[0-9]+-[0-9]+$ ]] || { _json_fail INTERNAL "自动挑选端口区间失败: 面板返回里没有 range" "$_HY2_PAYLOAD" 1; return 1; }
+  fi
+
   # ---- 端口跳跃区间: 格式/范围/跨度 (与面板 hop_validate_range strict 同规则, 先本地挡) ----
   local hop_start="" hop_end=""
   if [[ -n "$hop" ]]; then
@@ -1346,14 +1861,38 @@ _kctl_cmd_node_create() {
   fi
   [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port' (给了 --hop 时可省略, 取区间起点)" "null" 2; return 2; }
 
-  # ---- ECH: on|off + 可选外层域名 (版本闸门在面板侧用真内核版本判定) ----
+  # ---- ECH: 三种模式 off|own|public (--ech on|off 是兼容别名: on == own) ----
+  #   off   : 不写 ech 块 (默认; 内核 v2.12.3 支持但必须自己生成密钥, 没有"默认 ECH")
+  #   own   : hysteria ech 生成自有密钥对 → 服务端 ech.keyPath, 客户端拿 configList
+  #   public: 自有密钥对 + 校验 --ech-domain 的 HTTPS 记录里发布的 ech= 就是本节点这把
+  #           (别人的公开 ECH 私钥不在你手里 → 服务端解不开, 面板会拒绝)
   case "${ech:-off}" in
     on|off) ech="${ech:-off}" ;;
     *) _json_fail INVALID_ARGUMENT "--ech 只允许 on|off (当前 '$ech')" "null" 2; return 2 ;;
   esac
-  if [[ -n "$ech_domain" ]]; then
-    [[ "$ech" == "on" ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 需要同时给 --ech on" "null" 2; return 2; }
-    [[ "$ech_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 域名非法: '$ech_domain'" "null" 2; return 2; }
+  [[ "$ech" == "on" && "$ech_mode" == "off" ]] && {
+    _json_fail INVALID_ARGUMENT "--ech on 与 --ech-mode off 互相矛盾: 二选一" "null" 2; return 2; }
+  case "${ech_mode:-}" in
+    ""|off|own|public) ;;
+    *) _json_fail INVALID_ARGUMENT "--ech-mode 只允许 off|own|public (当前 '$ech_mode')" "null" 2; return 2 ;;
+  esac
+  # 归一: mode 为空时由 --ech 推导
+  if [[ -z "$ech_mode" ]]; then
+    [[ "$ech" == "on" ]] && ech_mode="own" || ech_mode="off"
+  fi
+  [[ "$ech_mode" != "off" ]] && ech="on"
+  if [[ "$ech_mode" == "public" && -z "$ech_domain" ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-mode public 必须给 --ech-domain <你实际连的域名, 其 HTTPS 记录里要有 ech=>" "null" 2; return 2
+  fi
+  for _d in "$ech_domain" "$ech_public_name"; do
+    [[ -n "$_d" ]] || continue
+    [[ "$_d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { _json_fail INVALID_ARGUMENT "域名非法: '$_d'" "null" 2; return 2; }
+  done
+  if [[ "$ech_mode" == "off" && ( -n "$ech_domain" || -n "$ech_public_name" ) ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-domain/--ech-public-name 需要 --ech-mode own|public (当前 off)" "null" 2; return 2
+  fi
+  if [[ -n "$ech_public_name" && "$ech_mode" == "off" ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-public-name 需要 --ech-mode own|public" "null" 2; return 2
   fi
 
   # ---- 拥塞控制: 内核只认 type=bbr|reno, bbrProfile=standard|aggressive|conservative ----
@@ -1367,6 +1906,17 @@ _kctl_cmd_node_create() {
       [[ "$congestion" == "bbr" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 只能与 --congestion bbr 一起用" "null" 2; return 2; } ;;
     *) _json_fail INVALID_ARGUMENT "--bbr-profile 只允许 standard|aggressive|conservative (当前 '$bbr_profile')" "null" 2; return 2 ;;
   esac
+
+  # ---- 监听地址: 空 = 双栈 wildcard (":端口"); 可给 :: / 0.0.0.0 / 具体 IPv4|IPv6 ----
+  if [[ -n "$listen_host" ]]; then
+    listen_host="${listen_host#[}"; listen_host="${listen_host%]}"
+    local _ok=1
+    python3 -c 'import ipaddress,sys
+try: ipaddress.ip_address(sys.argv[1])
+except Exception: raise SystemExit(1)' "$listen_host" 2>/dev/null || _ok=0
+    (( _ok == 1 )) || {
+      _json_fail INVALID_ARGUMENT "--listen-host 非法: '$listen_host' (只接受 :: / 0.0.0.0 / IPv4 / IPv6 字面量)" "null" 2; return 2; }
+  fi
 
   # ---- 证书安装模式 (默认 auto: 续期目录直引, 其它复制) ----
   case "${cert_mode:-auto}" in
@@ -1386,9 +1936,12 @@ _kctl_cmd_node_create() {
   [[ -n "$hop" ]] && _hargs+=(--hop "$hop")
   [[ "$ech" == "on" ]] && _hargs+=(--ech on)
   [[ -n "$ech_domain" ]] && _hargs+=(--ech-domain "$ech_domain")
+  [[ -n "$ech_mode" ]] && _hargs+=(--ech-mode "$ech_mode")
+  [[ -n "$ech_public_name" ]] && _hargs+=(--ech-public-name "$ech_public_name")
   [[ -n "$congestion" ]] && _hargs+=(--congestion "$congestion")
   [[ -n "$bbr_profile" ]] && _hargs+=(--bbr-profile "$bbr_profile")
   [[ -n "$cert" ]] && _hargs+=(--cert-mode "$cert_mode")
+  [[ -n "$listen_host" ]] && _hargs+=(--listen-host "$listen_host")
   _hy2_machine_call "${_hargs[@]}"
   local prc=$?
   # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
@@ -1411,6 +1964,19 @@ _kctl_cmd_node_create() {
       _json_fail "$code" "$msg" "null" "$rc"
     fi
     return "$rc"
+  fi
+  # 把自动挑选端口区间的探测细节 (选中区间/被跳过候选/扫描耗时) 并进返回
+  if [[ -n "${hop_pick:-}" ]]; then
+    _HY2_PAYLOAD=$(python3 - "$_HY2_PAYLOAD" "$hop_pick" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1]); p = json.loads(sys.argv[2])
+except Exception:
+    print(sys.argv[1]); raise SystemExit(0)
+d["hop_pick"] = p
+print(json.dumps(d, ensure_ascii=False))
+PY
+)
   fi
   _kctl_emit "$_HY2_PAYLOAD" "created"
 }
@@ -1727,6 +2293,7 @@ _kctl_server() {
   case "$sub" in
     nodes)  _kctl_cmd_server_nodes ;;
     certs)  _kctl_cmd_server_certs ;;
+    firewall) _kctl_cmd_server_firewall ;;
     node)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -1773,8 +2340,8 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|node|config|relay|shunt)" "null" 2 ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall|node|config|relay|shunt)" "null" 2 ;;
   esac
 }
 
@@ -1838,7 +2405,9 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|certs|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server {nodes|certs|firewall|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
+      echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
