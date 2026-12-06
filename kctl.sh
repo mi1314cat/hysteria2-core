@@ -430,6 +430,25 @@ cmds = {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "note": "包装 validate_node_cfg，返回 {ok, errors[]}",
     },
+    # ---- 只读: 一键体检（一次调用读全 14 项，PCC 的「体检」按钮只发一次请求）----
+    "server.doctor": {
+        "supported": True, "since": 11, "isolated": False, "isolation": iso,
+        "options": ["--name"], "readonly": True, "root_required": False,
+        "restarts_service": False, "network": False,
+        "defaults": {"name": "不给 --name 时：优先 default，其次在跑的节点，再其次第一个节点"},
+        "note": "只读聚合: 一次返回 14 项检查 (service.running / port.listening / firewall.first_port / "
+                "firewall.range_hint / cert.mode / cert.readable / ech.config / obfs / hop.conflict / "
+                "ipv6.quic / relay.state / auth.users / disk.space / kctl.version)，"
+                "每项给 level(ok|warn|error|unknown) + detail + evidence + why + docs + "
+                "fix{kind:action|command|none,action,params,command}。"
+                "**读不到就 unknown + 原因**（不填默认值假装正常）；unknown 的 fix 一律 kind=none + "
+                "look_at（不给修复按钮）。fix 只是'怎么修'的说明, kctl 绝不自动执行修复。"
+                "数据来源全部复用既有只读实现: server nodes / server firewall / server certs / relay list, "
+                "kctl 不另写第二份判定。每个子进程都带 timeout, 不做网络请求, 非 root 可跑, 不改任何文件。"
+                "data: {role,version{core,panel,kctl},scope{mode,node,nodes,other_nodes,note},"
+                "summary{ok,warn,error,unknown},checks[14],nodes[{name,level,unit,active,state,enabled,"
+                "reasons[]}],timing{}}",
+    },
     # ---- 只读: 中继（tcpForwarding/udpForwarding）----
     "server.relay.list": {
         "supported": True, "since": 3, "isolated": False, "isolation": iso,
@@ -819,8 +838,11 @@ except Exception:
 
 
 def readable(p):
-    """以服务用户身份试读; None = 无法判定(用户或工具缺失)"""
+    """以服务用户身份试读; None = 无法判定(用户或工具缺失 / 当前不是 root)"""
     if uid is None or not p:
+        return None
+    if os.geteuid() != 0:
+        # 非 root 切不了身份：setpriv/runuser 都会失败。**不要**把"没权限试"说成"服务用户读不到"。
         return None
     for cmd in (["setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups", "test", "-r", p],
                 ["runuser", "-u", svc, "--", "test", "-r", p],
@@ -1844,15 +1866,33 @@ for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
     else:
         missing = [p for p in range(start, end + 1) if not covered(p, "udp")][:10]
         full = first if not missing else None
+    # 非 root 时 ufw/nft 往往读不到：那时 covered() 的 None 是"读不到"，**不是"没放行"**。
+    # 两者必须区分（否则会把"非 root"说成"端口没开"）→ 非 root 一律 None，让上层判 unknown。
+    _root = os.geteuid() == 0
     nodes.append({
         "name": name, "listen": "%d-%d" % (start, end) if end != start else str(start),
         "port": start, "hop": end != start,
-        "first_port_open": bool(first),
-        "hop_range_open": bool(full) if end != start else bool(first),
+        "first_port_open": (bool(first) if _root else None),
+        "hop_range_open": ((bool(full) if end != start else bool(first)) if _root else None),
         "missing_sample": missing,
         # 这个节点区间内由 pcc-auto 标记的规则（kctl 自己加的，可被 deny 回收）
         "auto_rules": auto_for(start, end),
     })
+
+# ---- nft 的 accept 不是终态：别的表里若有 policy drop / 针对端口的 drop，独立表里的 accept 救不了 ----
+# 与 firewall allow/deny 的复查同一口径（那边是逐端口取证，这里是全局取证）；只读 ruleset，
+# 读不到就 None（不冒充结论）。
+nft_shadow = None
+nft_blocked = False
+if installed["nft"]:
+    _rs = run(["nft", "list", "ruleset"], timeout=6)
+    if _rs:
+        _hard = [ln.strip() for ln in _rs.splitlines()
+                 if re.search(r"dport\s+\d+", ln) and re.search(r"\b(drop|reject)\b", ln)]
+        nft_shadow = {"policy_drop_present": bool(re.search(r"policy\s+drop", _rs)),
+                      "dport_drop_rule_count": len(_hard),
+                      "dport_drop_rules": _hard[:5]}
+        nft_blocked = bool(nft_shadow["policy_drop_present"] or nft_shadow["dport_drop_rule_count"])
 
 notes = []
 if not os.geteuid() == 0:
@@ -1889,6 +1929,9 @@ print(json.dumps({
     # pcc-auto 标记的规则（allow 自己加的、deny 只删这些）+ 独立表是否已存在
     "auto_rules": auto_rules,
     "auto_rules_count": len(auto_rules),
+    # nft 语义取证：nft 的 accept 不是终态（别的表 policy drop / 端口 drop 会盖住它）
+    "nft_shadow": nft_shadow,
+    "nft_blocked": nft_blocked,
     "pcc_auto_table_present": pcc_auto_table_present,
     "marker_prefix": "pcc-auto-",
     "hop_range_open": all(n["hop_range_open"] for n in nodes if n["hop"]) if any(n["hop"] for n in nodes) else None,
@@ -2439,6 +2482,1135 @@ PY
   fi
   _json_fail "${code:-INTERNAL}" "${msg:-防火墙操作失败}" "${data:-null}" "$prc"
   return "$prc"
+}
+
+# ------------------------------------------------------------------ server doctor (只读聚合)
+# 用户原话："PCC 面板界面很简单、清晰度足够高，操作自由度也很高，但要有很高的防呆，而且要足够简洁。"
+# 所以这里做的是**一次调用读全 14 项**，让 PCC 的「体检」按钮只发一次请求：
+#   * 每项都真读（systemctl / ss / 证书文件 / 防火墙探测 / relay 文档 / df），
+#     读不到就是 unknown + 一句"为什么读不到"，**绝不填默认值假装正常**；
+#   * 每项带 fix{kind: action|command|none}：action 是 PCC 可以派发的**既有写命令**
+#     （PCC 二次确认 + 影响预览后才执行，kctl 自己绝不自动修）；command 是可复制命令；
+#     unknown 一律 kind=none + look_at（"先去这里看"），不给修复按钮；
+#   * 全部子进程带 timeout、不做任何网络请求、不改任何文件、非 root 可跑。
+# 每项的判定依据（读什么 / 什么情况算 warn|error）写在 docs/FEATURES.zh.md §3.28。
+_kctl_cmd_server_doctor() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server doctor 只认 --name N)" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$name" && ! "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+    _json_fail INVALID_ARGUMENT "节点名非法: '$name'（小写字母/数字/下划线/短横，1-24 位）" "null" 2
+    return 2
+  fi
+  local etc nodes_doc fw relay_doc install self_path rev
+  etc="$(_kctl_etc_dir)"
+  install="$(_kctl_install_dir)"
+  self_path="${BASH_SOURCE[0]}"
+  rev="${_KCTL_REV:-11}"
+  # 复用既有只读实现，不抄第二份：server nodes（节点/cert/ech/hop/ipv6/firewall 事实）、
+  # server firewall（后端与放行判定）、relay list（映射/单元/待下发）。
+  nodes_doc="$(_kctl_cmd_server_nodes)"
+  fw="$(_kctl_fw_probe_json "$etc")"
+  relay_doc="$(_kctl_relay_doc)"
+  _kctl_emit "$(python3 - "$etc" "$install" "$self_path" "$rev" "$nodes_doc" "$fw" "$relay_doc" "$name" <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+etc, install, self_path, rev_s, nodes_raw, fw_raw, relay_raw, want = sys.argv[1:9]
+try:
+    REV = int(rev_s)
+except Exception:
+    REV = 0
+
+LEVELS = ("ok", "warn", "error", "unknown")
+RANK = {"ok": 0, "unknown": 1, "warn": 2, "error": 3}
+
+
+def run(cmd, timeout=5):
+    """子进程一律带超时；不做网络请求（只有 ss/systemctl/openssl/df 这类本机命令）。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or ""), (r.stderr or ""), r.returncode
+    except FileNotFoundError:
+        return "", "not-found", 127
+    except subprocess.TimeoutExpired:
+        return "", "timeout", 124
+    except Exception as e:                                   # noqa: BLE001 - 读不到就如实说
+        return "", str(e), 1
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def js(raw, default):
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else default
+    except Exception:
+        return default
+
+
+def sha(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+# ---- 上游只读文档（节点 / 防火墙 / 中继）：解析失败 = 这一批检查项统一 unknown ----
+nodes_doc = js(nodes_raw, {})
+nodes = []
+nodes_err = ""
+if nodes_doc.get("ok") is False:
+    nodes_err = str(nodes_doc.get("message") or nodes_doc.get("code") or "kctl server nodes 失败")
+elif isinstance((nodes_doc.get("data") or {}).get("nodes"), list):
+    nodes = [n for n in nodes_doc["data"]["nodes"] if isinstance(n, dict)]
+else:
+    nodes_err = "kctl server nodes 没给出 nodes 列表"
+fw = js(fw_raw, {})
+relay = js(relay_raw, {})
+relay_doc = relay if isinstance(relay, dict) else {}
+
+# ---- 本次体检针对哪个节点 ----
+names = [str(n.get("name") or "") for n in nodes if n.get("name")]
+if want:
+    target = next((n for n in nodes if str(n.get("name")) == want), None)
+    scope_mode = "name"
+else:
+    # 不指定时优先 default（default 是"这台机器的主节点"），否则跑着的，再否则第一个。
+    target = (next((n for n in nodes if str(n.get("name")) == "default"), None)
+              or next((n for n in nodes if n.get("active")), None)
+              or (nodes[0] if nodes else None))
+    scope_mode = "auto"
+target_name = str(target.get("name")) if target else None
+others = [x for x in names if x != target_name]
+if not nodes:
+    scope_note = "本机没有节点配置（%s/*.yaml 为空）：只有磁盘与 kctl 版本两项能查" % etc
+elif want and target is None:
+    scope_note = "节点 %r 不存在：节点相关的检查项全部标为 unknown（不拿别的节点顶替）" % want
+elif scope_mode == "auto" and len(names) > 1:
+    scope_note = ("本机有 %d 个节点，本次针对 %s（用 --name 指定其它节点）；其它节点：%s"
+                  % (len(names), target_name, "、".join(others)))
+else:
+    scope_note = "本次针对节点 %s" % target_name
+
+
+def check(cid, level, title, detail, evidence=None, fix=None, why="", docs=""):
+    level = level if level in LEVELS else "unknown"
+    if level == "unknown":
+        # 防呆硬约束：unknown 一律不给修复按钮（哪怕上游给了 action）
+        fix = fix or {}
+        if fix.get("kind") in ("action", "command"):
+            fix = {"kind": "none", "hint": fix.get("hint") or "状态读不到，先别动",
+                   "look_at": fix.get("look_at") or "按 detail 里的原因先把状态读出来"}
+    return {
+        "id": cid, "level": level, "title": title, "detail": detail,
+        "evidence": evidence if isinstance(evidence, dict) else {},
+        "fix": fix or {"kind": "none"},
+        "why": why, "docs": docs,
+    }
+
+
+def act(action, params, command, label, impact):
+    return {"kind": "action", "action": action, "params": params or {},
+            "command": command, "label": label, "impact": impact}
+
+
+def cmd(command, label, impact):
+    return {"kind": "command", "command": command, "label": label, "impact": impact}
+
+
+def look(hint, look_at):
+    return {"kind": "none", "hint": hint, "look_at": look_at}
+
+
+# ---- ssh helpers ----
+def ss_ports(flag):
+    """`ss -lnu` / `ss -lnt` → (set(ports), reason)。ss 不可用时 ports=None + reason。"""
+    out, err, rc = run(["ss", flag], timeout=6)
+    if rc != 0:
+        return None, "ss %s 跑不起来（rc=%s）: %s" % (flag, rc, (err or "").strip()[:120])
+    ports = set()
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3] if len(parts) >= 5 else parts[-1]
+        m = re.search(r":(\d+)$", local)
+        if m:
+            ports.add(int(m.group(1)))
+    if not out.strip():
+        return None, "ss %s 没有输出（可能没有权限或内核不支持）" % flag
+    return ports, ""
+
+
+def hyst_version():
+    for cand in ("/usr/local/bin/hysteria", "/usr/bin/hysteria",
+                 os.path.join(install, "hysteria")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            out, _err, rc = run([cand, "version"], timeout=5)
+            if rc == 0:
+                m = re.search(r"(\d+\.\d+\.\d+)", out)
+                if m:
+                    return m.group(1)
+    return ""
+
+
+def panel_version():
+    for p in (os.path.join(install, "VERSION"), os.path.join(os.path.dirname(self_path), "VERSION"),
+              "/root/catmi/hy2/VERSION", "/opt/hysteria/VERSION", "/etc/hysteria/VERSION"):
+        if os.path.isfile(p):
+            v = read(p).strip().splitlines()
+            if v and v[0].strip():
+                return v[0].strip(), p
+    return "", ""
+
+
+PANEL_VER, PANEL_FILE = panel_version()
+
+HYST_VER = hyst_version()
+
+checks = []
+
+
+# ================================================================ 1) service.running
+def ck_service():
+    if target is None:
+        return check("service.running", "unknown", "服务在运行", scope_note, {"nodes": names},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.17 多节点"))
+    unit = str(target.get("unit") or "")
+    state = str(target.get("state") or "unknown")
+    enabled = str(target.get("enabled") or "unknown")
+    active = bool(target.get("active"))
+    kind = "default" if target_name == "default" else "instance"
+    pid, since = "", ""
+    out, _e, rc = run(["systemctl", "show", "-p", "MainPID", "--value", unit], timeout=4)
+    if rc == 0:
+        pid = out.strip()
+    out, _e, rc = run(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", unit], timeout=4)
+    if rc == 0:
+        since = out.strip()
+    ev = {"unit": unit, "unit_kind": kind, "unit_state": state, "enabled": enabled,
+          "main_pid": pid or None, "since": since or None,
+          "unit_mapping": ("default 节点 → 单实例单元 hysteria-server.service"
+                           if kind == "default" else
+                           "命名节点 → 多实例单元 hysteria-server@<名>.service（各节点互不影响）")}
+    fix_start = act("server.node.start", {"name": target_name},
+                    "kctl server node start --name %s" % target_name,
+                    "启动节点", "启动后该节点立刻开始监听端口；不会改动配置/证书")
+    if state == "unknown":
+        return check("service.running", "unknown", "服务在运行",
+                     "读不到 %s 的单元状态（无 systemd / systemctl 不可用 / D-Bus 异常）；"
+                     "不能据此认为它正常" % unit, ev,
+                     look("先确认这台机器有 systemd：systemctl status %s" % unit,
+                          "FEATURES.zh.md §3.17"),
+                     why="节点进程由 systemd 托管；单元没在跑，客户端就一定连不上。",
+                     docs="FEATURES.zh.md §3.17")
+    if active:
+        return check("service.running", "ok", "服务在运行",
+                     "%s is active（%s）" % (unit, ("since " + since) if since else "启动时间读不到"),
+                     ev, {"kind": "none"},
+                     why="节点进程由 systemd 托管；active 才代表它在监听并处理连接。",
+                     docs="FEATURES.zh.md §3.17")
+    if state == "failed":
+        return check("service.running", "error", "服务在运行",
+                     "%s is failed（enabled=%s）：进程启动后崩了，配置错误最常见" % (unit, enabled),
+                     ev, act("server.node.restart", {"name": target_name},
+                             "kctl server node restart --name %s" % target_name,
+                             "重启节点", "重启会短暂断开该节点上的所有在线连接"),
+                     why="节点进程由 systemd 托管；failed 说明它尝试启动过但没能稳定跑起来。",
+                     docs="FEATURES.zh.md §3.17")
+    level = "error" if enabled not in ("enabled", "enabled-runtime") else "warn"
+    detail = ("%s is %s（enabled=%s）：配置在，但服务没在跑" % (unit, state, enabled))
+    if enabled in ("enabled", "enabled-runtime"):
+        detail += "；单元是 enabled 的，机器重启后会自己起来"
+    else:
+        detail += "；单元也没 enabled，开机不会自己起来（建节点不会自动启动）"
+    return check("service.running", level, "服务在运行", detail, ev, fix_start,
+                 why="节点进程由 systemd 托管；停着的节点谁来都连不上。",
+                 docs="FEATURES.zh.md §3.17")
+
+
+checks.append(ck_service())
+
+
+# ================================================================ 2) port.listening
+UDP_PORTS, UDP_ERR = ss_ports("-lnu")
+TCP_PORTS, TCP_ERR = ss_ports("-lnt")
+
+
+def ck_port():
+    if target is None:
+        return check("port.listening", "unknown", "监听端口",
+                     scope_note, {}, look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.1"))
+    listen = str(target.get("listen") or "")
+    hop = target.get("hop") or {}
+    first = int(hop.get("first_port") or 0)
+    ev = {"listen": listen, "first_port": first, "expected_udp": [first] if first else [],
+          "hop": hop, "ss_available": UDP_PORTS is not None}
+    if not first:
+        return check("port.listening", "unknown", "监听端口",
+                     "节点 yaml 的 listen 读不到端口（listen=%r）：可能由 acme/默认值接管，kctl 不猜"
+                     % listen, ev,
+                     look("看一眼 %s" % (target.get("file") or "节点 yaml"),
+                          "FEATURES.zh.md §3.1"),
+                     why="监听端口是客户端拨号的入口；读不到就无法判断连不连得上。",
+                     docs="FEATURES.zh.md §3.1")
+    if UDP_PORTS is None:
+        return check("port.listening", "unknown", "监听端口",
+                     "读不到本机 UDP 监听表（%s），无法判断 %d 是否在监听" % (UDP_ERR, first),
+                     ev, look("手工跑一遍：ss -lnu | grep :%d" % first, "FEATURES.zh.md §3.1"),
+                     why="监听端口是客户端拨号的入口；读不到监听表就无法判断。",
+                     docs="FEATURES.zh.md §3.1")
+    listening = first in UDP_PORTS
+    ev["udp_expected_listening"] = listening
+    ev["udp_in_range"] = sorted(p for p in UDP_PORTS
+                                if first <= p <= first + max(0, int(hop.get("range_length") or 1)) - 1)
+    if not target.get("active"):
+        return check("port.listening", "unknown", "监听端口",
+                     "服务没在运行，端口自然不会监听（先把 service.running 修好，再回来看这一项）",
+                     ev, look("先修「服务在运行」这一项", "FEATURES.zh.md §3.1"),
+                     why="监听只有在服务跑起来之后才有意义；现在判它等于白白误报。",
+                     docs="FEATURES.zh.md §3.1")
+    if listening:
+        extra = ""
+        if hop.get("enabled"):
+            extra = ("；跳跃区间 %s 里内核只绑首端口，其余端口靠 PREROUTING REDIRECT 到首端口"
+                     % (hop.get("range") or ""))
+        return check("port.listening", "ok", "监听端口",
+                     "ss 显示 UDP :%d 正在监听（配置 listen=%s）%s" % (first, listen, extra),
+                     ev, {"kind": "none"},
+                     why="监听端口是客户端拨号的入口；UDP 在听，握手才有机会成功。",
+                     docs="FEATURES.zh.md §3.1")
+    detail = "服务是 active 的，但 ss 里没有 UDP :%d（配置 listen=%s）" % (first, listen)
+    if first in (TCP_PORTS or ()):
+        detail += "；该端口只有 TCP 在听（Hysteria 走 UDP，TCP 不算数）"
+    return check("port.listening", "error", "监听端口", detail, ev,
+                 act("server.node.restart", {"name": target_name},
+                     "kctl server node restart --name %s" % target_name,
+                     "重启节点", "重启会短暂断开该节点上的所有在线连接"),
+                 why="监听端口是客户端拨号的入口；服务在跑却没在听，客户端 100% 连不上。",
+                 docs="FEATURES.zh.md §3.1")
+
+
+checks.append(ck_port())
+
+
+# ================================================================ 3) firewall.first_port
+FW_BACKEND = str(fw.get("backend") or "")
+FW_BACKENDS = [str(x) for x in (fw.get("backends_active") or [])]
+FW_NODES = {str(x.get("name")): x for x in (fw.get("nodes") or []) if isinstance(x, dict)}
+
+
+def ck_firewall_first():
+    if target is None:
+        return check("firewall.first_port", "unknown", "首端口已放行", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2.1"))
+    nfw = target.get("firewall") or {}
+    first = int((target.get("hop") or {}).get("first_port") or 0)
+    open_ = nfw.get("first_port_open")
+    backend = str(nfw.get("backend") or FW_BACKEND or "")
+    ev = {"port": first, "first_port_open": open_, "backend": backend,
+          "backends_active": FW_BACKENDS,
+          "ufw_active": bool((fw.get("active") or {}).get("ufw")),
+          "nftables_active": bool((fw.get("active") or {}).get("nftables")),
+          "iptables_active": bool((fw.get("active") or {}).get("iptables")),
+          "auto_rules": nfw.get("auto_rules") or [],
+          # nft 语义事实：nft 的 accept 不是终态（policy drop / 端口 drop 会盖住独立表里的 accept）
+          "nft_blocked": bool(fw.get("nft_blocked")),
+          "nft_shadow": fw.get("nft_shadow"),
+          "notes": (fw.get("notes") or [])[:6]}
+    if not first:
+        return check("firewall.first_port", "unknown", "首端口已放行",
+                     "读不到节点端口，无法判断放行状态", ev,
+                     look("先修「监听端口」这一项", "FEATURES.zh.md §3.2.1"),
+                     why="云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                     docs="FEATURES.zh.md §3.2.1")
+    fix_allow = act("server.firewall.allow", {"node": target_name, "port": first, "proto": "udp"},
+                    "kctl server firewall allow --port %d --proto udp" % first,
+                    "放行 UDP %d" % first,
+                    "只改本机防火墙（ufw/nft/iptables），不动配置、不重启服务；"
+                    "云安全组在主机之外，仍需你手工放行")
+    if backend in ("", "none"):
+        # 非 root 时 ufw/nft 本来就读不到：这时候说"没有防火墙"是**假结论**，必须标 unknown。
+        if os.geteuid() != 0:
+            return check("firewall.first_port", "unknown", "首端口已放行",
+                         "非 root 运行：ufw status / nft list 读不到，判断不了首端口是否放行"
+                         "（用 root 再跑一次）", ev,
+                         look("root 下跑一次体检，或手工 ufw status | grep %d" % first,
+                              "FEATURES.zh.md §3.2.1"),
+                         why="云主机默认只开很少的端口；读不到防火墙就没法判断，不能当正常。",
+                         docs="FEATURES.zh.md §3.2.1")
+        level = "warn" if backend == "none" else "unknown"
+        detail = ("本机没有生效的主机防火墙（ufw/nft/iptables 都没检测到）；"
+                  "端口是否可达取决于云安全组" if backend == "none" else
+                  "读不到防火墙后端，无法判断首端口是否放行")
+        return check("firewall.first_port", level, "首端口已放行", detail, ev,
+                     look("到云控制台安全组确认 UDP %d 已放行" % first, "FEATURES.zh.md §3.2.1"),
+                     why="云主机默认只开很少的端口；主机防火墙与云安全组两道门都要开。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if open_ is True:
+        detail = "UDP %d 已被本机防火墙放行（后端=%s）" % (first, backend)
+        if backend == "multiple":
+            detail += "；注意本机同时有多个后端生效（%s），判定按并集" % "+".join(FW_BACKENDS)
+        # nft 单独生效时，nft 的 accept 不是终态 → 放行可能是假象（黄标，不是红标）
+        if backend == "nftables" and fw.get("nft_blocked"):
+            return check("firewall.first_port", "warn", "首端口已放行",
+                         detail + "；但 nft 里有 policy drop / 针对端口的 drop 规则："
+                         "nft 独立表里的 accept 盖不过别的表，实际可能仍然不通", ev,
+                         cmd("nft list ruleset | grep -n -E 'policy drop|dport %d'" % first,
+                             "先确认是哪条规则在挡（只读命令）",
+                             "只读命令；确认后手工调整那条 drop 规则，kctl 不会替你删别人的规则"),
+                         why="云主机默认只开很少的端口；nft 语义下 accept 不是终态。",
+                         docs="FEATURES.zh.md §3.2.1")
+        return check("firewall.first_port", "ok", "首端口已放行", detail, ev, {"kind": "none"},
+                     why="云主机默认只开很少的端口；主机这一道已经放行。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if open_ is False:
+        return check("firewall.first_port", "error", "首端口已放行",
+                     "UDP %d 没有在本机防火墙上放行（后端=%s）：客户端连不上" % (first, backend),
+                     ev, fix_allow,
+                     why="云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                     docs="FEATURES.zh.md §3.2.1")
+    return check("firewall.first_port", "unknown", "首端口已放行",
+                 "防火墙探测没有给出首端口判定（first_port_open=None），不猜", ev,
+                 look("手工看：ufw status / nft list ruleset", "FEATURES.zh.md §3.2.1"),
+                 why="云主机默认只开很少的端口；读不到就无法判断。",
+                 docs="FEATURES.zh.md §3.2.1")
+
+
+checks.append(ck_firewall_first())
+
+
+# ================================================================ 4) firewall.range_hint
+def ck_firewall_range():
+    if target is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2.1"))
+    hop = target.get("hop") or {}
+    nfw = target.get("firewall") or {}
+    first = int(hop.get("first_port") or 0)
+    rng = str(hop.get("range") or "")
+    backend = str(nfw.get("backend") or FW_BACKEND or "")
+    ev = {"hop_enabled": bool(hop.get("enabled")), "range": rng, "first_port": first,
+          "hop_range_open": nfw.get("hop_range_open"), "first_port_open": nfw.get("first_port_open"),
+          "backend": backend,
+          "why_host_needs_first_only": ("端口跳跃的 REDIRECT 由内核在 nat/PREROUTING 里做，"
+                                        "nat 先于 filter/INPUT：宿主防火墙只需放行首端口；"
+                                        "但云安全组/NAT 网关在主机之外，会被先丢包，必须放行整段 UDP")}
+    if not hop.get("enabled"):
+        return check("firewall.range_hint", "ok", "跳跃区间整段放行",
+                     "节点是单端口（%s），不需要整段放行" % (str(target.get("listen") or "?")),
+                     ev, {"kind": "none"},
+                     why="只有开了端口跳跃才涉及区间；单端口没有这个问题。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("first_port_open") is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行",
+                     "连首端口是否放行都读不到（见「首端口已放行」），区间判定没有意义", ev,
+                     look("先让「首端口已放行」这一项能读到判定", "FEATURES.zh.md §3.2.1"),
+                     why="跳跃区间靠整段可达；首端口都判不了就不用谈整段。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("hop_range_open") is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行",
+                     "读不到区间放行判定（防火墙探测没有给出 hop_range_open），不猜", ev,
+                     look("手工看：ufw status | grep %s" % (rng or "<区间>"),
+                          "FEATURES.zh.md §3.2.1"),
+                     why="跳跃区间靠整段可达；读不到就无法判断。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("hop_range_open"):
+        return check("firewall.range_hint", "ok", "跳跃区间整段放行",
+                     "%s 整段放行（后端=%s）；宿主本来只需首端口，你放全了更省事" % (rng, backend),
+                     ev, {"kind": "none"},
+                     why="跳跃区间靠整段可达；放全了不会坏事。",
+                     docs="FEATURES.zh.md §3.2.1")
+    # 只提示：宿主侧确实只需首端口，真正需要整段的是云安全组 → 黄标不是红标
+    host_ok = nfw.get("first_port_open") is True
+    detail = ("区间 %s 没有在宿主防火墙整段放行；" % rng) + (
+        "宿主侧仍可用（只需首端口 + 内核 REDIRECT），但**云安全组必须整段放行 UDP**，"
+        "否则客户端跳到其它端口时会被丢，表现为 QUIC 握手超时" if host_ok else
+        "连首端口都没放行（见「首端口已放行」），先把首端口修好")
+    fix = (act("server.firewall.allow", {"node": target_name, "port": first, "proto": "udp"},
+               "kctl server firewall allow --port %d --proto udp" % first,
+               "放行首端口 UDP %d" % first,
+               "只改本机防火墙；云安全组在主机之外，仍需你手工放行整段")
+           if backend not in ("", "none") and not host_ok else
+           look("宿主侧不必整段；到云控制台安全组放行 UDP %s（整段）" % rng,
+                "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"))
+    return check("firewall.range_hint", "warn", "跳跃区间整段放行", detail, ev, fix,
+                 why="端口跳跃会让客户端换端口；云安全组不认内核的 REDIRECT，只认它自己放行的范围。",
+                 docs="FEATURES.zh.md §3.2.1")
+
+
+checks.append(ck_firewall_range())
+
+
+# ================================================================ 5) cert.mode（含 cert.stale）
+def ck_cert_mode():
+    if target is None:
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.5"))
+    cert = str(target.get("cert") or "")
+    mode = str(target.get("cert_mode") or "")
+    stale = target.get("cert_stale")
+    ev = {"cert": cert, "mode": mode, "source": target.get("cert_source") or "",
+          "source_guessed": bool(target.get("cert_source_guessed")),
+          "source_missing": bool(target.get("cert_source_missing")),
+          "stale": stale, "is_symlink": bool(target.get("cert_mode") == "link")}
+    if not cert:
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度",
+                     "节点 yaml 里没有 cert 字段（可能由 acme/内核自签提供），kctl 不猜", ev,
+                     look("看节点 yaml 的 tls 段：%s" % (target.get("file") or "?"),
+                          "FEATURES.zh.md §3.5"),
+                     why="证书决定 TLS 握手能不能过；读不到证书路径就无法判断。",
+                     docs="FEATURES.zh.md §3.5")
+    if mode in ("", "unknown"):
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度",
+                     "认不出证书模式（既不是 link 也没有 certmeta 元数据），不猜", ev,
+                     look("kctl server certs 里看这份证书的来源", "FEATURES.zh.md §3.5.1"),
+                     why="copy 副本不跟随续期，link 才跟随；认不出就没法告诉你续期后会不会失效。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "missing" or target.get("cert_source_missing"):
+        src = str(target.get("cert_source") or "")
+        return check("cert.mode", "error", "证书模式与副本新鲜度",
+                     "证书源路径不存在（%s）：link 断了或源文件被删，节点启动/握手会失败"
+                     % (src or cert), ev,
+                     cmd("ls -l %s" % (cert or "<证书路径>"), "先确认证书文件还在不在",
+                         "只读命令；确认源被删后重建节点/重新签发证书"),
+                     why="证书是 TLS 的根；证书文件不在，握手必然失败。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if stale is True:
+        src = str(target.get("cert_source") or "<源证书>")
+        return check("cert.mode", "warn", "证书模式与副本新鲜度",
+                     "副本已落后于源证书：源续期过了，/etc/hysteria 里还是旧内容（客户端可能报证书过期）",
+                     ev,
+                     cmd("install -m 0644 %s %s && kctl server node restart --name %s"
+                         % (src, cert, target_name),
+                         "把源证书重新复制过来并重启节点",
+                         "只改证书副本并重启该节点（会短暂断开连接）；或改用 --cert-mode link 一劳永逸"),
+                     why="copy 副本不跟随续期；续期后不重新复制，客户端会看到过期证书。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "copy":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "copy 副本与源一致；但它**不跟随续期**，源续期后要重新复制（建节点时用 --cert-mode link 可一劳永逸）",
+                     ev,
+                     cmd("kctl server certs", "看全部证书的 copy/link 与新鲜度",
+                         "只读命令，不改任何文件"),
+                     why="copy 副本不跟随续期；link 直引源证书才会自动跟随。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "link":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "link 直引源证书（%s），续期自动跟随" % (target.get("cert_source") or "?"),
+                     ev, {"kind": "none"},
+                     why="link 直引源证书，续期自动跟随，不会出现旧副本。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "selfsigned":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "自签证书（不在续期链路上，没有副本落后问题）", ev, {"kind": "none"},
+                     why="自签证书由本机生成，不涉及续期复制。",
+                     docs="FEATURES.zh.md §3.5")
+    return check("cert.mode", "ok", "证书模式与副本新鲜度", "证书模式 %s，未发现副本落后" % mode,
+                 ev, {"kind": "none"},
+                 why="证书模式决定续期链路；当前未发现异常。",
+                 docs="FEATURES.zh.md §3.5")
+
+
+checks.append(ck_cert_mode())
+
+
+# ================================================================ 6) cert.readable
+def ck_cert_readable():
+    if target is None:
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.5"))
+    crt = target.get("cert_readable_by_service")
+    key = target.get("cert_key_readable_by_service")
+    cert = str(target.get("cert") or "")
+    ev = {"cert": cert, "cert_readable_by_service": crt,
+          "cert_key_readable_by_service": key,
+          "service_user": "hysteria（或 HY2_SERVICE_USER）"}
+    if not cert:
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥",
+                     "节点 yaml 里没有 cert 字段，不知道要检查哪份文件", ev,
+                     look("看节点 yaml 的 tls 段", "FEATURES.zh.md §3.5"),
+                     why="服务用户读不到证书/私钥，节点起来也会 FATAL 退出。",
+                     docs="FEATURES.zh.md §3.5")
+    if crt is None and key is None:
+        _why_none = ("当前不是 root：切不到服务用户身份去试读（用 root 跑一次）"
+                     if os.geteuid() != 0 else
+                     "缺 setpriv/runuser，或机器上没有 hysteria 用户")
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥",
+                     "无法以服务用户身份试读（%s）：不知道读不读得到，不填默认值" % _why_none, ev,
+                     look("root 下手工：setpriv --reuid hysteria --regid hysteria --clear-groups "
+                          "test -r %s" % (cert or "<证书>"), "FEATURES.zh.md §3.5"),
+                     why="hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                     docs="FEATURES.zh.md §3.5")
+    bad = []
+    if crt is False:
+        bad.append("证书")
+    if key is False:
+        bad.append("私钥")
+    if bad:
+        return check("cert.readable", "error", "服务用户能读证书/私钥",
+                     "hysteria 用户读不到%s：节点会启动失败（FATAL 读文件失败）" % "与".join(bad), ev,
+                     cmd("setfacl -m u:hysteria:r-- %s" % (cert or "<证书>"),
+                         "给服务用户补读权限",
+                         "只改文件 ACL，不重启；改完重启节点才生效"
+                         "（私钥还需要 chown root:hysteria + chmod 640）"),
+                     why="hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                     docs="FEATURES.zh.md §3.5")
+    detail = "hysteria 用户可以读证书与私钥"
+    if crt is None or key is None:
+        detail += "（其中%s的判定缺失：试读工具不可用）" % ("证书" if crt is None else "私钥")
+    return check("cert.readable", "ok", "服务用户能读证书/私钥", detail, ev, {"kind": "none"},
+                 why="hysteria 以服务用户身份运行；读得到才轮得到握手。",
+                 docs="FEATURES.zh.md §3.5")
+
+
+checks.append(ck_cert_readable())
+
+
+# ================================================================ 7) ech.config
+def ck_ech():
+    if target is None:
+        return check("ech.config", "unknown", "ECH 配置", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.4"))
+    ech = target.get("ech") or {}
+    enabled = bool(ech.get("enabled"))
+    ev = {"enabled": enabled, "key_path": ech.get("key_path") or "",
+          "parse_ok": ech.get("parse_ok"), "public_name": ech.get("public_name") or "",
+          "config_list_len": len(str(ech.get("config_list") or "")),
+          "config_list_source": ech.get("config_list_source") or ""}
+    if not enabled:
+        return check("ech.config", "ok", "ECH 配置", "未开启 ECH（无需检查）", ev, {"kind": "none"},
+                     why="ECH 是可选项；没开就没有可坏的地方。",
+                     docs="FEATURES.zh.md §3.4")
+    kp = str(ech.get("key_path") or "")
+    if kp and os.path.isfile(kp) and not os.access(kp, os.R_OK):
+        return check("ech.config", "unknown", "ECH 配置",
+                     "ECH 已配置，但当前用户读不到密钥 pem（%s）：判断不了 configList" % kp, ev,
+                     look("root 下跑一次体检；或看该 pem 的权限" , "FEATURES.zh.md §3.4.3"),
+                     why="ECH 参数在 pem 里；读不到就不能说它好或坏。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if not kp or not os.path.isfile(kp):
+        return check("ech.config", "warn", "ECH 配置",
+                     "ECH 已配置但密钥文件不存在（%s）：内核会启动失败/回退" % (kp or "空"),
+                     ev, look("看节点 yaml 的 ech.keyPath；文件丢了要重建节点重新生成",
+                              "FEATURES.zh.md §3.4.3"),
+                     why="ECH 开启时内核要读 keyPath 里的密钥；读不到会 FATAL。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if not ech.get("config_list"):
+        return check("ech.config", "warn", "ECH 配置",
+                     "ech 已配置，但没能从 pem 里取到 ECH CONFIGS 块：客户端拿不到 configList",
+                     ev, look("看 pem 里是否有 BEGIN ECH CONFIGS 块；没有就重建节点（--ech-mode own）",
+                              "FEATURES.zh.md §3.4.3"),
+                     why="客户端要拿 configList 才能加密 SNI；服务端 pem 里没有就等于没发布。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if ech.get("parse_ok") is False:
+        return check("ech.config", "warn", "ECH 配置",
+                     "ECH configList 解析失败（形状不对）：客户端可能握手失败或退回明文 SNI", ev,
+                     look("重建节点（--ech-mode own）让内核重新生成 configList",
+                          "FEATURES.zh.md §3.4"),
+                     why="configList 是客户端加密 SNI 的参数；解不出来就用不了。",
+                     docs="FEATURES.zh.md §3.4")
+    pn = str(ech.get("public_name") or "")
+    return check("ech.config", "ok", "ECH 配置",
+                 "ECH configList 解析成功；public_name=%s（外层幌子域名）" % (pn or "未读到"),
+                 ev, {"kind": "none"},
+                 why="ECH 加密 SNI；解析成功说明客户端能拿到可用参数。",
+                 docs="FEATURES.zh.md §3.4")
+
+
+checks.append(ck_ech())
+
+
+# ================================================================ 8) obfs
+def ck_obfs():
+    if target is None:
+        return check("obfs", "unknown", "obfs 混淆", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.3"))
+    ob = target.get("obfs") or {}
+    enabled = bool(ob.get("enabled"))
+    typ = str(ob.get("type") or "")
+    pwd = bool(ob.get("password_set"))
+    ev = {"enabled": enabled, "type": typ, "password_set": pwd}   # 只报布尔，绝不回显口令
+    if not enabled:
+        return check("obfs", "ok", "obfs 混淆", "未开启 obfs（无需检查）", ev, {"kind": "none"},
+                     why="obfs 是可选项；没开就没有可坏的地方。",
+                     docs="FEATURES.zh.md §3.3")
+    if typ in ("", "none"):
+        return check("obfs", "warn", "obfs 混淆",
+                     "obfs 段存在但没有 type：内核/客户端都会拒绝", ev,
+                     look("看节点 yaml 的 obfs 段", "FEATURES.zh.md §3.3"),
+                     why="obfs 靠 type+password 一起工作；缺一个就握不上手。",
+                     docs="FEATURES.zh.md §3.3")
+    if not pwd:
+        return check("obfs", "error", "obfs 混淆",
+                     "%s 已开启但没设密码：客户端与服务端都连不上" % typ, ev,
+                     look("重建节点时带 --obfs <密码>", "FEATURES.zh.md §3.3"),
+                     why="salamander 混淆必须有密码；缺密码等于这把钥匙是空的。",
+                     docs="FEATURES.zh.md §3.3")
+    return check("obfs", "ok", "obfs 混淆", "%s 已开启，密码已设置（不回显）" % typ, ev,
+                 {"kind": "none"},
+                 why="obfs 掩盖 QUIC 特征；配置齐全就没问题。",
+                 docs="FEATURES.zh.md §3.3")
+
+
+checks.append(ck_obfs())
+
+
+# ================================================================ 9) hop.conflict
+def ck_hop_conflict():
+    if target is None:
+        return check("hop.conflict", "unknown", "跳跃区间不冲突", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2"))
+    hop = target.get("hop") or {}
+    ev = {"hop_enabled": bool(hop.get("enabled")), "range": hop.get("range") or "",
+          "first_port": hop.get("first_port") or 0}
+    if not hop.get("enabled"):
+        return check("hop.conflict", "ok", "跳跃区间不冲突",
+                     "节点是单端口（%s），没有区间可冲突" % (str(hop.get("first_port") or "")),
+                     ev, {"kind": "none"},
+                     why="只有开了端口跳跃才涉及区间冲突。",
+                     docs="FEATURES.zh.md §3.2")
+    lo = int(hop.get("first_port") or 0)
+    hi = lo + int(hop.get("range_length") or 1) - 1
+    overlaps = []
+    for n2 in nodes:
+        if str(n2.get("name")) == target_name:
+            continue
+        h2 = n2.get("hop") or {}
+        f2 = int(h2.get("first_port") or 0)
+        if not f2:
+            continue
+        l2 = f2 + int(h2.get("range_length") or 1) - 1
+        if not (hi < f2 or l2 < lo):
+            overlaps.append({"node": str(n2.get("name")), "range": "%d-%d" % (f2, l2)})
+    ev["other_node_overlaps"] = overlaps
+    if overlaps:
+        return check("hop.conflict", "error", "跳跃区间不冲突",
+                     "区间 %d-%d 与其它节点重叠：%s（同一台机器上两个节点抢同一批端口）"
+                     % (lo, hi, "、".join("%s(%s)" % (o["node"], o["range"]) for o in overlaps)),
+                     ev,
+                     look("改其中一个节点的跳跃区间（重建节点时换 --hop 或 --hop-count）",
+                          "FEATURES.zh.md §3.2"),
+                     why="同一台机器上区间重叠，两个节点会抢同一批端口，谁先起谁赢。",
+                     docs="FEATURES.zh.md §3.2")
+    if UDP_PORTS is None:
+        return check("hop.conflict", "unknown", "跳跃区间不冲突",
+                     "与本机其它节点的区间不重叠；但读不到监听表（%s），没法判断其它进程占用"
+                     % UDP_ERR, ev,
+                     look("手工跑：ss -lnu | grep -E ':(%d|%d)'" % (lo, hi),
+                          "FEATURES.zh.md §3.2"),
+                     why="跳跃区间里如果有别的进程在收包，跳到那些端口就废了。",
+                     docs="FEATURES.zh.md §3.2")
+    udp_in = sorted(p for p in UDP_PORTS if lo < p <= hi)    # lo 是本节点自己的首端口
+    tcp_in = sorted(p for p in (TCP_PORTS or ()) if lo <= p <= hi)
+    ev["udp_occupied_in_range"] = udp_in[:20]
+    ev["tcp_listening_in_range"] = tcp_in[:20]
+    if udp_in:
+        return check("hop.conflict", "error", "跳跃区间不冲突",
+                     "区间 %d-%d 里这些 UDP 端口已经被别的进程监听：%s（客户端跳到这些端口时包会被别人先收走）"
+                     % (lo, hi, "、".join(str(p) for p in udp_in[:8])), ev,
+                     look("先确认这些端口属于谁（ss -lnup 需 root，或逐个 ss -lnu | grep）",
+                          "FEATURES.zh.md §3.2"),
+                     why="跳跃靠整段端口；区间里被别人占着，等于随机丢包。",
+                     docs="FEATURES.zh.md §3.2")
+    if tcp_in:
+        return check("hop.conflict", "warn", "跳跃区间不冲突",
+                     "区间 %d-%d 里有 TCP 监听（%s）；Hysteria 走 UDP，不算冲突，但同一端口号被别的程序"
+                     "占着时排障容易看错" % (lo, hi, "、".join(str(p) for p in tcp_in[:8])), ev,
+                     {"kind": "none"},
+                     why="TCP 与 UDP 是两套端口空间；这里只提醒，不影响 HY2。",
+                     docs="FEATURES.zh.md §3.2")
+    return check("hop.conflict", "ok", "跳跃区间不冲突",
+                 "区间 %d-%d 没有与其它节点/本机监听冲突" % (lo, hi), ev, {"kind": "none"},
+                 why="跳跃靠整段端口；没人抢就稳。",
+                 docs="FEATURES.zh.md §3.2")
+
+
+checks.append(ck_hop_conflict())
+
+
+# ================================================================ 10) ipv6.quic
+def ck_ipv6():
+    if target is None:
+        return check("ipv6.quic", "unknown", "IPv6 / QUIC 源地址", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.1.1"))
+    v6 = target.get("ipv6") or {}
+    risk = str(v6.get("quic_risk") or "unknown")
+    ev = {"quic_risk": risk, "listen_host_kind": v6.get("listen_host_kind"),
+          "globals": v6.get("globals") or [], "addr_v6_effective": v6.get("addr_v6_effective"),
+          "kernel_src_v6": v6.get("kernel_src_v6"),
+          "os_src_mismatch": v6.get("os_src_mismatch"),
+          "hysteria_version": v6.get("hysteria_version"),
+          "oob_src_preserved": v6.get("oob_src_preserved")}
+    why = "多 IPv6 的机器上，内核挑的回包源地址可能与客户端拨号的目标地址不一致，QUIC 就会握手超时。"
+    docs = "FEATURES.zh.md §3.1.1"
+    if risk == "ok":
+        return check("ipv6.quic", "ok", "IPv6 / QUIC 源地址", str(v6.get("quic_risk_note") or "无 v6 源地址错配风险"),
+                     ev, {"kind": "none"}, why=why, docs=docs)
+    if risk == "no_v6_route":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or "本机没有可用的全局 IPv6：v6 客户端连不上"), ev,
+                     {"kind": "none", "hint": "如果你只用 v4，把客户端地址改成 v4 即可；要用 v6 先修 v6 路由",
+                      "look_at": "FEATURES.zh.md §3.1.1"},
+                     why=why, docs=docs)
+    if risk == "os_src_mismatch_mitigated":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or
+                         "本机有多个全局 IPv6，内核默认回包源地址只有一个；"
+                         "hysteria 的 OOB 机制已实测能保留回包源地址，属于黄标"), ev,
+                     cmd(str(v6.get("fix_hint") or
+                             "ip -6 route replace default via <GW> dev <DEV> src <节点对外 v6>"),
+                         "固定 v6 默认路由的源地址（可选）",
+                         "改的是本机 v6 默认路由的 src，会影响本机所有 v6 出包；"
+                         "hysteria v2.12.3 起 OOB 已缓解，非必需"),
+                     why=why, docs=docs)
+    if risk == "src_mismatch":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or "内核回包源地址与节点地址不一致"), ev,
+                     cmd(str(v6.get("fix_hint") or
+                             "ip -6 route replace default via <GW> dev <DEV> src <节点对外 v6>"),
+                         "固定 v6 默认路由的源地址",
+                         "改的是本机 v6 默认路由的 src，会影响本机所有 v6 出包"),
+                     why=why, docs=docs)
+    return check("ipv6.quic", "unknown", "IPv6 / QUIC 源地址",
+                 "读不到 IPv6 源地址判定（quic_risk=%s），不猜" % risk, ev,
+                 look("看 kctl server nodes --json 里该节点的 ipv6 块", docs),
+                 why=why, docs=docs)
+
+
+checks.append(ck_ipv6())
+
+
+# ================================================================ 11) relay.state
+def ck_relay():
+    rl = relay_doc.get("relay") or {}
+    svc = relay_doc.get("service") or {}
+    srv = relay_doc.get("server") or {}
+    count = int(rl.get("count") or 0)
+    pending = int(rl.get("pending_count") or 0)
+    active = str(svc.get("active") or "unknown")
+    unit_present = bool(svc.get("unit_file_present"))
+    ev = {"count": count, "applied_count": int(rl.get("applied_count") or 0),
+          "pending_count": pending, "pending_apply": bool(rl.get("pending_apply")),
+          "unit": str(svc.get("unit") or ""), "unit_file": str(svc.get("unit_file") or ""),
+          "unit_file_present": unit_present, "unit_active": active,
+          "unit_enabled": str(svc.get("enabled") or "unknown"),
+          "server_conf_present": bool(srv.get("present")),
+          "server_addr_set": bool(srv.get("addr")), "server_auth_set": bool(srv.get("auth_set")),
+          "server_source": str(srv.get("source") or ""), "ready": bool(relay_doc.get("ready"))}
+    why = "中继是「本地端口 → 服务端内网」的转发；映射写了不 apply、或中继客户端没跑，转发就不生效。"
+    docs = "FEATURES.zh.md §3.15"
+    fix_apply = act("server.relay.apply", {},
+                    "kctl server relay apply",
+                    "应用映射（重新生成并重启中继客户端）",
+                    "会重写 client-relay.yaml 并重启 hysteria-relayclient.service，"
+                    "短暂断开经中继转发的连接；失败会自动回滚")
+    if count == 0:
+        return check("relay.state", "ok", "中继状态", "没有中继映射（未使用中继功能）", ev,
+                     {"kind": "none"}, why=why, docs=docs)
+    if not unit_present:
+        return check("relay.state", "error", "中继状态",
+                     "有 %d 条中继映射，但没有 hysteria-relayclient.service 单元文件：映射不会生效" % count,
+                     ev, fix_apply, why=why, docs=docs)
+    if active != "active":
+        return check("relay.state", "error", "中继状态",
+                     "中继客户端单元是 %s（有 %d 条映射）：经中继的转发目前不通" % (active, count),
+                     ev, fix_apply, why=why, docs=docs)
+    if not (srv.get("addr") and srv.get("auth_set")):
+        return check("relay.state", "error", "中继状态",
+                     "relay-server.conf 没就绪（缺 %s）：中继客户端连不上服务端"
+                     % "、".join(x for x, ok in (("RS_ADDR", bool(srv.get("addr"))),
+                                                 ("RS_AUTH", bool(srv.get("auth_set")))) if not ok),
+                     ev,
+                     look("到「中继与分流」向导第 1 步填服务端地址（或 kctl server relay server set --addr H:P --auth PWD）",
+                          "FEATURES.zh.md §3.26"),
+                     why=why, docs=docs)
+    if pending:
+        return check("relay.state", "warn", "中继状态",
+                     "有 %d 条映射还没应用（relay.conf 里有、client-relay.yaml 里没有）" % pending,
+                     ev, fix_apply, why=why, docs=docs)
+    return check("relay.state", "ok", "中继状态",
+                 "%d 条映射都已应用，中继客户端 active" % count, ev, {"kind": "none"},
+                 why=why, docs=docs)
+
+
+checks.append(ck_relay())
+
+
+# ================================================================ 12) auth.users
+def ck_auth():
+    if target is None:
+        return check("auth.users", "unknown", "认证与用户", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.27"))
+    a = target.get("auth") or {}
+    typ = str(a.get("type") or "")
+    pwd = bool(a.get("password_set"))
+    users = a.get("users") if isinstance(a.get("users"), list) else []
+    n_users = int(a.get("user_count") or len(users))
+    ev = {"type": typ, "password_set": pwd, "user_count": n_users,
+          "users": [str(x) for x in users][:20],          # 只有用户名，绝不含口令
+          "users_truncated": len(users) > 20}
+    why = "认证是入口的钥匙；没有有效凭据，客户端就是连上也会被拒。"
+    docs = "FEATURES.zh.md §3.27"
+    if typ == "userpass":
+        if n_users == 0:
+            return check("auth.users", "warn", "认证与用户",
+                         "认证方式是 userpass，但一个用户都没有：谁都连不上", ev,
+                         look("在内核面板给该节点加用户（或重建节点时设置 userpass）", docs),
+                         why=why, docs=docs)
+        return check("auth.users", "ok", "认证与用户",
+                     "userpass：%d 个用户（%s）" % (n_users, "、".join(str(x) for x in users[:5])
+                                                   + ("…" if len(users) > 5 else "")),
+                     ev, {"kind": "none"}, why=why, docs=docs)
+    if typ in ("password", "") and pwd:
+        return check("auth.users", "ok", "认证与用户",
+                     "密码认证已设置（单口令；没法按用户区分流量）", ev, {"kind": "none"},
+                     why=why, docs=docs)
+    if typ in ("password", "") and not pwd:
+        return check("auth.users", "warn", "认证与用户",
+                     "没有读到有效认证口令（auth.type=%s，password_set=false）：客户端会被拒/内核可能拒启"
+                     % (typ or "空"), ev,
+                     look("看节点 yaml 的 auth 段，或重建节点时设置口令", docs),
+                     why=why, docs=docs)
+    if typ == "external":
+        return check("auth.users", "ok", "认证与用户",
+                     "external 认证（由外部 HTTP 服务校验，节点侧没有用户表）", ev, {"kind": "none"},
+                     why=why, docs=docs)
+    return check("auth.users", "unknown", "认证与用户",
+                 "认不出认证方式（auth.type=%r），不猜" % typ, ev,
+                 look("看节点 yaml 的 auth 段", docs), why=why, docs=docs)
+
+
+checks.append(ck_auth())
+
+
+# ================================================================ 13) disk.space
+def ck_disk():
+    targets = [("etc", etc), ("install", install)]
+    ev = {"threshold_mb": 200, "paths": {}}
+    seen = {}
+    free_mb = None
+    for label, p in targets:
+        try:
+            u = shutil.disk_usage(p)
+        except Exception as e:                        # noqa: BLE001
+            ev["paths"][label] = {"path": p, "error": str(e)[:120]}
+            continue
+        info = {"path": p, "total_mb": round(u.total / 1048576), "free_mb": round(u.free / 1048576),
+                "used_pct": round(u.used * 100.0 / u.total, 1) if u.total else None,
+                "device": (os.stat(p).st_dev if os.path.exists(p) else None)}
+        ev["paths"][label] = info
+        free_mb = info["free_mb"] if free_mb is None else min(free_mb, info["free_mb"])
+    ev["free_mb"] = free_mb
+    if free_mb is None:
+        return check("disk.space", "unknown", "磁盘空间",
+                     "读不到 /etc/hysteria 与安装目录所在分区（df 失败：%s）" % "、".join(
+                         "%s=%s" % (k, v.get("error")) for k, v in ev["paths"].items()),
+                     ev, look("手工看：df -h /etc/hysteria %s" % install, "FEATURES.zh.md §3.28"),
+                     why="证书续期、ECH 密钥、日志都要落盘；分区满了会写失败并让节点起不来。",
+                     docs="FEATURES.zh.md §3.28")
+    why = "证书续期、ECH 密钥、日志都要落盘；分区满了会写失败并让节点起不来。"
+    if free_mb < 200:
+        return check("disk.space", "warn", "磁盘空间",
+                     "剩余空间不足 200MB（最紧的分区只剩 %dMB）" % free_mb, ev,
+                     cmd("journalctl --vacuum-size=200M",
+                         "清掉多余的系统日志（可直接复制执行）",
+                         "只删旧 journal 日志，不动 /etc/hysteria；执行前先 journalctl --disk-usage 看占用"),
+                     why=why, docs="FEATURES.zh.md §3.28")
+    return check("disk.space", "ok", "磁盘空间",
+                 "最紧的分区剩余 %dMB（阈值 200MB）" % free_mb, ev, {"kind": "none"},
+                 why=why, docs="FEATURES.zh.md §3.28")
+
+
+checks.append(ck_disk())
+
+
+# ================================================================ 14) kctl.version
+def ck_versions():
+    core = HYST_VER
+    panel = PANEL_VER
+    self_sha = sha(self_path)
+    inst_kctl = os.path.join(install, "kctl.sh")
+    inst_sha = sha(inst_kctl) if os.path.isfile(inst_kctl) else ""
+    ev = {"core": core or None, "panel": panel or None, "panel_file": PANEL_FILE or None,
+          "kctl": REV, "self": self_path, "self_sha256": self_sha[:12] if self_sha else None,
+          "install_kctl": inst_kctl if os.path.isfile(inst_kctl) else None,
+          "install_kctl_sha256": inst_sha[:12] if inst_sha else None,
+          "versions_match": bool(inst_sha and self_sha and inst_sha == self_sha)}
+    why = ("PCC 调用的是安装目录里的 kctl.sh；它比面板/文档旧时，PCC 会缺能力（按钮变灰或直接不可用），"
+           "而且不同版本的判定口径可能不一样。")
+    docs = "FEATURES.zh.md §3.28"
+    EXPECTED = (
+        "version", "status", "capabilities", "service.status",
+        "server.nodes", "server.certs", "server.firewall", "server.firewall.allow",
+        "server.firewall.deny", "server.ports.free", "server.node.create",
+        "server.node.delete", "server.node.start", "server.node.stop", "server.node.restart",
+        "server.node.export", "server.config.validate", "server.relay.list", "server.relay.probe",
+        "server.relay.apply", "server.relay.mapping.list", "server.relay.mapping.add",
+        "server.relay.mapping.remove", "server.relay.server.show", "server.relay.server.set",
+        "server.auth.users.list", "server.shunt.show", "server.shunt.outbound.add",
+        "server.shunt.rule.add", "server.shunt.rule.delete", "server.shunt.apply",
+        "server.shunt.clear", "server.doctor",
+    )
+    if not os.path.isfile(inst_kctl) and not (os.path.isdir(install) and os.access(install, os.R_OK)):
+        return check("kctl.version", "unknown", "面板 / kctl 版本匹配",
+                     "读不到安装目录 %s（权限/非 root）：判断不了 PCC 调用的 kctl.sh 是哪一份" % install,
+                     ev, look("root 下跑一次体检", docs), why=why, docs=docs)
+    if not os.path.isfile(inst_kctl):
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "安装目录没有 kctl.sh（%s）：PCC 找不到它，会认为 hysteria2 内核不可用" % inst_kctl,
+                     ev,
+                     cmd("bash install.sh", "重跑安装脚本把 kctl.sh 装到安装目录",
+                         "只补装 CLI 适配层/面板文件；不改任何现有节点配置"),
+                     why=why, docs=docs)
+    if inst_sha and self_sha and inst_sha == self_sha:
+        if not panel:
+            return check("kctl.version", "unknown", "面板 / kctl 版本匹配",
+                         "kctl 与安装目录那份一致，但读不到面板 VERSION 文件：无法确认版本匹配",
+                         ev, look("看 %s/VERSION 是否存在" % install, docs), why=why, docs=docs)
+        return check("kctl.version", "ok", "面板 / kctl 版本匹配",
+                     "面板 %s / kctl rev %d / 内核 %s；运行的就是安装目录那份" %
+                     (panel, REV, core or "未知"), ev, {"kind": "none"}, why=why, docs=docs)
+    # 两份不一样：读安装目录那份的 capabilities，列出它缺哪些能力（真正影响 PCC）
+    out, err, rc = run(["bash", inst_kctl, "capabilities", "--json"], timeout=8)
+    inst_caps = js(out, {})
+    if not inst_caps:
+        ev["install_capabilities_error"] = (err or out or "").strip()[:160] or "rc=%s" % rc
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "运行中的 kctl 与安装目录那份不是同一个文件，而且读不出安装目录那份的能力清单"
+                     "（rc=%s）：PCC 可能调到一个旧版本" % rc, ev,
+                     look("对比两份文件：sha256sum %s %s" % (self_path, inst_kctl), docs),
+                     why=why, docs=docs)
+    inst_cmds = ((inst_caps.get("data") or {}).get("commands") or {})
+    missing = [k for k in EXPECTED
+               if not bool(((inst_cmds.get(k) or {}).get("supported")))]
+    ev["install_missing_capabilities"] = missing
+    if missing:
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "安装目录的 kctl.sh 是旧版：缺 %d 项能力（%s%s）。PCC 调用的是安装目录那份，"
+                     "相关按钮会变灰/不可用" % (
+                         len(missing), "、".join(missing[:6]), "…" if len(missing) > 6 else ""),
+                     ev,
+                     cmd("bash install.sh", "重跑安装脚本，把新 kctl.sh 装到安装目录",
+                         "只更新 CLI 适配层/面板文件；不动 /etc/hysteria 里的节点与证书"),
+                     why=why, docs=docs)
+    return check("kctl.version", "ok", "面板 / kctl 版本匹配",
+                 "两份 kctl.sh 内容不同，但安装目录那份的能力清单齐全（没有缺项）", ev,
+                 {"kind": "none"}, why=why, docs=docs)
+
+
+checks.append(ck_versions())
+
+
+# ================================================================ 汇总
+# 每项"为什么重要"与文档章节的兜底表：即使目标节点不存在/读不到，也要给一句人话 + 去哪看，
+# 不能让 unknown 项留空（用户要的是"为什么 + 怎么修"，不是一串 id）。
+CHECK_META = {
+    "service.running": ("节点进程由 systemd 托管；单元没在跑，客户端就一定连不上。",
+                        "FEATURES.zh.md §3.17 多节点"),
+    "port.listening": ("监听端口是客户端拨号的入口；端口没在听，握手 100% 失败。",
+                       "FEATURES.zh.md §3.1 监听端口"),
+    "firewall.first_port": ("云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                            "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"),
+    "firewall.range_hint": ("端口跳跃会让客户端换端口；云安全组不认内核 REDIRECT，只认它自己放行的范围。",
+                            "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"),
+    "cert.mode": ("copy 副本不跟随续期，link 才跟随；续期后不重拷客户端会看到过期证书。",
+                  "FEATURES.zh.md §3.5.1 证书直引 vs 复制"),
+    "cert.readable": ("hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                      "FEATURES.zh.md §3.5 SNI 与证书"),
+    "ech.config": ("ECH 加密 SNI；客户端要拿 configList 才能用，服务端 pem 里没有就等于没发布。",
+                   "FEATURES.zh.md §3.4 ECH"),
+    "obfs": ("obfs 靠 type + password 一起工作；缺一个就握不上手。",
+             "FEATURES.zh.md §3.3 obfs / salamander"),
+    "hop.conflict": ("跳跃靠整段端口；区间被别人占着或与别的节点重叠，等于随机丢包。",
+                     "FEATURES.zh.md §3.2 端口跳跃"),
+    "ipv6.quic": ("多 IPv6 机器上回包源地址可能不一致，QUIC 会握手超时（这是 OS 路由行为）。",
+                  "FEATURES.zh.md §3.1.1 QUIC 源地址问题"),
+    "relay.state": ("中继是「本地端口 → 服务端内网」；映射写了不 apply、或中继客户端没跑，转发就不生效。",
+                    "FEATURES.zh.md §3.15 relay_*"),
+    "auth.users": ("认证是入口的钥匙；没有有效凭据，客户端连上也会被拒。",
+                   "FEATURES.zh.md §3.27 按用户分流"),
+    "disk.space": ("证书续期、ECH 密钥、日志都要落盘；分区满了写失败会让节点起不来。",
+                   "FEATURES.zh.md §3.28 一键体检"),
+    "kctl.version": ("PCC 调用的是安装目录里的 kctl.sh；它比面板/文档旧时 PCC 会缺能力、判定口径也会漂。",
+                     "FEATURES.zh.md §3.28 一键体检"),
+}
+for _c in checks:
+    _wm = CHECK_META.get(_c.get("id")) or ("", "FEATURES.zh.md §3.28 一键体检")
+    if not _c.get("why"):
+        _c["why"] = _wm[0]
+    if not _c.get("docs"):
+        _c["docs"] = _wm[1]
+
+summary = {"ok": 0, "warn": 0, "error": 0, "unknown": 0}
+for c in checks:
+    summary[c["level"]] = summary.get(c["level"], 0) + 1
+
+# 每个节点一盏健康灯（PCC 的节点行直接用它，避免两处口径不一致）：
+#   error = 有 error 级检查项（服务/端口/证书/首端口）；warn = 只有 warn；ok = 都没问题
+#   注意：这盏灯只反映**服务侧可读的事实**，不是"体检全过"。
+node_health = []
+for n in nodes:
+    nm = str(n.get("name"))
+    level = "ok"
+    reasons = []
+    if not n.get("active"):
+        level = "error"
+        reasons.append("service.not_running")
+    nfw = n.get("firewall") or {}
+    if nfw.get("first_port_open") is False and str(nfw.get("backend") or "") not in ("", "none"):
+        level = "error"
+        reasons.append("firewall.first_port")
+    if str(n.get("cert_mode")) == "missing" or n.get("cert_source_missing"):
+        level = "error"
+        reasons.append("cert.missing")
+    if n.get("cert_stale") is True or n.get("cert_readable_by_service") is False \
+            or n.get("cert_key_readable_by_service") is False:
+        if level != "error":
+            level = "warn"
+        reasons.append("cert.stale_or_unreadable")
+    if (n.get("ech") or {}).get("enabled") and (n.get("ech") or {}).get("parse_ok") is False:
+        if level != "error":
+            level = "warn"
+        reasons.append("ech.parse")
+    node_health.append({"name": nm, "level": level, "unit": str(n.get("unit") or ""),
+                        "active": bool(n.get("active")), "state": str(n.get("state") or ""),
+                        "enabled": str(n.get("enabled") or ""), "reasons": reasons})
+
+print(json.dumps({
+    "role": "server",
+    "version": {"core": HYST_VER or "unknown", "panel": PANEL_VER or "unknown",
+                "kctl": REV},
+    "scope": {"mode": scope_mode, "node": target_name, "nodes": names,
+              "other_nodes": others, "note": scope_note},
+    "summary": summary,
+    "checks": checks,
+    "nodes": node_health,
+    "timing": {"read_only": True, "network": False,
+               "note": "每项子进程都带 timeout（systemctl/ss/openssl/写盘检查）；一次调用读全，PCC 只发一次请求"},
+}, ensure_ascii=False))
+PY
+)" "ok"
 }
 
 # ------------------------------------------------------------------ node export (只读)
@@ -4752,6 +5924,7 @@ _kctl_server() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
     nodes)  _kctl_cmd_server_nodes ;;
+    doctor) _kctl_cmd_server_doctor "$@" ;;
     certs)  _kctl_cmd_server_certs ;;
     auth)   # 只读: 节点 auth.userpass 的用户名 (server auth users list)
       local aop="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -4850,8 +6023,8 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {doctor|nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (doctor|nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
   esac
 }
 
@@ -4864,6 +6037,8 @@ main() {
   # ---- 全部状态收敛为本函数的 local（bash 动态作用域，子函数可见）----
   #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
   local _KCTL_SCHEMA=1
+  # 能力修订号（capabilities 里最大的 since）：doctor = 11。PCC 用它判断"这份 kctl 有多新"。
+  local _KCTL_REV=11
   local _KCTL_PROJECT="hysteria2"
   local JSON=0
   local _KCTL_SCRIPT_DIR
@@ -4921,6 +6096,7 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      echo "      kctl.sh server doctor [--name N] [--json]   # 一键体检: 一次读全 14 项 (只读, 不修)" >&2
       echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
       echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
       echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2

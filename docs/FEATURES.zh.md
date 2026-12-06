@@ -708,6 +708,7 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
   | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`、`ech{...config_list...}`、**`hop{enabled,range,first_port,range_length}`**（从 `listen` 的"起-止"解析）、`ipv6{...quic_risk...}` 与 🆕 **`firewall{first_port_open,hop_range_open,backend,auto_rules[]}`**（与 `server firewall` 同一份探测实现） |
+  | `kctl.sh server doctor [--name N] [--json]` | 读 | **否** | 🆕 **一键体检**：一次调用读全 14 项（服务/端口/防火墙/证书/ECH/obfs/跳跃冲突/IPv6/中继/认证/磁盘/kctl 版本），每项 `level`(ok\|warn\|error\|unknown)+`detail`+`evidence`+`why`+`fix{}`；读不到就 `unknown`+原因，**不填默认值假装正常**；PCC「体检」按钮只发这一次请求 |
   | `kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp\|tcp\|both]` | 读 | **否** | 🆕 连续空闲端口探测（复用面板 `pick_free_hop_range`，唯一实现）：`data{range,start,end,count,scanned_ms,skipped[],methods[],proto,base}`；找不到→`CONFLICT`/5；`--count 0/101`→2。给 PCC「填个数自动挑」/「自动挑一个端口」用 |
   | `kctl.sh server firewall [--json]` | 读 | 否 | 防火墙探测：`backend`(ufw/nftables/iptables/none/multiple)、`installed`/`active`/`units`/`signals`、`ports_open[]`、每节点 `first_port_open`/`hop_range_open`、🆕 `auto_rules[]`（`pcc-auto-<port>` 标记的规则）、`notes[]`；认 `nftables-ufw-panel.service` |
   | `kctl.sh server firewall allow --port P [--proto udp\|tcp\|both] [--comment X]` | **写** | **是** | 🆕 **唯一会改主机防火墙的命令**：ufw → `ufw allow <port>/<proto> comment pcc-auto-<port>`；nftables → 只动**独立表** `inet pcc_auto`；iptables → `-I INPUT` 带 `-m comment`；`multiple` → 每个生效后端各做一次并逐后端报告；`none` → `NO_FIREWALL`/7。只收**单个端口**（区间 → 2 并提示只传首端口）；幂等；写完**必须复查**（复查不到 `NOT_VERIFIED`/5）；改前快照到 `/tmp/pcc-fw-backup/<UTC>-allow<port>/` |
@@ -958,6 +959,45 @@ kctl.sh server relay server set --addr <host:port> [--auth <pwd>] [--sni <s>] \
   三家客户端都能真正用 ECH，但字段不同：hysteria / sing-box 用 `tls.ech`（sing-box 必须是 **ECH CONFIGS PEM**，
   给 base64 会 FATAL），mihomo 用 `ech-opts: {enable, config}`，xray 用 `tlsSettings.echConfigList`。
 
+### 3.28 一键体检：`kctl server doctor`（✅ 只读聚合，本次新增）
+
+> 用户原话："PCC 面板界面很简单、清晰度足够高，操作自由度也很高，但要有**很高的防呆**，而且要**足够简洁**。"
+> 落在内核侧就是这一条命令：**一次调用读全 14 项**，每项都告诉 PCC「什么状态 / 为什么 / 怎么修 / 为什么这项重要」，
+> 这样 PCC 的「体检」按钮只需要一次往返，不用在多个 Tab 之间来回查。
+
+- **一句话**：`kctl.sh server doctor --json [--name N]` → 一行 JSON，`data.checks[]` 固定 14 项，
+  每项 `{id, level: ok|warn|error|unknown, title, detail, evidence{}, fix{}, why, docs}`；
+  `data.summary` 是四项计数，`data.nodes[]` 给 PCC 节点行的健康灯（与体检同一套 level）。
+- **三条硬约束**（防呆的底座）：
+  1. **不猜测**：读不到就 `unknown` + `detail` 里一句"为什么读不到"（例：非 root 时 ufw 读不到、没有 `setpriv` 无法试读证书），
+     **绝不填默认值假装正常**；
+  2. **可操作但不自动修**：非 ok 项给 `fix{kind:"action"|"command"|"none", action, params, command}`；
+     `action` 是 PCC 可以派发的**既有写命令**（`server.node.start|restart`、`server.firewall.allow`、`server.relay.apply`），
+     PCC 要二次确认 + 影响预览后才执行；`command` 是可直接复制的命令；**kctl 自己绝不执行修复**；
+     `level=unknown` 的项**一律 `kind:"none"` + `look_at`**（"先去这里看"），不给修复按钮；
+  3. **读不到 ≠ 正常**：能力缺失（旧 kctl / 非 root / 没有 ss）显式标 `unknown`，不会显示成绿。
+- **14 项判定依据（读什么 / 什么情况算 warn·error）**：
+
+  | # | `id` | 读什么（真读） | ok | warn | error | unknown |
+  |---|---|---|---|---|---|---|
+  | 1 | `service.running` | `systemctl is-active/is-enabled/show -p MainPID,ActiveEnterTimestamp` 该节点单元（`default` → `hysteria-server.service`；命名节点 → `hysteria-server@<名>.service`） | active | inactive 但 `enabled`（开机自启） | inactive 且未 enabled；`failed` | `systemctl` 不可用/无 systemd |
+  | 2 | `port.listening` | 节点 yaml 的 `listen`（跳跃取首端口）+ `ss -lnu` | 首端口在 UDP 监听 | — | 服务 active 但首端口没在听（或只有 TCP 在听） | `ss` 读不到 / `listen` 里没有端口 / **服务本来没跑**（先修第 1 项，避免误报） |
+  | 3 | `firewall.first_port` | `server firewall` 同一份探测（`backend`/`first_port_open`/`backends_active`/`notes`，含 `multiple` 与 nft 事实） | `first_port_open=true` | 本机没有任何生效的主机防火墙（`backend=none`，可达性取决于云安全组） | `first_port_open=false` | 没有后端判定 / 非 root 读不到 |
+  | 4 | `firewall.range_hint` | 同上 `hop_range_open` + 跳跃区间 | 单端口；或区间已整段放行 | 开了跳跃但区间没整段放行（**宿主只需首端口**；真正要整段的是**云安全组**） | — | 没有 `hop_range_open` 判定 |
+  | 5 | `cert.mode`（含 `cert.stale`） | 节点证书路径 + `server certs` 的 `mode`/`source`/`stale`/`source_missing` | `link`（续期跟随）/ `selfsigned` / `copy` 且与源一致 | `copy` 且 `stale=true`（源续期过、副本还是旧的） | 证书源路径不存在（`source_missing`）/ `mode=missing` | 没有 `cert` 字段（acme/自签）/ 认不出模式 |
+  | 6 | `cert.readable` | 以服务用户试读证书与私钥（`setpriv`/`runuser`，与 `server certs` 同一实现） | 两者都可读 | — | 证书或私钥读不到 | 无法试读（缺 `setpriv`/`runuser`，或没有 hysteria 用户）/ 没有 `cert` 字段 |
+  | 7 | `ech.config` | `ech.keyPath` 文件是否存在 + pem 里的 `ECH CONFIGS` 块 + `parse_ok`/`public_name` | 未开 ECH；或 configList 解析成功 | 密钥文件不存在 / 取不到 CONFIGS 块 / 解析失败 | — | — |
+  | 8 | `obfs` | 节点 yaml `obfs.type` / `password_set`（只回布尔，绝不回显口令） | 未开；或 `type` + 密码都在 | 有 `obfs` 段但没有 `type` | 开了但没设密码 | — |
+  | 9 | `hop.conflict` | 本节点区间 × 其它节点区间 × `ss -lnu`/`ss -lnt` 落在区间内的监听端口 | 单端口；或区间内无冲突 | 区间内有 TCP 监听（HY2 走 UDP，不算冲突，只提醒） | 与其它节点区间重叠 / 区间内有别的进程在收 UDP | `ss` 读不到（此时只能确认"不与其它节点重叠"） |
+  | 10 | `ipv6.quic` | `server nodes` 的 `ipv6{quic_risk,globals,kernel_src_v6,oob_src_preserved}`（`os_src_mismatch_mitigated` 口径） | `quic_risk=ok` | `os_src_mismatch_mitigated` / `src_mismatch` / `no_v6_route`（**黄标不是红标**：hysteria 的 OOB 已缓解） | — | 读不到 `quic_risk` |
+  | 11 | `relay.state` | `relay list` 的映射数/`pending_apply`/`hysteria-relayclient.service` 单元文件与 active/`relay-server.conf` 的 addr+auth | 没有映射；或映射都已应用且中继客户端 active | 有映射还没 apply（`pending_apply`） | 有映射但没有单元文件 / 单元不是 active / `relay-server.conf` 缺 addr 或 auth | — |
+  | 12 | `auth.users` | 节点 yaml 的 `auth.type` / `auth.user_count` / 用户名清单（不含口令） | `userpass` 且 ≥1 用户；`password` 且已设口令；`external` | `userpass` 但 0 用户（谁都连不上）；`password` 但没读到口令 | — | 认不出认证方式 |
+  | 13 | `disk.space` | `shutil.disk_usage`（`/etc/hysteria` 与安装目录所在分区）取最紧的一块 | ≥200MB | <200MB | — | 两个路径都读不到 |
+  | 14 | `kctl.version` | 运行中的 kctl 路径/sha256 × 安装目录 `kctl.sh` × 面板 `VERSION` × 安装目录那份的 `capabilities` | 与安装目录同一份（且读得到面板版本） | 安装目录那份是旧版（**列出缺哪些能力**）/ 安装目录没有 kctl.sh | — | 两份一致但读不到面板 VERSION |
+- **耗时**：本机实测 ~2–3 秒（6 个节点）。所有子进程都带 `timeout`（`systemctl` 4s、`ss` 6s、`openssl` 5s），**不做任何网络请求**，不写任何文件，非 root 可跑。
+- **为什么 `fix` 里有 `params`**：PCC 要能直接派发（`server.node.restart --name N` / `server.firewall.allow --port P --proto udp`），
+  又不能让内核"顺手"修 —— 修不修是用户在 PCC 上按了确认之后的事。
+
 ## 4. 明确不存在的功能（别找了）
 
 下面这些**经常被误以为有**，但代码里确实没有（写了"不存在"就是不存在，不是"没做好"）：
@@ -1098,6 +1138,7 @@ kctl status
 kctl capabilities
 kctl service status
 kctl server nodes
+kctl server doctor
 kctl server certs
 kctl server node create
 kctl server node delete
@@ -1138,6 +1179,7 @@ VERIFY -->
 | **中转**：本地端口 → 服务器内网 | `2 → 9 → 5 → 2 → 6`（或 PCC「中继与分流」三段向导） | `server relay mapping add` → `server relay apply`（看：`relay list` / `relay mapping list`） |
 | **分流**：某网站走指定代理 / 禁 CN IP | `1 → 5 → 2/3/4` | `server shunt show`（看） |
 | **按用户分流**：同一节点不同用户不同出口（内核 ≥2.14.0） | `1 → 5 → 7` | `server shunt rule add --match user` + `server auth users list`（见 §3.27） |
+| **体检**：这台机器哪里不对、为什么、怎么修 | —（PCC 顶部「体检」按钮） | `server doctor [--name N]`（只读聚合 14 项） |
 | **防火墙**：放行/撤销端口、找空闲端口 | `1 → 6`（防火墙与端口） | `server firewall allow\|deny` / `server ports free` |
 | **证书清单**（copy/link、是否落后、被谁引用） | `1 → 1 → 8` | `server certs` |
 | **导出某个节点的客户端配置**（四类格式 + 分享链接） | `1 → 1 → 9` | `server node export` |

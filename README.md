@@ -47,6 +47,11 @@ bash kctl.sh server nodes --json
 # 证书清单（只读；copy/link、源路径、副本是否已落后于源、hysteria 用户是否可读）
 bash kctl.sh server certs --json
 
+# 一键体检（只读聚合；一次读全 14 项：服务/端口/防火墙/证书/ECH/obfs/跳跃冲突/IPv6/中继/认证/磁盘/kctl 版本）
+# 每项给 level(ok|warn|error|unknown) + detail + evidence + why + fix{kind:action|command|none}
+# 读不到就 unknown + 原因（绝不填默认值假装正常）；unknown 不给修复入口；kctl 绝不自动修
+bash kctl.sh server doctor [--name N] --json
+
 # 防火墙探测（只读；backend/installed/active/units/signals/ports_open/每节点 hop_range_open/auto_rules）
 # 认 ufw、nftables、iptables 三套；也认自定义单元 nftables-ufw-panel.service（RemainAfterExit → active(exited) 算已加载）
 bash kctl.sh server firewall --json
