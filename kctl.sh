@@ -3575,8 +3575,13 @@ for n in nodes:
     level = "ok"
     reasons = []
     if not n.get("active"):
-        level = "error"
-        reasons.append("service.not_running")
+        # 与 service.running 同一口径：停着但 enabled（开机自启）是黄标，不是红标
+        if str(n.get("enabled") or "") in ("enabled", "enabled-runtime"):
+            level = "warn"
+            reasons.append("service.stopped_but_enabled")
+        else:
+            level = "error"
+            reasons.append("service.not_running")
     nfw = n.get("firewall") or {}
     if nfw.get("first_port_open") is False and str(nfw.get("backend") or "") not in ("", "none"):
         level = "error"
