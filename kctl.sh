@@ -2449,19 +2449,32 @@ PY
 #   * ECH 闸门：节点开了 ECH 时，只有**能把 tls.ech 带走**的客户端才给配置。
 #     实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7，真机差分测试见
 #     docs/ECH-GATE.md）：三家都支持；xray **没有 hysteria2 出站**，恒 supported:false。
-_kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址（不含端口）
-  local install="$1" name="$2" h=""
-  # 1) 面板导出过的 share.txt/client.yaml 里的地址最可信（它知道本机对外该用哪个 v6）
-  local f
+_kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址（**不含端口**）
+  local install="$1" name="$2" f raw="" h=""
+  # 1) 面板导出过的 share.txt / client.yaml 里的地址最可信（它知道本机对外该用哪个 v6）
   for f in "$install/nodes/$name/share.txt" "$install/nodes/$name/client.yaml"; do
     [[ -f "$f" ]] || continue
-    h="$(sed -n 's/^hysteria2:\/\/[^@]*@\[\([0-9a-fA-F:]*\)\].*/\1/p' "$f" 2>/dev/null | head -1)"
-    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
-    h="$(sed -n 's/^server: *\([0-9a-fA-F:.]\+\).*/\1/p' "$f" 2>/dev/null | head -1)"
-    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+    # 链接形态：hysteria2://<auth>@<host[:port]>?...#tag → 取 @ 与 ?/# 之间
+    raw="$(sed -n 's|^hysteria2://[^@]*@\([^/?#]*\).*|\1|p' "$f" 2>/dev/null | head -1)"
+    [[ -n "$raw" ]] && break
+    # 客户端 yaml 形态：server: <host>:<port|起-止>
+    raw="$(sed -n 's/^server: *\(.*\)$/\1/p' "$f" 2>/dev/null | head -1 | tr -d '"'"'"' ')"
+    [[ -n "$raw" ]] && break
   done
+  if [[ -n "$raw" ]]; then
+    # 去端口（bracket-aware：裸 v6 有多个冒号，不能按第一个冒号切）
+    case "$raw" in
+      \[*\]:*) h="${raw%%]*}"; h="${h#[}" ;;   # [v6]:port / [v6]:起-止
+      \[*\])   h="${raw#[}"; h="${h%]}" ;;      # [v6]
+      *:*:*)     h="$raw" ;;                     # 裸 v6（例如 2001:db8::1）
+      *:*)       h="${raw%%:*}" ;;               # host:port
+      *)         h="$raw" ;;
+    esac
+    h="${h%.}"                       # 去掉 FQDN 末尾的点
+    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  fi
   # 2) 内核实际选中的出口源地址（不联网、不查外网 API）
-  h="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1)"
+  h="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
   [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
   # 3) 兜底 hostname -I 第一个非回环地址
   h="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^$' | head -1)"
