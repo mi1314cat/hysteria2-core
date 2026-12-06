@@ -385,12 +385,387 @@ scan_certs() {
     fi
 }
 
+# =========================================================
+# 证书安装核心 (copy 副本 / link 符号链接) —— 唯一实现
+#   面板交互流程 (ask_cert / node_add) 与 kctl 机器入口 (node_add_noninteractive)
+#   都调用这里；不再各自写一份 cp/chown，避免"一处修好一处还坏"。
+#   目标: 证书/私钥装到 $HY2_ETC 后，服务用户 (hysteria) 必须可读；
+#         失败时给出可操作原因 (哪一步 / 哪个用户 / 缺什么权限)。
+#   ★ 安全底线: 不把私钥放宽成"所有人可读"，只做 0644(证书)/0640(私钥) + 属组 hysteria，
+#     或 setfacl u:hysteria:r--；任何一步做不到就如实拒绝，不静默降级。
+# =========================================================
+HY2_SERVICE_USER="${HY2_SERVICE_USER:-hysteria}"   # 伪根回归测试可覆盖；生产恒为 hysteria
+CERT_INSTALL_NAME="default"                        # 调用方设置: 证书元数据按节点名存
+
+hy2_svc_user_exists() { id -u "$HY2_SERVICE_USER" >/dev/null 2>&1; }
+
+# 服务用户的主组名 (chown root:<组> 用; 有的系统没有同名组, 如 nobody→nogroup)
+hy2_svc_group() {
+    local g
+    g=$(id -gn "$HY2_SERVICE_USER" 2>/dev/null) && [[ -n "$g" ]] && { printf '%s' "$g"; return 0; }
+    printf '%s' "$HY2_SERVICE_USER"
+}
+
+hy2_can_read_as_svc() {  # $1=文件 → 0 可读 / 1 不可读 / 2 无法判定(服务用户或工具缺失)
+    local f="$1" uid gid
+    [[ -n "$f" && -e "$f" ]] || return 1
+    hy2_svc_user_exists || return 2
+    uid=$(id -u "$HY2_SERVICE_USER" 2>/dev/null) || return 2
+    gid=$(id -g "$HY2_SERVICE_USER" 2>/dev/null) || return 2
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups test -r "$f" 2>/dev/null && return 0 || return 1
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$HY2_SERVICE_USER" -- test -r "$f" >/dev/null 2>&1 && return 0 || return 1
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo -n -u "$HY2_SERVICE_USER" test -r "$f" >/dev/null 2>&1 && return 0 || return 1
+    fi
+    return 2
+}
+
+hy2_stat_brief() {  # $1=路径 → 一行权限摘要 (错误信息里带上，用户能自己核对)
+    stat -c 'mode=%a owner=%U:%G type=%F' "$1" 2>/dev/null || printf 'stat 失败: %s' "$1"
+}
+
+hy2_mount_of() {  # $1=路径 → 所在挂载点 + 只读标记 (EROFS 定位用)
+    awk -v d="$1" '
+        { mp=$5; ro=($6 ~ /^ro,/ || $6 == "ro"); sub(/\\040/," ",mp);
+          if (index(d, mp) == 1 && length(mp) > length(best)) { best=mp; r=ro } }
+        END { if (best != "") printf "%s%s", best, (r ? " (ro 只读挂载)" : "") }' /proc/self/mountinfo 2>/dev/null
+}
+
+# 纯函数: 把"写目标失败"的原始错误翻译成可操作原因 (单测见 /tmp 证据; 只做文本映射, 不碰文件)
+hy2_explain_write_error() {  # $1=目录 $2=原始错误文本 → stdout 输出人话原因
+    local d="$1" raw="${2:-}" why out
+    why="$(printf '%s' "$raw" | tail -1 | sed -E 's/^(bash|sh|cp|ln|chown|chmod): ([^:]*): //; s/^(bash|sh|cp|ln|chown|chmod): //')"
+    why="${why:-未知错误(无 stderr)}"
+    out="目录不可写: $d（$why）"
+    if printf '%s' "$raw" | grep -qiE "read-only file system|只读文件系统|EROFS"; then
+        out+="；该目录所在挂载点: $(hy2_mount_of "$d")。"
+        out+="常见根因: 调用方进程的 /etc 被只读保护（systemd ProtectSystem=full|strict，或容器 ro 挂载），"
+        out+="例如 PCC 的 pcc-server.service。处理: 在该服务单元加 ReadWritePaths=$d 后 "
+        out+="systemctl daemon-reload && systemctl restart <单元名>；或改用 root SSH 会话执行面板/kctl。"
+    elif printf '%s' "$raw" | grep -qiE "permission denied|权限不够|operation not permitted"; then
+        out+="；当前身份 uid=$(id -u)($(id -un 2>/dev/null))，需要 $d 的写权限"
+        out+="（以 root 执行仍报这个说明是挂载只读/ACL 限制，不是普通权限）"
+    elif printf '%s' "$raw" | grep -qiE "no space left|空间不足"; then
+        out+="；磁盘/inode 已满，先 df -h / df -i 清理"
+    elif printf '%s' "$raw" | grep -qiE "not a directory|no such file"; then
+        out+="；路径上级不存在或不是目录，先确认 $d 存在且是目录"
+    fi
+    printf '%s' "$out"
+}
+
+# 目标目录可写性预检: 先探针再动手，避免"cp 到一半才失败"。
+hy2_dir_writable() {  # $1=目录 → 0 可写 / 1 不可写(原因写 HY2_WRITE_WHY)
+    local d="$1" f out
+    HY2_WRITE_WHY=""
+    if [[ ! -d "$d" ]]; then
+        HY2_WRITE_WHY="目标目录不存在: $d（先装内核或用面板建一次节点，会创建 $HY2_ETC）"
+        return 1
+    fi
+    f="${d}/.hy2-wprobe.$$.$RANDOM"
+    if out=$( { : > "$f"; } 2>&1 ); then rm -f "$f" 2>/dev/null; return 0; fi
+    HY2_WRITE_WHY="$(hy2_explain_write_error "$d" "$out")"
+    return 1
+}
+
+# 服务用户能否进入某个目录 (属组匹配 或 other 有 x 位)
+hy2_svc_can_traverse() {  # $1=目录 → 0 可进入 / 1 不可
+    local d="$1" mode gid
+    mode=$(stat -c '%a' "$d" 2>/dev/null) || return 0
+    [[ "$mode" =~ ^[0-7]+$ ]] || return 0
+    if (( (8#$mode & 8#001) != 0 )); then return 0; fi
+    gid=$(stat -c '%g' "$d" 2>/dev/null) || return 1
+    id -G "$HY2_SERVICE_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$gid" || return 1
+    (( (8#$mode & 8#010) != 0 ))
+}
+
+# 找第一个"服务用户进不去"的父目录 (报错用; 没有则空)
+hy2_path_blocker() {  # $1=文件 → stdout 输出阻断目录
+    local p; p="$(dirname "$1" 2>/dev/null)"
+    while [[ -n "$p" && "$p" != "/" ]]; do
+        if ! hy2_svc_can_traverse "$p"; then printf '%s' "$p"; return 0; fi
+        p="$(dirname "$p")"
+    done
+    return 1
+}
+
+# 给服务用户加读权限 (优先 ACL, 退路属组)。成功动作写进 HY2_PERM_ACTIONS。
+hy2_grant_svc_read() {  # $1=文件 → 0 已可读 / 1 失败 / 2 无法判定
+    local f="$1" u="$HY2_SERVICE_USER" rc=0
+    hy2_can_read_as_svc "$f"; rc=$?
+    (( rc == 0 )) && return 0
+    (( rc == 2 )) && return 2
+    if command -v setfacl >/dev/null 2>&1; then
+        if setfacl -m "u:${u}:r--" "$f" 2>/dev/null && hy2_can_read_as_svc "$f"; then
+            HY2_PERM_ACTIONS+="setfacl -m u:${u}:r-- $f; "
+            return 0
+        fi
+    fi
+    # 退路: 属组换成服务用户的主组并 g+r (对私钥的暴露面等价于 ACL u:用户:r--)
+    local g; g="$(hy2_svc_group)"
+    if [[ -n "$g" ]] && chgrp "$g" "$f" 2>/dev/null && chmod g+r "$f" 2>/dev/null && hy2_can_read_as_svc "$f"; then
+        HY2_PERM_ACTIONS+="chgrp ${g} $f; chmod g+r $f; "
+        return 0
+    fi
+    return 1
+}
+
+# 续期目录默认 ACL: 让续期生成的新文件也带服务用户读权限 (尽力而为，失败只警告)
+hy2_grant_dir_default_acl() {  # $1=目录 → 0 已设置/已存在 / 1 不需要或失败
+    local d="$1" u="$HY2_SERVICE_USER"
+    [[ -d "$d" ]] || return 1
+    command -v setfacl >/dev/null 2>&1 || return 1
+    getfacl -p "$d" 2>/dev/null | grep -q "^default:user:${u}:" && return 0
+    setfacl -d -m "u:${u}:r--" "$d" 2>/dev/null || return 1
+    HY2_PERM_ACTIONS+="setfacl -d -m u:${u}:r-- $d (续期新文件继承读权限); "
+    return 0
+}
+
+# 续期管理型目录: 这些目录里的证书由 ACME/面板自动续期，默认直引(link)而不是复制
+hy2_cert_renewal_dir() {  # $1=路径 → 0 = 续期目录
+    case "$1" in
+        /home/web/certs/*|/root/.acme.sh/*|/etc/letsencrypt/live/*|/etc/letsencrypt/archive/*|\
+        /var/lib/caddy/*|/root/.local/share/caddy/*|/etc/caddy/certs/*|/etc/nginx/ssl/acme/*|\
+        */acme.sh/*|*/letsencrypt/live/*|*/certs/*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+cert_mode_guess() {  # $1=证书路径 → auto 模式的默认值 (link|copy)
+    if hy2_cert_renewal_dir "$1"; then printf 'link'; else printf 'copy'; fi
+}
+
+_cert_abs() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+
+cert_meta_dir() { printf '%s/certmeta' "$INSTALL_DIR"; }
+
+# 证书元数据 (kctl server nodes / server certs 用它判断 copy|link、源路径、副本是否落后)
+cert_meta_write() {  # $1=节点名 $2=mode $3=证书源 $4=私钥源 $5=证书目标 $6=私钥目标 $7=域名
+    local d; d="$(cert_meta_dir)"
+    mkdir -p "$d" 2>/dev/null || return 0
+    python3 - "$d/$1.json" "$@" <<'PY' 2>/dev/null || true
+import datetime, hashlib, json, os, sys
+path, name, mode, crt_src, key_src, crt_dst, key_dst, domain = sys.argv[1:9]
+def sha(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+doc = {
+    "name": name, "mode": mode, "domain": domain,
+    "cert_source": crt_src, "key_source": key_src,
+    "cert_path": crt_dst, "key_path": key_dst,
+    "cert_sha256": sha(crt_dst), "key_sha256": sha(key_dst),
+    "source_cert_sha256": sha(crt_src), "source_key_sha256": sha(key_src),
+    "installed_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(doc, f, ensure_ascii=False, indent=2)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+    return 0
+}
+
+# cert_install_core <copy|link|auto> <节点名> <证书> <私钥> <域名>
+#   0 = 安装完成 (CERT_PATH / KEY_PATH / CERT_MODE 就绪, CERT_INSTALL_NOTE 为人话说明)
+#   1 = 失败 (CERT_INSTALL_STEP=失败步骤, CERT_INSTALL_ERR=可操作原因)
+#   2 = 参数/源文件问题
+#   只改 $HY2_ETC 里新建的副本；link 模式在源文件上仅加"服务用户可读"(ACL/属组)。
+cert_install_core() {
+    local mode="$1" name="$2" crt="$3" key="$4" domain="$5"
+    local crt_src key_src crt_dst key_dst uid_txt rc out f
+    CERT_PATH=""; KEY_PATH=""; CERT_MODE=""; CERT_INSTALL_ERR=""; CERT_INSTALL_STEP=""
+    CERT_INSTALL_NOTE=""; CERT_INSTALL_WARN=""; HY2_PERM_ACTIONS=""
+    uid_txt="uid=$(id -u)($(id -un 2>/dev/null))"
+
+    [[ -n "$mode" ]] || mode="auto"
+    case "$mode" in copy|link|auto) ;; *) CERT_INSTALL_STEP="参数"; CERT_INSTALL_ERR="证书安装模式非法: '$mode' (只允许 copy|link|auto)"; return 2 ;; esac
+    CERT_INSTALL_NAME="${name:-default}"
+
+    if [[ -z "$crt" || -z "$key" ]]; then
+        CERT_INSTALL_STEP="参数"; CERT_INSTALL_ERR="缺少证书或私钥路径 (cert='$crt' key='$key')"; return 2
+    fi
+    [[ -e "$crt" ]] || { CERT_INSTALL_STEP="源文件"; CERT_INSTALL_ERR="证书不存在: $crt"; return 2; }
+    [[ -e "$key" ]] || { CERT_INSTALL_STEP="源文件"; CERT_INSTALL_ERR="私钥不存在: $key"; return 2; }
+    if [[ ! -r "$crt" ]]; then
+        CERT_INSTALL_STEP="读源文件"
+        CERT_INSTALL_ERR="读不到证书源文件: $crt ($(hy2_stat_brief "$crt")); 当前身份 $uid_txt; 需要让执行用户先可读 (chmod a+r 或 chown 给执行用户)"
+        return 1
+    fi
+    if [[ ! -r "$key" ]]; then
+        CERT_INSTALL_STEP="读源文件"
+        CERT_INSTALL_ERR="读不到私钥源文件: $key ($(hy2_stat_brief "$key")); 当前身份 $uid_txt; 需要让执行用户先可读"
+        return 1
+    fi
+
+    crt_src="$(_cert_abs "$crt")"; key_src="$(_cert_abs "$key")"
+    [[ -n "$domain" ]] || domain="$(extract_cert_domain "$crt_src")"
+    [[ -n "$domain" ]] || domain="$(basename "$crt_src" | sed -E 's/\.(crt|pem|cer)$//')"
+    crt_dst="${HY2_ETC}/cert-${domain}.crt"
+    key_dst="${HY2_ETC}/key-${domain}.key"
+
+    local auto_note=""
+    if [[ "$mode" == "auto" ]]; then
+        mode="$(cert_mode_guess "$crt_src")"
+        auto_note="未指定证书模式，按源路径自动选择 mode=$mode"
+    fi
+    CERT_MODE="$mode"
+
+    if ! hy2_dir_writable "$HY2_ETC"; then
+        CERT_INSTALL_STEP="写目标目录"
+        CERT_INSTALL_ERR="证书安装失败[$mode]：$HY2_WRITE_WHY"
+        return 1
+    fi
+
+    if [[ "$mode" == "link" ]]; then
+        # ---- 直引: 先排除"路径进不去"，再解决可读，最后建链接（绝不先建断链）----
+        local blk0=""; blk0="$(hy2_path_blocker "$crt_src" 2>/dev/null)"
+        if [[ -z "$blk0" ]]; then blk0="$(hy2_path_blocker "$key_src" 2>/dev/null)"; fi
+        if [[ -n "$blk0" ]]; then
+            CERT_INSTALL_STEP="授权源文件"
+            CERT_INSTALL_ERR="直引(link)失败：目录 $blk0 ($(hy2_stat_brief "$blk0")) 对 ${HY2_SERVICE_USER} 缺 x 位，进不去源文件所在目录。"
+            CERT_INSTALL_ERR+="修正: chmod o+x $blk0，或 chgrp $(hy2_svc_group) $blk0 && chmod g+x $blk0。"
+            CERT_INSTALL_ERR+="未改动任何源文件权限，也未降级为复制；确需复制请显式 --cert-mode copy。"
+            return 1
+        fi
+        for f in "$crt_src" "$key_src"; do
+            hy2_can_read_as_svc "$f" && continue
+            if ! hy2_grant_svc_read "$f"; then
+                CERT_INSTALL_STEP="授权源文件"
+                local blk; blk="$(hy2_path_blocker "$f" 2>/dev/null)"
+                CERT_INSTALL_ERR="直引(link)失败：${HY2_SERVICE_USER} 用户读不到源文件 $f ($(hy2_stat_brief "$f"))。"
+                if [[ -n "$blk" ]]; then
+                    CERT_INSTALL_ERR+="路径遍历被阻断: 目录 $blk ($(hy2_stat_brief "$blk")) 对 ${HY2_SERVICE_USER} 缺 x 位（进不去子目录）。"
+                    CERT_INSTALL_ERR+="修正: chmod o+x $blk，或 chgrp $(hy2_svc_group) $blk && chmod g+x $blk。"
+                fi
+                CERT_INSTALL_ERR+="需要: setfacl -m u:${HY2_SERVICE_USER}:r-- $f（或 chgrp $(hy2_svc_group) $f && chmod g+r $f）。"
+                CERT_INSTALL_ERR+="已拒绝静默降级为复制（复制不跟随续期，正是你要避免的问题）；确需复制请显式 --cert-mode copy。"
+                return 1
+            fi
+        done
+        # 续期后新文件也带读权限: 给续期目录加默认 ACL (尽力而为)
+        local dflt_note=""
+        if hy2_cert_renewal_dir "$crt_src"; then
+            if hy2_grant_dir_default_acl "$(dirname "$crt_src")"; then
+                dflt_note="已给 $(dirname "$crt_src") 加默认 ACL"
+            else
+                CERT_INSTALL_WARN+="续期目录 $(dirname "$crt_src") 未设置默认 ACL: 续期若生成新文件可能丢 ${HY2_SERVICE_USER} 读权限，届时需重新授权; "
+            fi
+        fi
+        out=$(ln -sfn -- "$crt_src" "$crt_dst" 2>&1); rc=$?
+        if (( rc != 0 )); then
+            CERT_INSTALL_STEP="建符号链接"
+            CERT_INSTALL_ERR="建证书符号链接失败: $crt_dst -> $crt_src (ln rc=$rc: ${out:-无输出})。目标已存在且不是普通文件/链接? 先手工 rm -f $crt_dst 再试"
+            return 1
+        fi
+        out=$(ln -sfn -- "$key_src" "$key_dst" 2>&1); rc=$?
+        if (( rc != 0 )); then
+            rm -f -- "$crt_dst" 2>/dev/null
+            CERT_INSTALL_STEP="建符号链接"
+            CERT_INSTALL_ERR="建私钥符号链接失败: $key_dst -> $key_src (ln rc=$rc: ${out:-无输出})"
+            return 1
+        fi
+        if [[ ! -L "$crt_dst" || ! -L "$key_dst" ]]; then
+            CERT_INSTALL_STEP="建符号链接"
+            CERT_INSTALL_ERR="建链接后目标不是符号链接: $crt_dst ($(hy2_stat_brief "$crt_dst")); 该路径可能被目录占用，先 rm -rf $crt_dst $key_dst 再重试"
+            return 1
+        fi
+        # 链接建立后再核一次最终可读性（防源路径某一级目录缺 x 位）
+        for f in "$crt_dst" "$key_dst"; do
+            if ! hy2_can_read_as_svc "$f"; then
+                CERT_INSTALL_STEP="校验可读性"
+                CERT_INSTALL_ERR="直引(link)已建立但 ${HY2_SERVICE_USER} 仍读不到 $f (源 $(readlink -f "$f" 2>/dev/null); 检查源路径每一级目录的 x 位)"
+                rm -f -- "$crt_dst" "$key_dst" 2>/dev/null
+                return 1
+            fi
+        done
+        CERT_PATH="$crt_dst"; KEY_PATH="$key_dst"
+        CERT_INSTALL_NOTE="${auto_note:+$auto_note；}直引(link): $crt_dst -> $crt_src；源证书续期后链接自动指向新内容（目标路径不变），但 hysteria 只在启动时读证书 → 续期后需重启节点"
+        [[ -n "$HY2_PERM_ACTIONS" ]] && CERT_INSTALL_NOTE+="；已授权: $HY2_PERM_ACTIONS"
+        [[ -n "$dflt_note" ]] && CERT_INSTALL_NOTE+="；$dflt_note"
+        cert_meta_write "$CERT_INSTALL_NAME" link "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
+        return 0
+    fi
+
+    # ---- 复制: 副本进 $HY2_ETC, 属主 root:hysteria, 证书 0644 / 私钥 0640 ----
+    # 目标若是上次 link 模式留下的符号链接, 必须先删链接: 否则 cp 会顺着链接写穿到源文件
+    # (cp 会直接报 "are the same file")。
+    for f in "$crt_dst" "$key_dst"; do
+        if [[ -L "$f" ]]; then
+            out=$(rm -f -- "$f" 2>&1) || true
+            [[ -e "$f" ]] && { CERT_INSTALL_STEP="复制证书"; CERT_INSTALL_ERR="切换 copy 模式时无法删除旧的符号链接 $f"; return 1; }
+        fi
+    done
+    out=$(cp -f -- "$crt_src" "$crt_dst" 2>&1); rc=$?
+    if (( rc != 0 )); then
+        CERT_INSTALL_STEP="复制证书"
+        CERT_INSTALL_ERR="复制证书失败: $crt_src -> $crt_dst (cp rc=$rc: ${out:-无输出}); 当前身份 $uid_txt; 目标目录 $(hy2_stat_brief "$HY2_ETC")"
+        CERT_INSTALL_ERR+="；$(hy2_explain_write_error "$HY2_ETC" "$out")"
+        return 1
+    fi
+    if [[ ! -f "$crt_dst" ]]; then
+        CERT_INSTALL_STEP="复制证书"
+        CERT_INSTALL_ERR="复制后目标不是普通文件: $crt_dst ($(hy2_stat_brief "$crt_dst"))；该路径可能被目录占用，先 rm -rf $crt_dst 再重试"
+        return 1
+    fi
+    out=$(cp -f -- "$key_src" "$key_dst" 2>&1); rc=$?
+    if (( rc != 0 )); then
+        rm -f -- "$crt_dst" 2>/dev/null
+        CERT_INSTALL_STEP="复制私钥"
+        CERT_INSTALL_ERR="复制私钥失败: $key_src -> $key_dst (cp rc=$rc: ${out:-无输出}); 当前身份 $uid_txt"
+        CERT_INSTALL_ERR+="；$(hy2_explain_write_error "$HY2_ETC" "$out")"
+        return 1
+    fi
+    if [[ ! -f "$key_dst" ]]; then
+        CERT_INSTALL_STEP="复制私钥"
+        CERT_INSTALL_ERR="复制后私钥目标不是普通文件: $key_dst ($(hy2_stat_brief "$key_dst"))；该路径可能被目录占用，先 rm -rf $key_dst 再重试"
+        return 1
+    fi
+    if ! hy2_svc_user_exists; then
+        CERT_INSTALL_STEP="chown"
+        CERT_INSTALL_ERR="系统里没有 ${HY2_SERVICE_USER} 用户（hysteria 内核未安装？）。先装内核，或创建该用户后再建节点"
+        return 1
+    fi
+    if ! out=$(chown "root:$(hy2_svc_group)" "$crt_dst" "$key_dst" 2>&1); then
+        CERT_INSTALL_STEP="chown"
+        CERT_INSTALL_ERR="复制后改属主失败: chown root:$(hy2_svc_group) $crt_dst $key_dst (${out:-无输出})"
+        return 1
+    fi
+    chmod 644 "$crt_dst" 2>/dev/null
+    chmod 640 "$key_dst" 2>/dev/null
+    for f in "$crt_dst" "$key_dst"; do
+        if ! hy2_can_read_as_svc "$f"; then
+            CERT_INSTALL_STEP="校验可读性"
+            CERT_INSTALL_ERR="复制完成但 ${HY2_SERVICE_USER} 读不到 $f ($(hy2_stat_brief "$f"))；修正: chown root:$(hy2_svc_group) $f && chmod 640 $f (或 setfacl -m u:${HY2_SERVICE_USER}:r-- $f)"
+            return 1
+        fi
+    done
+    CERT_PATH="$crt_dst"; KEY_PATH="$key_dst"
+    CERT_INSTALL_NOTE="${auto_note:+$auto_note；}复制(copy): $crt_src -> $crt_dst (root:$(hy2_svc_group) 644/640)"
+    if hy2_cert_renewal_dir "$crt_src"; then
+        CERT_INSTALL_WARN+="源证书位于续期目录 $(dirname "$crt_src"): 副本不随续期更新，续期后需重新复制/重建节点（想自动跟随请用 --cert-mode link）; "
+    fi
+    cert_meta_write "$CERT_INSTALL_NAME" copy "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
+    return 0
+}
+
 # ================================
 # 证书方案选择 (默认自签; 扫描/手动可选)
 # 输出全局: CERT_PATH, KEY_PATH, CERT_DOMAIN, CERT_TRUSTED
 # ================================
 ask_cert() {
     CERT_TRUSTED=false
+    CERT_MODE=""; CERT_INSTALL_NOTE=""; CERT_INSTALL_WARN=""
     local choice f pair lbl default_choice="" usable=()
     echo "  证书方案：" >&2
     echo "  1) 自签证书 (默认, ECDSA+SAN, 无需域名)" >&2
@@ -461,18 +836,21 @@ ask_cert() {
                 return 0
             fi
 
-            # 通用校验 + 副本 (hysteria-server 以 hysteria 用户运行, /root 不可读)
+            # 通用校验 + 安装 (copy 副本 / link 直引; 装完必须 hysteria 可读)
             CERT_DOMAIN=$(extract_cert_domain "$CERT_PATH")
             cert_is_trusted "$CERT_PATH" && CERT_TRUSTED=true
-            if [[ "$CERT_PATH" != "/etc/hysteria/"* ]]; then
-                cp -f "$CERT_PATH" "/etc/hysteria/cert-${CERT_DOMAIN}.crt"
-                cp -f "$KEY_PATH" "/etc/hysteria/key-${CERT_DOMAIN}.key"
-                chown hysteria "/etc/hysteria/cert-${CERT_DOMAIN}.crt" "/etc/hysteria/key-${CERT_DOMAIN}.key" 2>/dev/null
-                CERT_PATH="/etc/hysteria/cert-${CERT_DOMAIN}.crt"
-                KEY_PATH="/etc/hysteria/key-${CERT_DOMAIN}.key"
-                print_info "外部证书已复制到 /etc/hysteria/ (LE 续期后需重新安装/复制)"
+            if [[ "$CERT_PATH" != "${HY2_ETC}/"* ]]; then
+                if cert_install_core auto "$CERT_INSTALL_NAME" "$CERT_PATH" "$KEY_PATH" "$CERT_DOMAIN"; then
+                    print_info "$CERT_INSTALL_NOTE"
+                    [[ -n "$CERT_INSTALL_WARN" ]] && print_warning "$CERT_INSTALL_WARN"
+                else
+                    print_error "证书安装失败 (步骤: $CERT_INSTALL_STEP): $CERT_INSTALL_ERR"
+                    print_warning "已退回自签证书 (节点仍可用, 但客户端需锁指纹)"
+                    CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"; CERT_DOMAIN="$MASQ_DOMAIN"; CERT_TRUSTED=false
+                    return 0
+                fi
             fi
-            print_ok "使用证书: $CERT_DOMAIN (crt=$CERT_PATH key=$KEY_PATH)"
+            print_ok "使用证书: $CERT_DOMAIN (crt=$CERT_PATH key=$KEY_PATH mode=${CERT_MODE:-in-place})"
             return 0
             ;;
         3)
@@ -483,15 +861,18 @@ ask_cert() {
             if [[ -f "$CERT_PATH" && -f "$KEY_PATH" ]] && cert_not_expired "$CERT_PATH"; then
                 CERT_DOMAIN=$(extract_cert_domain "$CERT_PATH")
                 cert_is_trusted "$CERT_PATH" && CERT_TRUSTED=true
-                if [[ "$CERT_PATH" != "/etc/hysteria/"* ]]; then
-                    cp -f "$CERT_PATH" "/etc/hysteria/cert-${CERT_DOMAIN}.crt"
-                    cp -f "$KEY_PATH" "/etc/hysteria/key-${CERT_DOMAIN}.key"
-                    chown hysteria "/etc/hysteria/cert-${CERT_DOMAIN}.crt" "/etc/hysteria/key-${CERT_DOMAIN}.key" 2>/dev/null
-                    CERT_PATH="/etc/hysteria/cert-${CERT_DOMAIN}.crt"
-                    KEY_PATH="/etc/hysteria/key-${CERT_DOMAIN}.key"
-                    print_info "外部证书已复制到 /etc/hysteria/"
+                if [[ "$CERT_PATH" != "${HY2_ETC}/"* ]]; then
+                    if cert_install_core auto "$CERT_INSTALL_NAME" "$CERT_PATH" "$KEY_PATH" "$CERT_DOMAIN"; then
+                        print_info "$CERT_INSTALL_NOTE"
+                        [[ -n "$CERT_INSTALL_WARN" ]] && print_warning "$CERT_INSTALL_WARN"
+                    else
+                        print_error "证书安装失败 (步骤: $CERT_INSTALL_STEP): $CERT_INSTALL_ERR"
+                        print_warning "已退回自签证书 (节点仍可用, 但客户端需锁指纹)"
+                        CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"; CERT_DOMAIN="$MASQ_DOMAIN"; CERT_TRUSTED=false
+                        return 0
+                    fi
                 fi
-                print_ok "使用手动证书: $CERT_DOMAIN"
+                print_ok "使用手动证书: $CERT_DOMAIN (mode=${CERT_MODE:-in-place})"
                 return 0
             fi
             print_warning "路径无效或证书已过期, 退回自签"
@@ -510,13 +891,70 @@ ask_cert() {
 
 
 # ================================
+# 参数校验核心 (交互面板与 kctl 机器入口共用, 唯一实现)
+# ================================
+
+# 端口跳跃区间校验: <区间> [strict|warn]
+#   0 = 合法 (HOP_RANGE/HOP_START/HOP_END 就绪; 跨度 >10000 时 HOP_WARN 为提示语)
+#   2 = 非法 (HOP_ERR 为原因; strict 模式把"跨度过大"也算非法 → kctl exit 2)
+hop_validate_range() {
+    local range="$1" strictness="${2:-warn}" start end
+    HOP_RANGE=""; HOP_START=""; HOP_END=""; HOP_ERR=""; HOP_WARN=""
+    [[ -n "$range" ]] || { HOP_ERR="端口跳跃区间为空 (形如 30000-31000)"; return 2; }
+    if ! [[ "$range" =~ ^[0-9]+-[0-9]+$ ]]; then
+        HOP_ERR="端口跳跃区间格式应为 起始-结束 (如 30000-31000): '$range'"; return 2
+    fi
+    start="${range%%-*}"; end="${range##*-}"
+    (( start >= 1024 )) || { HOP_ERR="端口跳跃起始端口必须 ≥1024 (当前 $start)"; return 2; }
+    (( start <= end )) || { HOP_ERR="端口跳跃区间起点大于终点: $range"; return 2; }
+    (( end <= 65535 )) || { HOP_ERR="端口跳跃结束端口必须 ≤65535 (当前 $end)"; return 2; }
+    if (( end - start > 10000 )); then
+        HOP_WARN="端口跳跃跨度 $((end - start)) 个端口偏大 (建议 1-2 千; 每个端口一条防火墙规则)"
+        [[ "$strictness" == "strict" ]] && { HOP_ERR="$HOP_WARN (超过 10000 上限)"; return 2; }
+    fi
+    HOP_RANGE="$range"; HOP_START="$start"; HOP_END="$end"
+    return 0
+}
+
+# ECH 版本闸门: 0 = 内核 ≥2.12.3 支持 ECH; 1 = 不支持/取不到版本 (原因写 ECH_GATE_ERR)
+ech_version_ok() {
+    local bin ver major minor patch
+    ECH_GATE_ERR=""; ECH_KERNEL_VER="unknown"
+    bin="$(_shunt_find_hysteria 2>/dev/null)" || { ECH_GATE_ERR="未找到 hysteria 二进制, 无法确认是否支持 ECH"; return 1; }
+    ver=$("$bin" version 2>/dev/null | grep -wiE 'Version' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    [[ -n "$ver" ]] || { ECH_GATE_ERR="读不到 hysteria 版本, 无法确认是否支持 ECH"; return 1; }
+    ECH_KERNEL_VER="$ver"
+    major="${ver%%.*}"; minor=$(echo "$ver" | cut -d. -f2); patch=$(echo "$ver" | cut -d. -f3)
+    if (( major > 2 || (major == 2 && (minor > 12 || (minor == 12 && patch >= 3))) )); then return 0; fi
+    ECH_GATE_ERR="ECH 需要 hysteria >= 2.12.3 (当前: $ver)"
+    return 1
+}
+
+# ECH 密钥生成 (唯一实现): <输出 pem> <public-name> → 0 成功并把 configList 打到 stdout; 1 失败(ECH_GEN_ERR)
+ech_gen_pem() {
+    local out="$1" pn="$2" bin res ecfg
+    ECH_GEN_ERR=""; ECH_CONFIG=""
+    bin="$(_shunt_find_hysteria 2>/dev/null)" || { ECH_GEN_ERR="未找到 hysteria 二进制, 无法生成 ECH 密钥"; return 1; }
+    mkdir -p "$(dirname "$out")" 2>/dev/null
+    res=$("$bin" ech --public-name "$pn" -o "$out" --overwrite 2>&1)
+    [[ -f "$out" ]] || { ECH_GEN_ERR="hysteria ech 未生成 $out: $(printf '%s' "$res" | tail -1)"; return 1; }
+    ecfg=$(awk '/BEGIN ECH CONFIGS/{f=1;next}/END ECH CONFIGS/{f=0}f' "$out" 2>/dev/null | tr -d '\n')
+    [[ -z "$ecfg" ]] && ecfg=$(printf '%s' "$res" | grep -oE '[A-Za-z0-9+/=]{200,}' | head -1)
+    chown "root:$(hy2_svc_group)" "$out" 2>/dev/null
+    chmod 640 "$out" 2>/dev/null
+    ECH_CONFIG="$ecfg"
+    printf '%s' "$ecfg"
+    return 0
+}
+
+# ================================
 # 端口跳跃 (hysteria 2.8+ 原生端口区间监听, 默认不开启)
 # 开启后 listen=:起始-结束 (内核自动配 nft/iptables, 关闭时自动清理)
 # 6 道防呆与 X/M 内核版一致
 # ================================
 ask_port_hopping() {
     HOP_RANGE=""
-    local yn range start end used_ports conflicts
+    local yn range used_ports conflicts
     printf "是否开启 UDP 端口跳跃? (默认: 否, y/N): " >&2
     read -r yn
     case "$(clean_input2 "$yn")" in
@@ -531,28 +969,25 @@ ask_port_hopping() {
         range=$(clean_input2 "$range")
         [[ -z "$range" ]] && range="30000-31000"
 
-        if ! echo "$range" | grep -qE '^[0-9]+-[0-9]+$'; then
-            print_error "范围格式应为 起始-结束, 例如 30000-31000"
+        if ! hop_validate_range "$range" warn; then
+            print_error "$HOP_ERR"
             continue
         fi
-        start="${range%-*}"; end="${range#*-}"
-        (( start >= 1024 && start <= end && end <= 65535 )) || {
-            print_error "范围不合法: $range (要求 1024 ≤ 起始 ≤ 结束 ≤ 65535)"; continue; }
-        (( end - start > 10000 )) && print_warning "跨度 $((end-start)) 个端口偏大, 建议 1-2 千"
+        [[ -n "$HOP_WARN" ]] && print_warning "$HOP_WARN"
 
-        conflicts=$(seq "$start" "$end" | grep -Fxf <(echo "$used_ports") | head -5 | paste -sd' ')
+        conflicts=$(seq "$HOP_START" "$HOP_END" | grep -Fxf <(echo "$used_ports") | head -5 | paste -sd' ')
         [[ -n "$conflicts" ]] && { print_error "范围 $range 与已监听 UDP 服务冲突: $conflicts"; continue; }
 
-        if iptables -t nat -S PREROUTING 2>/dev/null | grep -qE "dport ${start}:${end}"; then
-            print_error "iptables 已有 $start:$end 的转发规则 (可能与内核自动规则冲突)"; continue
+        if iptables -t nat -S PREROUTING 2>/dev/null | grep -qE "dport ${HOP_START}:${HOP_END}"; then
+            print_error "iptables 已有 $HOP_START:$HOP_END 的转发规则 (可能与内核自动规则冲突)"; continue
         fi
 
         break
     done
 
     HOP_RANGE="$range"
-    PORT="$start"   # 主端口 = 区间第一个端口 (内核行为)
-    print_info "端口跳跃已开启: $range (主端口 $start, 由 hysteria 内核自动配置防火墙)"
+    PORT="$HOP_START"   # 主端口 = 区间第一个端口 (内核行为)
+    print_info "端口跳跃已开启: $range (主端口 $HOP_START, 由 hysteria 内核自动配置防火墙)"
     command -v nft >/dev/null || command -v iptables >/dev/null || \
         print_warning "未检测到 nft/iptables, hysteria 内核将无法自动配置端口转发"
 }
@@ -581,24 +1016,17 @@ ask_obfs() {
 # ================================
 ask_ech() {
     ECH_ENABLED=false
-    local yn ver
+    local yn pn
     printf "是否开启 ECH (加密 SNI)? (默认: 否, y/N): " >&2
     read -r yn
     case "$(clean_input2 "$yn")" in
         y|Y) ;;
         *) return 0 ;;
     esac
-    ver=$(hysteria version 2>/dev/null | grep -wiE 'Version' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-    if [[ -z "$ver" ]]; then
-        print_error "未检测到 hysteria 内核版本, 无法确认支持 ECH, 已跳过"
+    if ! ech_version_ok; then
+        print_error "$ECH_GATE_ERR, 已跳过"
         return 1
     fi
-    local mnajr minor patch
-    major=$(echo "$ver" | cut -d. -f1); minor=$(echo "$ver" | cut -d. -f2); patch=$(echo "$ver" | cut -d. -f3)
-    (( major > 2 || (major == 2 && (minor > 12 || (minor == 12 && patch >= 3))) )) || {
-        print_error "ECH 需要 hysteria >= 2.12.3 (当前: $ver), 已跳过"
-        return 1
-    }
     ECH_ENABLED=true
 
     # ECH 外层伪装域名 (public-name): 与伪装域名解耦, 可独立选择
@@ -793,12 +1221,13 @@ srv_cc_block() {
 # 生成自签证书 (CN 与伪装域名一致)
 gen_selfsigned_cert() {
     local domain="$1"
-CERT_PATH="/etc/hysteria/server.crt"; KEY_PATH="/etc/hysteria/server.key"
+CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"
     openssl req -x509 -nodes -newkey rsa:2048 \
     -keyout "$KEY_PATH" -out "$CERT_PATH" \
     -subj "/CN=${domain}" -addext "subjectAltName=DNS:${domain}" -days 36500 && \
-    chown hysteria /etc/hysteria/server.key && \
-    chown hysteria /etc/hysteria/server.crt
+    chown "root:$(hy2_svc_group)" "$KEY_PATH" "$CERT_PATH" 2>/dev/null
+    chmod 644 "$CERT_PATH" 2>/dev/null
+    chmod 640 "$KEY_PATH" 2>/dev/null
     print_info "已生成自签证书 (CN=${domain})"
 }
 
@@ -902,22 +1331,23 @@ install_hysteria() {
             ;;
     esac
 
-    # ECH 密钥生成 (hysteria >= 2.12.3 官方 'hysteria ech' 子命令)
+    # ECH 密钥生成 (hysteria >= 2.12.3 官方 'hysteria ech' 子命令, 唯一实现 ech_gen_pem)
     ECH_PEM=""; ECH_CONFIG=""; ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-$MASQ_DOMAIN}"
     if [[ "$ECH_ENABLED" == "true" ]]; then
-        ECH_PEM="/etc/hysteria/ech.pem"
+        ECH_PEM="${HY2_ETC}/ech.pem"
         ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-$MASQ_DOMAIN}"
         print_info "生成 ECH 密钥 (public-name=$ECH_PUBLIC_NAME)..."
-        mkdir -p /etc/hysteria
-        ECH_OUT=$( hysteria ech --public-name "$ECH_PUBLIC_NAME" -o "$ECH_PEM" --overwrite 2>&1 )
-        ECH_CONFIG=$(awk '/BEGIN ECH CONFIGS/{f=1;next}/END ECH CONFIGS/{f=0}f' "$ECH_PEM" | tr -d '\n')
-        [[ -z "$ECH_CONFIG" ]] && ECH_CONFIG=$(echo "$ECH_OUT" | grep -oE '[A-Za-z0-9+/=]{200,}' | head -1)
-        if [[ -n "$ECH_CONFIG" ]]; then
-            print_info "ECH configList 提取成功 (已写入分享链接参数)"
+        mkdir -p "$HY2_ETC"
+        if ech_gen_pem "$ECH_PEM" "$ECH_PUBLIC_NAME" >/dev/null; then
+            if [[ -n "$ECH_CONFIG" ]]; then
+                print_info "ECH configList 提取成功 (已写入分享链接参数)"
+            else
+                print_warning "未能从 hysteria ech 输出解析 configList, 链接未带 ech 参数"
+            fi
         else
-            print_warning "未能从 hysteria ech 输出解析 configList, 链接未带 ech 参数"
+            print_warning "$ECH_GEN_ERR (ECH 未生效, 已按无 ECH 继续)"
+            ECH_ENABLED=false; ECH_PEM=""
         fi
-        chown hysteria "$ECH_PEM" 2>/dev/null
     fi
 
     # 创建服务端配置
@@ -1332,7 +1762,7 @@ gen_node_selfsigned_cert() {  # $1=节点名 $2=域名
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "$NODE_KEY" -out "$NODE_CERT" \
         -subj "/CN=${dom}" -addext "subjectAltName=DNS:${dom}" -days 36500 >/dev/null 2>&1 || return 1
-    chown hysteria "$NODE_CERT" "$NODE_KEY" 2>/dev/null
+    chown "root:$(hy2_svc_group)" "$NODE_CERT" "$NODE_KEY" 2>/dev/null
     chmod 644 "$NODE_CERT" 2>/dev/null
     chmod 640 "$NODE_KEY" 2>/dev/null
     return 0
@@ -1385,45 +1815,19 @@ node_add() {
     if [[ "$ECH_ENABLED" == "true" ]]; then
         nech_pem="${HY2_ETC}/ech-${name}.pem"
         print_info "生成 ECH 密钥 (public-name=$ECH_PUBLIC_NAME)..."
-        hysteria ech --public-name "$ECH_PUBLIC_NAME" -o "$nech_pem" --overwrite 2>&1 | tail -1
-        chown hysteria "$nech_pem" 2>/dev/null
+        if ech_gen_pem "$nech_pem" "$ECH_PUBLIC_NAME" >/dev/null; then
+            print_info "ECH configList 提取成功 (已写入分享链接参数)"
+        else
+            print_warning "$ECH_GEN_ERR (ECH 未生效, 已按无 ECH 继续)"
+            ECH_ENABLED=false; nech_pem=""
+        fi
     fi
 
-    local listen_line
-    if [[ -n "$HOP_RANGE" ]]; then
-        listen_line="listen: \":${HOP_RANGE}\""
-    else
-        listen_line="listen: \":${nport}\""
-    fi
-
-    cat > "$(node_file "$name")" <<EOF
-${listen_line}
-
-tls:
-  cert: ${CERT_PATH}
-  key: ${KEY_PATH}
-
-auth:
-  type: password
-  password: ${nauth}
-
-masquerade:
-  type: proxy
-  proxy:
-    url: https://${MASQ_DOMAIN}
-    rewriteHost: true
-$( [[ -n "$OBFS_PASSWORD" ]] && printf '\nobfs:\n  type: salamander\n  salamander:\n    password: %s\n' "$OBFS_PASSWORD" )
-$( [[ -n "$nech_pem" ]] && printf '\nech:\n  keyPath: %s\n' "$nech_pem" )
-$(printf "\n%s\n" "$(srv_cc_block
-)")
-quic:
-  initStreamReceiveWindow: 8388608
-  maxStreamReceiveWindow: 8388608
-  initConnReceiveWindow: 20971520
-  maxConnReceiveWindow: 20971520
-  maxIdleTimeout: 30s
-  maxIncomingStreams: 1024
-EOF
+    # 统一走唯一配置生成器 create_server_config (不再在本函数里拼第二份 yaml)
+    AUTH_PASSWORD="$nauth"
+    PORT="$nport"
+    ECH_PEM="$nech_pem"
+    create_server_config "$(node_file "$name")" || { print_error "配置写入失败: $(node_file "$name")"; return 1; }
 
     SERVER_PUBLIC_IP_CUSTOM=""
     node_export_client "$name" >/dev/null
@@ -1459,21 +1863,29 @@ EOF
 # 非交互新增节点 (kctl.sh `server node create` 的唯一实现)
 #   与 node_add 的区别: 不读任何 stdin, 参数由 argv 给出; 配置生成复用 create_server_config。
 #   $1=name $2=domain $3=cert $4=key $5=port $6=obfs_password $7=bandwidth(up:down)
+#   $8=hop(起始-结束|空)  端口跳跃区间, 起点即主监听端口 (port 与 hop 至少给一个)
+#   $9=ech(on|off)        ECH 开关 (需内核 ≥2.12.3)
+#   ${10}=ech_domain      ECH 外层 public-name (默认 = 伪装域名)
+#   ${11}=congestion      bbr|reno (空 = 内核默认)
+#   ${12}=bbr_profile     standard|aggressive|conservative (仅 bbr)
+#   ${13}=cert_mode       copy|link|auto (空 = auto: 续期目录直引, 其它复制)
 #   成功: 返回 0, 输出 NI_FILE/NI_CERT/NI_KEY/NI_SNI/NI_UNIT/NI_UNIT_TEMPLATE/NI_CLIENT/NI_BW
+#         以及 NI_HOP/NI_ECH/NI_ECH_PUB/NI_CONGESTION/NI_BBR_PROFILE/NI_CERT_MODE/NI_CERT_SOURCE/
+#         NI_CERT_NOTE/NI_CERT_WARN
 #   失败: 返回 1(内部/校验) 2(参数) 5(已存在), 原因写 NI_ERR, 校验错误逐行写 NI_ERRORS
-#   行为: 预检失败会回滚本次新建的 yaml/自签证书/导出目录 (不留半成品, 不伪造成功)
+#   行为: 预检失败会回滚本次新建的 yaml/自签证书/ECH 密钥/导出目录 (不留半成品, 不伪造成功)
 # =====================================================================
 node_add_noninteractive() {
     local name="${1:-}" domain="${2:-}" cert="${3:-}" key="${4:-}" port="${5:-}" obfs_pw="${6:-}" bw="${7:-}"
+    local hop="${8:-}" ech="${9:-}" ech_domain="${10:-}" congestion="${11:-}" bbr_profile="${12:-}" cert_mode="${13:-}"
     NI_ERR=""; NI_ERRORS=""; NI_FILE=""; NI_CERT=""; NI_KEY=""; NI_SNI=""
     NI_UNIT=""; NI_UNIT_TEMPLATE=false; NI_CLIENT=""; NI_BW=""; NI_GENERATED_CERT=false
+    NI_HOP=""; NI_ECH=false; NI_ECH_PUB=""; NI_CONGESTION=""; NI_BBR_PROFILE=""
+    NI_CERT_MODE=""; NI_CERT_SOURCE=""; NI_CERT_NOTE=""; NI_CERT_WARN=""; NI_CERT_STEP=""
     local sname; sname=$(sanitize_node_name "$name")
     if [[ -z "$name" || "$sname" == "__illegal__" || "$sname" != "$name" ]]; then
         NI_ERR="节点名非法: '$name' (只允许 a-z0-9_- , 1-24 位, 且不能是 default/config/hysteria/server)"
         return 2
-    fi
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-        NI_ERR="端口非法: '$port' (应为 1-65535)"; return 2
     fi
     # 域名字符集 (避免换行/冒号等把值注入到生成的 YAML)
     if [[ -n "$domain" && ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
@@ -1487,6 +1899,48 @@ node_add_noninteractive() {
     if [[ "$cert" == *[[:space:]]* || "$key" == *[[:space:]]* ]]; then
         NI_ERR="证书/私钥路径不能含空白字符: '$cert' / '$key'"; return 2
     fi
+    # —— 端口跳跃区间 (复用 hop_validate_range; strict: 跨度超 10000 直接拒绝) ——
+    if [[ -n "$hop" ]]; then
+        if ! hop_validate_range "$hop" strict; then NI_ERR="$HOP_ERR"; return 2; fi
+        if [[ -z "$port" ]]; then
+            port="$HOP_START"
+        elif [[ "$port" != "$HOP_START" ]]; then
+            NI_ERR="--port ($port) 与 --hop 起点 ($HOP_START) 不一致: 端口跳跃时主监听端口恒为区间起点, 请把 --port 设为 $HOP_START 或省略 --port"
+            return 2
+        fi
+    fi
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        NI_ERR="端口非法: '$port' (应为 1-65535)"; return 2
+    fi
+    # —— 拥塞控制枚举 (内核只认 bbr|reno; bbrProfile 只认 standard|aggressive|conservative) ——
+    case "$congestion" in
+        "") SRV_CONGESTION="default" ;;
+        bbr|reno) SRV_CONGESTION="$congestion" ;;
+        *) NI_ERR="--congestion 只允许 bbr|reno (当前 '$congestion')"; return 2 ;;
+    esac
+    case "$bbr_profile" in
+        "") ;;
+        standard|aggressive|conservative)
+            [[ "$SRV_CONGESTION" == "bbr" ]] || { NI_ERR="--bbr-profile 只能与 --congestion bbr 一起使用"; return 2; }
+            SRV_BBR_PROFILE="$bbr_profile" ;;
+        *) NI_ERR="--bbr-profile 只允许 standard|aggressive|conservative (当前 '$bbr_profile')"; return 2 ;;
+    esac
+    # —— ECH 开关 + 外层域名 (版本闸门在生成密钥前统一判) ——
+    case "$ech" in
+        ""|off) ech="off" ;;
+        on) ;;
+        *) NI_ERR="--ech 只允许 on|off (当前 '$ech')"; return 2 ;;
+    esac
+    if [[ -n "$ech_domain" ]]; then
+        [[ "$ech" == "on" ]] || { NI_ERR="--ech-domain 需要同时给 --ech on"; return 2; }
+        [[ "$ech_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || {
+            NI_ERR="--ech-domain 域名非法: '$ech_domain' (只允许字母/数字/./-)"; return 2; }
+    fi
+    # —— 证书安装模式 ——
+    case "${cert_mode:-auto}" in
+        copy|link|auto) cert_mode="${cert_mode:-auto}" ;;
+        *) NI_ERR="--cert-mode 只允许 copy|link|auto (当前 '$cert_mode')"; return 2 ;;
+    esac
 
     ensure_node_dirs
     local sf; sf=$(node_file "$sname")
@@ -1500,30 +1954,34 @@ node_add_noninteractive() {
         CERT_DOMAIN=$(extract_cert_domain "$cert")
         CERT_TRUSTED=false; cert_is_trusted "$cert" && CERT_TRUSTED=true
         if [[ "$cert" != "${HY2_ETC}/"* || "$key" != "${HY2_ETC}/"* ]]; then
-            # hysteria-server 以 hysteria 用户运行, /root 等路径不可读 → 复制到 $HY2_ETC
-            cp -f "$cert" "${HY2_ETC}/cert-${CERT_DOMAIN}.crt" 2>/dev/null || { NI_ERR="证书复制失败: $cert"; return 1; }
-            cp -f "$key" "${HY2_ETC}/key-${CERT_DOMAIN}.key" 2>/dev/null || { NI_ERR="私钥复制失败: $key"; return 1; }
-            chown hysteria "${HY2_ETC}/cert-${CERT_DOMAIN}.crt" "${HY2_ETC}/key-${CERT_DOMAIN}.key" 2>/dev/null
-            CERT_PATH="${HY2_ETC}/cert-${CERT_DOMAIN}.crt"
-            KEY_PATH="${HY2_ETC}/key-${CERT_DOMAIN}.key"
+            # 唯一安装实现: copy 副本 / link 直引 (续期目录默认 link) + 保证 hysteria 可读
+            if ! cert_install_core "$cert_mode" "$sname" "$cert" "$key" "$CERT_DOMAIN"; then
+                NI_ERR="$CERT_INSTALL_ERR"
+                NI_CERT_STEP="$CERT_INSTALL_STEP"
+                return 1
+            fi
+            NI_CERT_MODE="$CERT_MODE"; NI_CERT_SOURCE="$cert"
+            NI_CERT_NOTE="$CERT_INSTALL_NOTE"; NI_CERT_WARN="$CERT_INSTALL_WARN"
         else
             CERT_PATH="$cert"; KEY_PATH="$key"
+            NI_CERT_MODE="in-place"; NI_CERT_SOURCE="$cert"
+            NI_CERT_NOTE="证书已在本机 ${HY2_ETC} 内, 原地引用"
         fi
     else
         [[ -n "$domain" ]] || { NI_ERR="缺少证书: 用 --domain 生成自签证书, 或 --cert/--key 指定已有证书"; return 2; }
         CERT_DOMAIN="$domain"; CERT_TRUSTED=false
         gen_node_selfsigned_cert "$sname" "$CERT_DOMAIN" || { NI_ERR="自签证书生成失败: ${HY2_ETC}/server-${sname}.crt"; return 1; }
         CERT_PATH="$NODE_CERT"; KEY_PATH="$NODE_KEY"; NI_GENERATED_CERT=true
+        NI_CERT_MODE="selfsigned"; NI_CERT_SOURCE="$NODE_CERT"
     fi
 
     # —— create_server_config 的输入全局 (与 install_hysteria 的调用约定一致) ——
     MASQ_DOMAIN="${domain:-$CERT_DOMAIN}"
     PORT="$port"
-    HOP_RANGE=""
+    HOP_RANGE="$hop"
     AUTH_PASSWORD=$(openssl rand -base64 16)
     OBFS_PASSWORD="$obfs_pw"
     ECH_ENABLED=false; ECH_PEM=""
-    SRV_CONGESTION="default"; SRV_BBR_PROFILE=""
     SRV_BW_UP=""; SRV_BW_DOWN=""; SRV_IGNORE_CBW=false; SRV_DISABLE_LOSSCOMP=false
     if [[ -n "$bw" ]]; then
         local bup="${bw%%:*}" bdn="${bw#*:}"
@@ -1536,6 +1994,20 @@ node_add_noninteractive() {
             NI_ERR="--bandwidth 单位非法: '$bw' (bps/kbps/mbps/gbps)"; return 2
         fi
         SRV_BW_UP="$bup"; SRV_BW_DOWN="$bdn"; NI_BW="${bup}/${bdn}"
+    fi
+    NI_HOP="$HOP_RANGE"; NI_CONGESTION="$SRV_CONGESTION"; NI_BBR_PROFILE="$SRV_BBR_PROFILE"
+
+    # —— ECH 密钥 (唯一实现 ech_gen_pem; 版本闸门 ≥2.12.3) ——
+    if [[ "$ech" == "on" ]]; then
+        if ! ech_version_ok; then
+            NI_ERR="--ech on 不可用: $ECH_GATE_ERR"; return 2
+        fi
+        local pn="${ech_domain:-$MASQ_DOMAIN}"
+        ECH_PEM="${HY2_ETC}/ech-${sname}.pem"
+        if ! ech_gen_pem "$ECH_PEM" "$pn" >/dev/null; then
+            NI_ERR="ECH 密钥生成失败: $ECH_GEN_ERR"; return 2
+        fi
+        ECH_ENABLED=true; NI_ECH=true; NI_ECH_PUB="$pn"
     fi
 
     # —— 复用既有配置生成器写节点 yaml (唯一实现, 不重复拼配置) ——
@@ -1558,6 +2030,8 @@ node_add_noninteractive() {
     if (( vrc != 0 )); then
         rm -f "$sf"
         rm -rf "${NODES_OUT_DIR:?}/${sname}" 2>/dev/null
+        rm -f "$(cert_meta_dir)/${sname}.json" 2>/dev/null
+        [[ -n "$ECH_PEM" ]] && rm -f "$ECH_PEM" 2>/dev/null
         if [[ "$NI_GENERATED_CERT" == "true" ]]; then
             rm -f "${HY2_ETC}/server-${sname}.crt" "${HY2_ETC}/server-${sname}.key"
         fi
@@ -1798,14 +2272,24 @@ validate_node_cfg() {
         (( sp >= 1 && sp <= 65535 && ep >= 1 && ep <= 65535 && sp <= ep )) || { echo "listen 端口越界 (应为 1-65535 或 起点-终点): ${listen:0:60}"; errs=$((errs+1)); }
     fi
 
-    # cert/key 可读且被 hysteria 用户可读
+    # cert/key 可读且被服务用户 (hysteria) 可读；link 模式指向链外文件，检查必须跟随链接
     local cert key
     cert=$(node_get "$f" cert)
     key=$(awk '/^  key:/{print $2; exit}' "$f")
     [[ -f "$cert" ]] || { echo "证书不存在: $cert"; errs=$((errs+1)); }
     [[ -f "$key" ]] || { echo "私钥不存在: $key"; errs=$((errs+1)); }
+    if ! hy2_svc_user_exists; then
+        # 用户不存在时 sudo/setpriv 都会失败, 旧版会误报"私钥不可读"; 这里如实报根因
+        echo "系统里没有 ${HY2_SERVICE_USER} 用户，无法确认证书可读性（hysteria 内核是否已安装？）"
+        errs=$((errs+1))
+    fi
     if [[ -f "$key" ]]; then
-        sudo -u hysteria test -r "$key" 2>/dev/null || { echo "私钥 hysteria 用户不可读 (chown hysteria $key)"; errs=$((errs+1)); }
+        hy2_can_read_as_svc "$key"; local krc=$?
+        (( krc == 1 )) && { echo "私钥 ${HY2_SERVICE_USER} 用户不可读 (chown root:$(hy2_svc_group) $key && chmod 640 $key，或 setfacl -m u:${HY2_SERVICE_USER}:r-- $key)"; errs=$((errs+1)); }
+    fi
+    if [[ -f "$cert" ]]; then
+        hy2_can_read_as_svc "$cert"; local crc=$?
+        (( crc == 1 )) && { echo "证书 ${HY2_SERVICE_USER} 用户不可读 (chmod 644 $cert 或 setfacl -m u:${HY2_SERVICE_USER}:r-- $cert)"; errs=$((errs+1)); }
     fi
 
     # obfs
@@ -4770,13 +5254,18 @@ hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组]
 
 hy2_machine_node_create() {
     local name="" domain="" cert="" key="" port="" obfs="" bw=""
+    local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
     while (($#)); do
         case "$1" in
-            --name|--domain|--cert|--key|--port|--obfs|--bandwidth)
+            --name|--domain|--cert|--key|--port|--obfs|--bandwidth|\
+            --hop|--ech|--ech-domain|--congestion|--bbr-profile|--cert-mode)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
                 case "$1" in
                     --name) name="$2" ;; --domain) domain="$2" ;; --cert) cert="$2" ;;
                     --key) key="$2" ;; --port) port="$2" ;; --obfs) obfs="$2" ;; --bandwidth) bw="$2" ;;
+                    --hop) hop="$2" ;; --ech) ech="$2" ;; --ech-domain) ech_domain="$2" ;;
+                    --congestion) congestion="$2" ;; --bbr-profile) bbr_profile="$2" ;;
+                    --cert-mode) cert_mode="$2" ;;
                 esac
                 shift 2 ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
@@ -4786,7 +5275,12 @@ hy2_machine_node_create() {
     if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
         hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name' (只允许 a-z0-9_- , 1-24 位, 首字符不得为 -)" 2; return 2
     fi
-    node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw"
+    # 端口跳跃时端口可以被区间起点替代; 其余情况仍要求 --port
+    if [[ -z "$port" && -z "$hop" ]]; then
+        hy2_machine_err INVALID_ARGUMENT "缺少 --port (或改用 --hop 起始-结束, 起点即主端口)" 2; return 2
+    fi
+    node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw" \
+        "$hop" "$ech" "$ech_domain" "$congestion" "$bbr_profile" "$cert_mode"
     local rc=$?
     if (( rc != 0 )); then
         local errs="[]"
@@ -4795,10 +5289,10 @@ hy2_machine_node_create() {
         (( rc == 2 )) && code="INVALID_ARGUMENT"
         (( rc == 5 )) && code="CONFLICT"
         if (( rc == 1 )) && [[ -n "${NI_ERRORS:-}" ]]; then code="VALIDATION_FAILED"; fi
-        hy2_machine_emit "{\"ok\":false,\"code\":$(hy2_json_str "$code"),\"message\":$(hy2_json_str "${NI_ERR:-创建失败}"),\"name\":$(hy2_json_str "$name"),\"errors\":$errs}"
+        hy2_machine_emit "{\"ok\":false,\"code\":$(hy2_json_str "$code"),\"message\":$(hy2_json_str "${NI_ERR:-创建失败}"),\"name\":$(hy2_json_str "$name"),\"cert_mode\":$(hy2_json_str "${NI_CERT_MODE:-}"),\"failed_step\":$(hy2_json_str "${NI_CERT_STEP:-}"),\"errors\":$errs}"
         return "$rc"
     fi
-    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
+    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
     return 0
 }
 

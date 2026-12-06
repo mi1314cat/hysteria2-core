@@ -42,10 +42,21 @@ bash kctl.sh server nodes --json
 # {"data":{"count":2,"nodes":[{"name":"default","listen":":443","sni":"bing.com",
 #   "protocol":"hysteria2","active":true,"state":"active","unit":"hysteria-server.service"}, ...]}}
 
+# 证书清单（只读；copy/link、源路径、副本是否已落后于源、hysteria 用户是否可读）
+bash kctl.sh server certs --json
+
 # 新增节点（写入 /etc/hysteria/<name>.yaml；复用面板 create_server_config，创建后不启停服务）
 bash kctl.sh server node create --name n1 --port 24443 --domain bing.com \
      [--obfs <密码>] [--bandwidth 100mbps:200mbps]
-bash kctl.sh server node create --name n2 --port 24444 --cert /path/a.crt --key /path/a.key
+# 端口跳跃 / ECH / 拥塞控制（全部有校验，非法 exit 2 且不写文件）
+bash kctl.sh server node create --name n2 --hop 30000-31000 --domain bing.com
+bash kctl.sh server node create --name n3 --port 24445 --domain bing.com --ech on --ech-domain cloudflare.com
+bash kctl.sh server node create --name n4 --port 24446 --domain bing.com \
+     --congestion bbr --bbr-profile aggressive
+# 真证书：默认 auto = 续期目录(/home/web/certs、/root/.acme.sh、/etc/letsencrypt/live ...)用 link(符号链接直引，
+# 续期自动跟随)，其它用 copy(副本 + “副本不跟随续期”警告)；做不到就让 link 失败，不静默降级
+bash kctl.sh server node create --name n5 --port 24447 --cert /home/web/certs/a_cert.pem --key /home/web/certs/a_key.pem
+bash kctl.sh server node create --name n6 --port 24448 --cert /path/a.crt --key /path/a.key --cert-mode copy
 
 # 删除节点（幂等；先备份到 /tmp/hy2-node-del-bak 再删；default 节点拒绝）
 bash kctl.sh server node delete --name n1 --json     # remove 是 delete 的别名

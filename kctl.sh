@@ -26,8 +26,12 @@
 #   kctl.sh status [--json]
 #   kctl.sh service status [--json]
 #   kctl.sh service start|stop|restart          -> UNSUPPORTED
-#   kctl.sh server nodes [--json]               -> 节点列表 (只读)
-#   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down] [--json]
+#   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale)
+#   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
+#   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down]
+#                               [--hop 起-止] [--ech on|off] [--ech-domain D]
+#                               [--congestion bbr|reno] [--bbr-profile standard|aggressive|conservative]
+#                               [--cert-mode copy|link|auto] [--json]
 #   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
 #   kctl.sh server node remove --name N [--json]        （delete 的别名）
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
@@ -176,12 +180,36 @@ cmds = {
     "status": {"supported": True, "since": 1},
     "capabilities": {"supported": True, "since": 1},
     "service.status": {"supported": True, "since": 1},
-    "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso},
+    "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso,
+                     "readonly": True, "root_required": False,
+                     "note": "每个节点额外给出 cert_mode(copy|link|selfsigned|in-place)、cert_source、"
+                             "cert_stale(副本是否已落后于源证书)、cert_readable_by_service"},
     "server.node.create": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name", "--domain", "--cert", "--key", "--port",
-                    "--obfs", "--bandwidth"],
-        "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务",
+                    "--obfs", "--bandwidth",
+                    "--hop", "--ech", "--ech-domain", "--congestion", "--bbr-profile", "--cert-mode"],
+        "defaults": {"cert_mode": "auto", "ech": "off",
+                     "congestion": "未设置(内核默认)", "bbr_profile": "未设置(内核按 standard)",
+                     "hop": "未开启(单端口)"},
+        "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务。"
+                "--hop 起始-结束: 1024≤起≤止≤65535 且跨度≤10000, 起点即主监听端口"
+                "(--port 可省略, 给了就必须等于起点); "
+                "--ech on|off: 面板用真内核版本判闸, 需 ≥2.12.3(--ech-domain 指定外层 public-name); "
+                "--congestion bbr|reno + --bbr-profile standard|aggressive|conservative"
+                "(仅 bbr; 内核字段名 bbrProfile, reno 带 profile → exit 2); "
+                "--cert-mode copy|link|auto: auto = 源在续期目录(/home/web/certs、/root/.acme.sh、"
+                "/etc/letsencrypt/live 等)时 link(符号链接直引, 续期自动跟随), 其它 copy"
+                "(副本不跟随续期, 会打印警告); link 会为 hysteria 用户补读权限"
+                "(setfacl u:hysteria:r-- + 续期目录默认 ACL), 做不到就明确报错、不静默降级为 copy; "
+                "非法参数一律 INVALID_ARGUMENT / exit 2 且不写任何文件",
+    },
+    "server.certs": {
+        "supported": True, "since": 5, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "只读列出 /etc/hysteria 里的证书/私钥/ECH 密钥: mode(copy|link|selfsigned)、源路径、"
+                "服务用户是否可读、副本是否已落后于源(cert_stale)、被哪个节点引用；"
+                "不复制、不改权限、不改任何文件",
     },
     "server.node.delete": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
@@ -463,12 +491,264 @@ _kctl_etc_dir() {
   if [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/etc/hysteria' "$HY2_ROOT"; else printf '/etc/hysteria'; fi
 }
 
+# 只读证书事实: 每个证书/私钥的 copy|link、源路径、副本是否落后、服务用户是否可读、
+# 被哪个节点引用 —— server nodes 与 server certs **共用同一份**实现（只有这里算一次）。
+# 输出: {etc_dir, install_dir, service_user, certs:[...], nodes:{名: {...}}}
+_kctl_cert_facts_json() {
+  local etc install svc
+  etc="$(_kctl_etc_dir)"
+  install="$(_kctl_install_dir)"
+  svc="${HY2_SERVICE_USER:-hysteria}"
+  python3 - "$etc" "$install" "$svc" <<'PY'
+import datetime, glob, hashlib, json, os, pwd, subprocess, sys
+
+etc, install, svc = sys.argv[1:4]
+meta_dir = os.path.join(install, "certmeta")
+
+
+def sha(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+uid = gid = None
+try:
+    _pw = pwd.getpwnam(svc)
+    uid, gid = _pw.pw_uid, _pw.pw_gid
+except Exception:
+    pass
+
+
+def readable(p):
+    """以服务用户身份试读; None = 无法判定(用户或工具缺失)"""
+    if uid is None or not p:
+        return None
+    for cmd in (["setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups", "test", "-r", p],
+                ["runuser", "-u", svc, "--", "test", "-r", p],
+                ["sudo", "-n", "-u", svc, "test", "-r", p]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=5)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            return None
+        return r.returncode == 0
+    return None
+
+
+def domain_of(p):
+    if not p or not os.path.exists(p):
+        return ""
+    try:
+        out = subprocess.run(["openssl", "x509", "-in", p, "-noout", "-ext", "subjectAltName"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for part in out.replace("\n", ",").split(","):
+            part = part.strip()
+            if part.startswith("DNS:"):
+                return part[4:].strip().lower()
+        out = subprocess.run(["openssl", "x509", "-in", p, "-noout", "-subject"],
+                             capture_output=True, text=True, timeout=5).stdout
+        if "CN" in out:
+            cn = out.split("CN", 1)[1].lstrip(" =").split(",")[0].strip()
+            if cn:
+                return cn.lower()
+    except Exception:
+        pass
+    return ""
+
+
+def meta_for(name):
+    try:
+        with open(os.path.join(meta_dir, name + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+# 元数据索引: 按"证书/私钥的实际路径"精确匹配（同一域名可能有多份副本, 不能只按域名猜）
+meta_index = {}
+meta_by_domain = {}
+for mp in sorted(glob.glob(os.path.join(meta_dir, "*.json"))):
+    try:
+        m = json.load(open(mp, encoding="utf-8"))
+    except Exception:
+        continue
+    for k in ("cert_path", "key_path"):
+        val = m.get(k) or ""
+        if val:
+            meta_index.setdefault(os.path.abspath(val), m)
+    if m.get("domain"):
+        meta_by_domain.setdefault(m["domain"], []).append(m)
+
+
+def meta_lookup(path):
+    m = meta_index.get(os.path.abspath(path))
+    if m:
+        return m
+    dom = domain_of(path)
+    cands = meta_by_domain.get(dom) or []
+    return cands[0] if len(cands) == 1 else {}
+
+
+def guess_source(domain, kind):
+    """续期型目录里按域名猜源证书 (老节点没有 certmeta 元数据时用)"""
+    if not domain:
+        return ""
+    if kind == "key":
+        cands = ["/home/web/certs/%s_key.pem" % domain]
+    else:
+        cands = ["/home/web/certs/%s_cert.pem" % domain,
+                 "/etc/letsencrypt/live/%s/fullchain.pem" % domain,
+                 "/etc/letsencrypt/live/%s/cert.pem" % domain,
+                 "/root/.acme.sh/%s_ecc/fullchain.cer" % domain,
+                 "/root/.acme.sh/%s/fullchain.cer" % domain]
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return ""
+
+
+# ---- 节点 yaml: 名字 → 证书/私钥路径 ----
+node_certs = {}
+for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
+    base = os.path.basename(path)[:-5]
+    name = "default" if base == "config" else base
+    crt = key = echkey = ""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception:
+        text = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("cert:") and not crt:
+            crt = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("key:") and not key:
+            key = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("keyPath:") and not echkey:
+            echkey = s.split(":", 1)[1].strip().strip('"').strip("'")
+    node_certs[name] = {"cert": crt, "key": key, "ech": echkey}
+
+# 反向: 文件 → 引用它的节点
+used_by = {}
+for name, pair in node_certs.items():
+    for p in (pair["cert"], pair["key"], pair["ech"]):
+        if p:
+            used_by.setdefault(os.path.realpath(p) if os.path.islink(p) else p, []).append(name)
+
+# ---- 证书文件事实 ----
+def file_facts(path, kind):
+    link = os.path.islink(path)
+    target = os.path.realpath(path) if link else path
+    dom = domain_of(path) if kind in ("cert", "unknown") else ""
+    meta = meta_lookup(path)
+    if kind == "ech":
+        mode, source, guessed = "ech", "", False
+    elif link:
+        mode, source, guessed = "link", target, False
+    elif meta.get("mode"):
+        mode, source, guessed = meta["mode"], (meta.get("cert_source") if kind != "key" else meta.get("key_source")) or "", False
+    elif os.path.basename(path).startswith("server-"):
+        mode, source, guessed = "selfsigned", "", False
+    elif os.path.basename(path).startswith("cert-") or os.path.basename(path).startswith("key-"):
+        mode = "copy"
+        source = guess_source(dom, kind)
+        guessed = bool(source)
+    else:
+        mode, source, guessed = "unknown", "", False
+    stale = None
+    source_missing = False
+    if mode == "copy" and source:
+        if os.path.exists(source):
+            stale = sha(target) != sha(source)
+        else:
+            source_missing = True
+    if mode == "link" and not os.path.exists(target):
+        source_missing = True
+    try:
+        stt = os.stat(target if os.path.exists(target) else path)
+        mtime = datetime.datetime.fromtimestamp(stt.st_mtime).astimezone().isoformat(timespec="seconds")
+        size = stt.st_size
+    except Exception:
+        mtime, size = "", 0
+    return {
+        "path": path, "target": target if link else path, "kind": kind,
+        "mode": mode, "source": source, "source_guessed": guessed,
+        "stale": stale, "source_missing": source_missing,
+        "readable_by_service": readable(path),
+        "domain": dom, "size": size, "mtime": mtime,
+        "is_symlink": link, "sha256": sha(path),
+        "used_by": sorted(set(used_by.get(path, []) + used_by.get(os.path.realpath(path), []))),
+    }
+
+
+certs = []
+for path in sorted(glob.glob(os.path.join(etc, "*"))):
+    base = os.path.basename(path)
+    if base.startswith(".hy2-wprobe") or not (os.path.isfile(path) or os.path.islink(path)):
+        continue
+    if base.endswith((".crt", ".cer", ".pem", ".key")):
+        if base.startswith("ech"):
+            kind = "ech"
+        elif base.endswith(".key"):
+            kind = "key"
+        elif base.endswith((".crt", ".cer", ".pem")):
+            kind = "cert"
+        else:
+            kind = "unknown"
+        certs.append(file_facts(path, kind))
+
+# ---- 节点视角的证书事实 ----
+nodes_facts = {}
+for name, pair in node_certs.items():
+    crt = pair["cert"]
+    entry = {"cert": crt, "key": pair["key"], "cert_mode": "", "cert_source": "",
+             "cert_stale": None, "cert_source_guessed": False,
+             "cert_source_missing": False, "cert_readable_by_service": None,
+             "cert_key_readable_by_service": None}
+    if crt:
+        hit = next((c for c in certs if c["path"] == crt), None)
+        if hit is None and os.path.exists(crt):
+            hit = file_facts(crt, "cert")      # 节点引用了 $HY2_ETC 之外的路径
+        if hit:
+            entry.update({
+                "cert_mode": hit["mode"], "cert_source": hit["source"],
+                "cert_stale": hit["stale"], "cert_source_guessed": hit["source_guessed"],
+                "cert_source_missing": hit["source_missing"],
+                "cert_readable_by_service": hit["readable_by_service"],
+            })
+        else:
+            entry["cert_mode"] = "missing"
+            entry["cert_source_missing"] = True
+    if pair["key"]:
+        khit = next((c for c in certs if c["path"] == pair["key"]), None)
+        entry["cert_key_readable_by_service"] = khit["readable_by_service"] if khit else readable(pair["key"])
+    nodes_facts[name] = entry
+
+print(json.dumps({
+    "etc_dir": etc, "install_dir": install, "service_user": svc,
+    "certs": certs, "nodes": nodes_facts,
+}, ensure_ascii=False))
+PY
+}
+
 _kctl_cmd_server_nodes() {
-  local etc; etc="$(_kctl_etc_dir)"
-  _kctl_emit "$(python3 - "$etc" <<'PY'
+  local etc facts; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
+  _kctl_emit "$(python3 - "$etc" "$facts" <<'PY'
 import glob, json, os, subprocess, sys
 
-etc = sys.argv[1]
+etc, facts_raw = sys.argv[1], sys.argv[2]
+try:
+    facts = json.loads(facts_raw)
+except Exception:
+    facts = {"certs": [], "nodes": {}}
 
 def run(cmd, timeout=5):
     try:
@@ -517,7 +797,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
     state = run(["systemctl", "is-active", unit]) or "unknown"
     if state not in ("active", "inactive", "failed", "activating", "deactivating"):
         state = "unknown"
-    nodes.append({
+    cf = (facts.get("nodes") or {}).get(name) or {}
+    entry = {
         "name": name,
         "file": path,
         "listen": listen,
@@ -526,9 +807,64 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "state": state,
         "active": state == "active",
         "unit": unit,
-    })
+        # 证书: 副本(copy) 还是直引(link)、源路径、副本是否已落后于源 (cert_stale=true 就是坑)
+        "cert": cert,
+        "cert_mode": cf.get("cert_mode") or "",
+        "cert_source": cf.get("cert_source") or "",
+        "cert_source_guessed": bool(cf.get("cert_source_guessed")),
+        "cert_stale": cf.get("cert_stale"),
+        "cert_source_missing": bool(cf.get("cert_source_missing")),
+        "cert_readable_by_service": cf.get("cert_readable_by_service"),
+        "cert_key_readable_by_service": cf.get("cert_key_readable_by_service"),
+    }
+    stale = entry["cert_stale"]
+    notes = []
+    if stale is True:
+        notes.append("副本与源证书内容不一致（续期后未重新复制）: 重新 node create 或改用 --cert-mode link")
+    if entry["cert_source_missing"]:
+        notes.append("证书源路径已不存在（link 断了或源被删）")
+    if entry["cert_readable_by_service"] is False:
+        notes.append("服务用户读不到证书: chmod 644 / setfacl -m u:<svc>:r--")
+    if entry["cert_key_readable_by_service"] is False:
+        notes.append("服务用户读不到私钥: chown root:<svc> + chmod 640 / setfacl -m u:<svc>:r--")
+    if notes:
+        entry["cert_notes"] = notes
+    nodes.append(entry)
 nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))   # default 恒在首位（与面板一致）
 print(json.dumps({"count": len(nodes), "nodes": nodes}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ server certs (只读)
+# 列出 $HY2_ETC 里的证书/私钥: 来源(copy 副本 vs link 直引)、源路径、服务用户是否可读、
+# 副本是否已落后于源、被哪个节点引用。**只读**: 不复制、不改权限、不重启。
+_kctl_cmd_server_certs() {
+  local facts; facts="$(_kctl_cert_facts_json)"
+  _kctl_emit "$(python3 - "$facts" <<'PY'
+import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except Exception:
+    doc = {"certs": [], "nodes": {}, "etc_dir": "", "service_user": ""}
+
+certs = doc.get("certs") or []
+nodes = doc.get("nodes") or {}
+stale = [c["path"] for c in certs if c.get("stale") is True]
+unreadable = [c["path"] for c in certs if c.get("readable_by_service") is False]
+missing = [c["path"] for c in certs if c.get("source_missing")]
+print(json.dumps({
+    "etc_dir": doc.get("etc_dir", ""),
+    "service_user": doc.get("service_user", ""),
+    "count": len(certs),
+    "stale_count": len(stale),
+    "unreadable_count": len(unreadable),
+    "source_missing_count": len(missing),
+    "certs": certs,
+    "nodes": nodes,
+    "note": "只读视图: 不复制、不改权限。stale=true 表示副本内容已和源证书不一致（续期后没重新复制）；"
+            "link 模式请确认源文件在续期后仍对服务用户可读（续期目录建议 setfacl -d -m u:<svc>:r--）。",
+}, ensure_ascii=False))
 PY
 )" "ok"
 }
@@ -964,27 +1300,79 @@ print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (
 
 _kctl_cmd_node_create() {
   local name="" domain="" cert="" key="" port="" obfs="" bw=""
+  local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
-      --domain)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--domain 缺少取值" "null" 2; return 2; }; domain="$2"; shift 2 ;;
-      --cert)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert 缺少取值" "null" 2; return 2; }; cert="$2"; shift 2 ;;
-      --key)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--key 缺少取值" "null" 2; return 2; }; key="$2"; shift 2 ;;
-      --port)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
-      --obfs)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs 缺少取值" "null" 2; return 2; }; obfs="$2"; shift 2 ;;
-      --bandwidth) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bandwidth 缺少取值" "null" 2; return 2; }; bw="$2"; shift 2 ;;
+      --name)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --domain)     [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--domain 缺少取值" "null" 2; return 2; }; domain="$2"; shift 2 ;;
+      --cert)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert 缺少取值" "null" 2; return 2; }; cert="$2"; shift 2 ;;
+      --key)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--key 缺少取值" "null" 2; return 2; }; key="$2"; shift 2 ;;
+      --port)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --obfs)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs 缺少取值" "null" 2; return 2; }; obfs="$2"; shift 2 ;;
+      --bandwidth)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bandwidth 缺少取值" "null" 2; return 2; }; bw="$2"; shift 2 ;;
+      --hop)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop 缺少取值" "null" 2; return 2; }; hop="$2"; shift 2 ;;
+      --ech)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech 缺少取值" "null" 2; return 2; }; ech="$2"; shift 2 ;;
+      --ech-domain) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 缺少取值" "null" 2; return 2; }; ech_domain="$2"; shift 2 ;;
+      --congestion) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--congestion 缺少取值" "null" 2; return 2; }; congestion="$2"; shift 2 ;;
+      --bbr-profile) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 缺少取值" "null" 2; return 2; }; bbr_profile="$2"; shift 2 ;;
+      --cert-mode)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert-mode 缺少取值" "null" 2; return 2; }; cert_mode="$2"; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
     esac
   done
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
   [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name' (a-z0-9_- , 1-24 位)" "null" 2; return 2; }
-  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port'" "null" 2; return 2; }
   if [[ -n "$cert" || -n "$key" ]]; then
     [[ -n "$cert" && -n "$key" ]] || { _json_fail INVALID_ARGUMENT "--cert 与 --key 必须同时提供" "null" 2; return 2; }
     [[ -z "$domain" ]] || { _json_fail INVALID_ARGUMENT "--domain 与 --cert/--key 二选一" "null" 2; return 2; }
   elif [[ -z "$domain" ]]; then
     _json_fail INVALID_ARGUMENT "需要 --domain（自签证书）或 --cert/--key（已有证书）" "null" 2; return 2
   fi
+  [[ -n "$cert_mode" && ( -z "$cert" ) ]] && { _json_fail INVALID_ARGUMENT "--cert-mode 只能与 --cert/--key 一起用" "null" 2; return 2; }
+
+  # ---- 端口跳跃区间: 格式/范围/跨度 (与面板 hop_validate_range strict 同规则, 先本地挡) ----
+  local hop_start="" hop_end=""
+  if [[ -n "$hop" ]]; then
+    [[ "$hop" =~ ^[0-9]+-[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口跳跃区间格式应为 起始-结束 (如 30000-31000): '$hop'" "null" 2; return 2; }
+    hop_start="${hop%%-*}"; hop_end="${hop##*-}"
+    (( hop_start >= 1024 )) || { _json_fail INVALID_ARGUMENT "端口跳跃起始端口必须 ≥1024 (当前 $hop_start)" "null" 2; return 2; }
+    (( hop_start <= hop_end )) || { _json_fail INVALID_ARGUMENT "端口跳跃区间起点大于终点: $hop" "null" 2; return 2; }
+    (( hop_end <= 65535 )) || { _json_fail INVALID_ARGUMENT "端口跳跃结束端口必须 ≤65535 (当前 $hop_end)" "null" 2; return 2; }
+    (( hop_end - hop_start <= 10000 )) || { _json_fail INVALID_ARGUMENT "端口跳跃跨度过大: $((hop_end - hop_start)) 个端口 (上限 10000)" "null" 2; return 2; }
+    if [[ -z "$port" ]]; then port="$hop_start"
+    elif [[ "$port" != "$hop_start" ]]; then
+      _json_fail INVALID_ARGUMENT "--port ($port) 与 --hop 起点 ($hop_start) 不一致: 端口跳跃时主监听端口恒为区间起点, 请把 --port 设为 $hop_start 或省略" "null" 2
+      return 2
+    fi
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port' (给了 --hop 时可省略, 取区间起点)" "null" 2; return 2; }
+
+  # ---- ECH: on|off + 可选外层域名 (版本闸门在面板侧用真内核版本判定) ----
+  case "${ech:-off}" in
+    on|off) ech="${ech:-off}" ;;
+    *) _json_fail INVALID_ARGUMENT "--ech 只允许 on|off (当前 '$ech')" "null" 2; return 2 ;;
+  esac
+  if [[ -n "$ech_domain" ]]; then
+    [[ "$ech" == "on" ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 需要同时给 --ech on" "null" 2; return 2; }
+    [[ "$ech_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 域名非法: '$ech_domain'" "null" 2; return 2; }
+  fi
+
+  # ---- 拥塞控制: 内核只认 type=bbr|reno, bbrProfile=standard|aggressive|conservative ----
+  case "${congestion:-}" in
+    ""|bbr|reno) ;;
+    *) _json_fail INVALID_ARGUMENT "--congestion 只允许 bbr|reno (当前 '$congestion')" "null" 2; return 2 ;;
+  esac
+  case "${bbr_profile:-}" in
+    "") ;;
+    standard|aggressive|conservative)
+      [[ "$congestion" == "bbr" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 只能与 --congestion bbr 一起用" "null" 2; return 2; } ;;
+    *) _json_fail INVALID_ARGUMENT "--bbr-profile 只允许 standard|aggressive|conservative (当前 '$bbr_profile')" "null" 2; return 2 ;;
+  esac
+
+  # ---- 证书安装模式 (默认 auto: 续期目录直引, 其它复制) ----
+  case "${cert_mode:-auto}" in
+    copy|link|auto) cert_mode="${cert_mode:-auto}" ;;
+    *) _json_fail INVALID_ARGUMENT "--cert-mode 只允许 copy|link|auto (当前 '$cert_mode')" "null" 2; return 2 ;;
+  esac
 
   _kctl_require_root || return $?
   _kctl_require_installed || return $?
@@ -995,6 +1383,12 @@ _kctl_cmd_node_create() {
   [[ -n "$cert" ]] && _hargs+=(--cert "$cert" --key "$key")
   [[ -n "$obfs" ]] && _hargs+=(--obfs "$obfs")
   [[ -n "$bw" ]] && _hargs+=(--bandwidth "$bw")
+  [[ -n "$hop" ]] && _hargs+=(--hop "$hop")
+  [[ "$ech" == "on" ]] && _hargs+=(--ech on)
+  [[ -n "$ech_domain" ]] && _hargs+=(--ech-domain "$ech_domain")
+  [[ -n "$congestion" ]] && _hargs+=(--congestion "$congestion")
+  [[ -n "$bbr_profile" ]] && _hargs+=(--bbr-profile "$bbr_profile")
+  [[ -n "$cert" ]] && _hargs+=(--cert-mode "$cert_mode")
   _hy2_machine_call "${_hargs[@]}"
   local prc=$?
   # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
@@ -1332,6 +1726,7 @@ _kctl_server() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
     nodes)  _kctl_cmd_server_nodes ;;
+    certs)  _kctl_cmd_server_certs ;;
     node)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -1378,8 +1773,8 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|node|config|relay|shunt)" "null" 2 ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|node|config|relay|shunt)" "null" 2 ;;
   esac
 }
 
@@ -1443,7 +1838,7 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server {nodes|certs|node create|node delete|config validate|relay list|shunt ...} ..." >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?

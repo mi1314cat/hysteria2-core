@@ -37,26 +37,26 @@
 
 | # | 能力 | 状态 | 一句话解释 | 代码证据 |
 |---|---|---|---|---|
-| 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`，新装随机挑一个没被占的 | `hy2-panel-b.sh:195, 969` |
-| 3.2 | 端口跳跃（port hopping） | ✅ 已实现 | 一次开 1000 个 UDP 端口，客户端在这些端口间来回跳，抗封锁 | `hy2-panel-b.sh:517, 969, 1019, 1239, 1260` |
-| 3.3 | `obfs` / salamander | ✅ 已实现 | 给流量套一层，让包看起来不像 HY2（只是混淆、不加密） | `hy2-panel-b.sh:564, 958-962, 1023, 1277` |
-| 3.4 | `ECH`（加密 SNI） | ✅ 已实现 | 把 SNI 也加密，middlebox 看不到你访问哪个域名；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:582, 905-921, 964-966, 1187-1194, 2005` |
-| 3.5 | SNI 派生 | ✅ 已实现 | 客户端 SNI 自动取证书里的域名；取不到才用伪装域名 | `hy2-panel-b.sh:254, 1010-1012, 1153-1157` |
-| 3.6 | `pinSHA256` / `insecure` | ✅ 已实现 | 自签证书时锁死证书指纹，防中间人；真证书则正常校验证书链 | `hy2-panel-b.sh:1203, 1272, 2003, 1015` |
-| 3.7 | 带宽 `up/down` 与 Brutal | ✅ 已实现 | 填了带宽就走 Brutal（按设定速率硬发），不填就走 BBR | `hy2-panel-b.sh:664-704, 705-736, 763-791, 737-758` |
-| 3.8 | `congestion`（bbr/reno/profile） | ✅ 已实现（**本次修正字段名**） | 选拥塞控制算法；`profile` 原来是死字段，已改为内核认的 `bbrProfile` | `hy2-panel-b.sh:753, 788` |
-| 3.9 | `disableLossCompensation` | ✅ 已实现 | 关掉 Brutal 的"丢包时偷偷多发"补偿 | `hy2-panel-b.sh:747, 779` |
-| 3.10 | `ignoreClientBandwidth` | ✅ 已实现（服务端专属） | 服务端不理客户端报的带宽，自己说了算 | `hy2-panel-b.sh:692-693, 777` |
-| 3.11 | Chrome Parrot | ✅ 已实现（客户端专属） | 让 QUIC 握手看起来像 Chrome 浏览器，默认开 | `hy2-panel-b.sh:756, 3359-3394, 637-648, 1365` |
-| 3.12 | QUIC 参数 | 🟡 部分实现 | 窗口/超时是**写死的**，没有菜单也没有 kctl 参数 | `hy2-panel-b.sh:988-995`（另见 `1420-1425`） |
-| 3.13 | `masquerade` 伪装反代 | ✅ 已实现 | 有人用浏览器打开你的域名，就把某个真网站原样反代给他看 | `hy2-panel-b.sh:979-984, 1412-1416, 3439-3450` |
-| 3.14 | **中转** `tcpForwarding`/`udpForwarding` | ✅ 已实现（客户端方向） | 本机开端口 → 经隧道 → 服务器网络里的某个地址 | `hy2-panel-b.sh:2694-2741, 2715-2739` |
-| 3.15 | `relay_*`（中继服务端/客户端/单元） | ✅ 已实现 | 中继的"配置文件 + 生成 + systemd 单元 + 启停"一整套 | `hy2-panel-b.sh:2629-2881` |
-| 3.16 | 分流 `acl` + `outbounds` | ✅ 已实现（只写 legacy inline 语法） | 按规则把流量分给 direct/reject/socks5/http 出站 | `hy2-panel-b.sh:2994-3781` |
-| 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:1697, 1106-1134, 1466-1573` |
-| 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3216-3398` |
+| 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`，新装随机挑一个没被占的 | `hy2-panel-b.sh:195, 1398` |
+| 3.2 | 端口跳跃（port hopping） | ✅ 已实现 | 一次开 1000 个 UDP 端口，客户端在这些端口间来回跳，抗封锁 | `hy2-panel-b.sh:954, 1398, 1448, 1668, 1689` |
+| 3.3 | `obfs` / salamander | ✅ 已实现 | 给流量套一层，让包看起来不像 HY2（只是混淆、不加密） | `hy2-panel-b.sh:998, 1387-1391, 1452, 1706` |
+| 3.4 | `ECH`（加密 SNI） | ✅ 已实现 | 把 SNI 也加密，middlebox 看不到你访问哪个域名；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:1016, 1333-1349, 1393-1395, 1616-1623, 2488` |
+| 3.5 | SNI 派生 | ✅ 已实现 | 客户端 SNI 自动取证书里的域名；取不到才用伪装域名 | `hy2-panel-b.sh:254, 1439-1441, 1582-1586` |
+| 3.6 | `pinSHA256` / `insecure` | ✅ 已实现 | 自签证书时锁死证书指纹，防中间人；真证书则正常校验证书链 | `hy2-panel-b.sh:1632, 1701, 2486, 1444` |
+| 3.7 | 带宽 `up/down` 与 Brutal | ✅ 已实现 | 填了带宽就走 Brutal（按设定速率硬发），不填就走 BBR | `hy2-panel-b.sh:1091-1131, 1132-1163, 1190-1218, 1164-1185` |
+| 3.8 | `congestion`（bbr/reno/profile） | ✅ 已实现（**本次修正字段名**） | 选拥塞控制算法；`profile` 原来是死字段，已改为内核认的 `bbrProfile` | `hy2-panel-b.sh:1180, 1215` |
+| 3.9 | `disableLossCompensation` | ✅ 已实现 | 关掉 Brutal 的"丢包时偷偷多发"补偿 | `hy2-panel-b.sh:1174, 1206` |
+| 3.10 | `ignoreClientBandwidth` | ✅ 已实现（服务端专属） | 服务端不理客户端报的带宽，自己说了算 | `hy2-panel-b.sh:1619-1647` |
+| 3.11 | Chrome Parrot | ✅ 已实现（客户端专属） | 让 QUIC 握手看起来像 Chrome 浏览器，默认开 | `hy2-panel-b.sh:1183, 3842-3877, 1064-1075, 1794` |
+| 3.12 | QUIC 参数 | 🟡 部分实现 | 窗口/超时是**写死的**，没有菜单也没有 kctl 参数 | `hy2-panel-b.sh:1808-1860` |
+| 3.13 | `masquerade` 伪装反代 | ✅ 已实现 | 有人用浏览器打开你的域名，就把某个真网站原样反代给他看 | `hy2-panel-b.sh:1808-1860, 1650-1660` |
+| 3.14 | **中转** `tcpForwarding`/`udpForwarding` | ✅ 已实现（客户端方向） | 本机开端口 → 经隧道 → 服务器网络里的某个地址 | `hy2-panel-b.sh:3177-3224, 3198-3222` |
+| 3.15 | `relay_*`（中继服务端/客户端/单元） | ✅ 已实现 | 中继的"配置文件 + 生成 + systemd 单元 + 启停"一整套 | `hy2-panel-b.sh:3112-3364` |
+| 3.16 | 分流 `acl` + `outbounds` | ✅ 已实现（只写 legacy inline 语法） | 按规则把流量分给 direct/reject/socks5/http 出站 | `hy2-panel-b.sh:4943-5085` |
+| 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:2360-2529, 1992-1937` |
+| 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3699-3881` |
 | 3.19 | 日志注入与清理 | ✅ 已实现 | 把服务端日志落到文件并按天裁剪（`log.sh`/`unlog.sh`） | `log.sh:1-227, unlog.sh:1-177` |
-| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + **本次新增中继与分流只读** | `kctl.sh` 全文 |
+| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + **本次新增 `server certs`、建节点 hop/ech/congestion/cert-mode** | `kctl.sh` 全文 |
 
 ---
 
@@ -64,7 +64,7 @@
 
 1. **先摸中继（§3.14）**——这是你问的那个"中转"。用一台能连服务器的客户端机器，就能把「服务器能看到、你本地看不到」的端口（比如服务器上的 `127.0.0.1:8080`、内网的 `10.0.0.6:6600`）搬到本地来用。入口在 **`2 客户端 → 9 中继管理`**，做完 5 步就能跑。
 2. **再摸分流（§3.16）**——想让"国内 IP 直连、Netflix 走另一个代理"就用它。入口在 **`1 服务端 → 5 分流管理`**。**菜单里改完会重启该节点（断几秒）；菜单与 kctl 写操作都会先备份到 `/tmp/hy2-shunt-bak`，kctl 还能"先加规则、最后跑一次 apply"。**
-3. **端口跳跃（§3.2）**——如果你的端口经常被墙，这是最便宜的续命手段，装节点时顺手选上就行（**只能在交互菜单里开，kctl 建节点开不了**）。
+3. **端口跳跃（§3.2）**——如果你的端口经常被墙，这是最便宜的续命手段。交互菜单里装节点时顺手选；PCC / 脚本可以用 `kctl.sh server node create --hop 30000-31000` 开（**这条以前开不了，本次已补齐**）。
 
 ---
 
@@ -72,7 +72,7 @@
 
 ### 3.1 监听端口
 
-- **是什么**：服务端在这台机器的哪个 UDP 端口等别人连。写在节点 yaml 的 `listen: ":端口"`（`hy2-panel-b.sh:969`）。
+- **是什么**：服务端在这台机器的哪个 UDP 端口等别人连。写在节点 yaml 的 `listen: ":端口"`（`hy2-panel-b.sh:1398`）。
 - **什么时候用**：必填，没得选。不填端口时面板会用 `generate_port` 随机挑一个 10000-20000 之间、`ss` 显示没被占用的端口（`hy2-panel-b.sh:195-224`，生成后还会再问你要不要自定义）。
 - **怎么填**：`1 服务端 → 1 多节点管理 → 2 新增节点`，或整机重装时的安装流程，或 `kctl.sh server node create --port`。
 - **风险**：换端口 = 所有客户端都要重新导入；云厂商安全组/防火墙要**同时**放行 UDP（HY2 走 QUIC/UDP，不是 TCP）。
@@ -83,24 +83,24 @@
 - **解决什么问题**：单端口容易被 QoS/封锁打点，跳跃让封锁方很难持续命中，换端口不用改配置。
 - **什么时候用**：端口经常被墙、UDP 被限速；**别用**在云厂商安全组上限很严的机器（整段要放行）、或端口跨度开得过大（几万个端口 = 上万条防火墙规则）。
 - **参数怎么填**：
-  - 范围格式 `起始-结束`，要求 `1024 ≤ 起始 ≤ 结束 ≤ 65535`（`hy2-panel-b.sh:539`）；
-  - **起始端口就是主监听端口**（`hy2-panel-b.sh:554`，`PORT=$start`），别人首要连的是它；
-  - 默认建议 `30000-31000`；跨度 >10000 会警告（`hy2-panel-b.sh:541`）。
-- **三道防呆**（都在 `ask_port_hopping` 里，`hy2-panel-b.sh:517-559`）：① 与 `ss` 里已监听的 UDP 端口冲突 → 拒绝；② `iptables -t nat -S PREROUTING` 里已有该段 dport 规则 → 拒绝（怕和内核自动规则打架）；③ 没有 `nft`/`iptables` 时警告"内核配不了转发"。
+  - 范围格式 `起始-结束`，要求 `1024 ≤ 起始 ≤ 结束 ≤ 65535`（校验唯一实现在 `hop_validate_range`，`hy2-panel-b.sh:1327-1342`）；
+  - **起始端口就是主监听端口**（`hy2-panel-b.sh:988`，`PORT="$HOP_START"`），别人首要连的是它；
+  - 默认建议 `30000-31000`；跨度 >10000 只警告（交互菜单）/ 直接拒绝（kctl `--hop`，exit 2）（`hy2-panel-b.sh:910-913`）。
+- **三道防呆**（都在 `ask_port_hopping` 里，`hy2-panel-b.sh:1383-1421`）：① 与 `ss` 里已监听的 UDP 端口冲突 → 拒绝；② `iptables -t nat -S PREROUTING` 里已有该段 dport 规则 → 拒绝（怕和内核自动规则打架）；③ 没有 `nft`/`iptables` 时警告"内核配不了转发"。
 - **菜单**：`4 系统与内核 → 3 整机初始化/重装`（会问）或 `1 服务端 → 1 多节点管理 → 2 新增节点`（会问）。**没有独立开关菜单**，建节点时顺手选。
-- **kctl**：❌ **不支持**——`server node create` 没有跳跃参数（`node_add_noninteractive` 里 `HOP_RANGE=""` 写死，`hy2-panel-b.sh:1522`）。
+- **kctl**：✅ 支持（本次新增）——`kctl.sh server node create --hop 30000-31000`。校验在 kctl 与面板 `hop_validate_range` 两处（同一套规则）：格式 `数字-数字`、`1024 ≤ 起 ≤ 止 ≤ 65535`、跨度 ≤ 10000；非法 → `INVALID_ARGUMENT` / exit 2 且不写任何文件。**起点即主监听端口**，所以 `--port` 可省略；若同时给了 `--port` 则必须等于起点，否则 exit 2。实测内核 v2.14.0 接受 `listen: ":35100-35110"` 并打印 `server up and running`（证据 `/tmp/hy2-params/`）。
 - **客户端侧三种写法**（都会自动生成，不用你手写）：
-  - mihomo/Clash：`ports: 30000-31000` + `hop-interval: 10`（`hy2-panel-b.sh:1019, 1260`）；
-  - 官方内核：`transport.udp.hopInterval: 30s`（`hy2-panel-b.sh:1239, 2013`）；
-  - 分享链接：末尾 `&mport=30000-31000`（`hy2-panel-b.sh:1240, 1306`）。
+  - mihomo/Clash：`ports: 30000-31000` + `hop-interval: 10`（`hy2-panel-b.sh:1448, 1689`）；
+  - 官方内核：`transport.udp.hopInterval: 30s`（`hy2-panel-b.sh:1668, 2496`）；
+  - 分享链接：末尾 `&mport=30000-31000`（`hy2-panel-b.sh:1669, 1735`）。
 - **风险**：① 防火墙后端缺失 → 内核起不来或只有首端口可用（客户端连其它端口全失败）；② 安全组只放行了首端口 → 跳跃等于没开；③ 跳跃开着时，客户端写的 `hopInterval` 是**固定 30s**，不支持 `minHopInterval/maxHopInterval` 随机区间（内核支持，但面板不生成）；④ 关掉跳跃后内核会自动清理防火墙规则，但如果进程被 `kill -9` 可能残留，需要手工清。
 
 ### 3.3 `obfs` / salamander 混淆
 
 - **是什么**：在 QUIC 之外再包一层"乱码化"（salamander 模式），让流量特征不像标准 HY2 握手。**只混淆、不加密**——安全性仍靠 TLS。
 - **什么时候用**：所在网络能识别 HY2 特征并限速/阻断时。**别用**在本来就很通畅的线路：多一层封装会掉一点性能，而且"全随机流量"本身在某些环境里反而更显眼。
-- **参数怎么填**：只要一个密码，面板自动生成 `openssl rand -hex 16`（32 位十六进制，`hy2-panel-b.sh:564-577`）。kctl 可以自己指定：`--obfs <密码>`（只允许 `A-Za-z0-9._~+/=-`，1-128 位，`hy2-panel-b.sh:1483-1485`）。
-- **写进 yaml**：服务端 `obfs: {type: salamander, salamander: {password: ...}}`（`hy2-panel-b.sh:958-962`）；客户端 mihomo `obfs: salamander` + `obfs-password`（`1023`）；官方内核同结构（`1277-1280`）；分享链接 `obfs=salamander&obfs-password=...`（`1027, 1294`）。
+- **参数怎么填**：只要一个密码，面板自动生成 `openssl rand -hex 16`（32 位十六进制，`hy2-panel-b.sh:998-1011`）。kctl 可以自己指定：`--obfs <密码>`（只允许 `A-Za-z0-9._~+/=-`，1-128 位，`hy2-panel-b.sh:1894-1896`）。
+- **写进 yaml**：服务端 `obfs: {type: salamander, salamander: {password: ...}}`（`hy2-panel-b.sh:1387-1391`）；客户端 mihomo `obfs: salamander` + `obfs-password`（`1452`）；官方内核同结构（`1706-1709`）；分享链接 `obfs=salamander&obfs-password=...`（`1027, 1294`）。
 - **菜单**：建节点/重装时问；**建完不能单独改**（要手改服务端 yaml + 所有客户端）。
 - **kctl**：`server node create --obfs <密码>`。
 - **风险**：① 服务端开了、客户端没开（或密码不一致）→ 直接连不上，报错不好懂；② 这是**单向绑定**：改了服务端密码，所有已分发出去的客户端全部失效；③ 跳跃和混淆可以叠加，但排障时建议先只开一个。
@@ -108,26 +108,64 @@
 ### 3.4 `ECH`（Encrypted Client Hello，加密 SNI）
 
 - **是什么**：正常 TLS 握手时，你访问的域名（SNI）是明文，middlebox 能看到并据此封锁。ECH 把内层 SNI 也加密，外面只露出一个"外层伪装域名"（`public-name`）。
-- **什么时候用**：域名/SNI 被精准封锁时。**别用**：① 客户端不是官方 hysteria 内核（mihomo/v2rayN 不认 `ech` 参数，`hy2-panel-b.sh:1035`）；② 内核 < 2.12.3；③ 你的证书是自签且客户端要靠"锁指纹"——ECH 与指纹锁定可以共存，但排障更麻烦。
+- **什么时候用**：域名/SNI 被精准封锁时。**别用**：① 客户端不是官方 hysteria 内核（mihomo/v2rayN 不认 `ech` 参数，`hy2-panel-b.sh:1464`）；② 内核 < 2.12.3；③ 你的证书是自签且客户端要靠"锁指纹"——ECH 与指纹锁定可以共存，但排障更麻烦。
 - **参数怎么填**：
-  - 开关 + 外层伪装域名：`ask_ech`（`hy2-panel-b.sh:582-635`）会先探测内核版本（`591-605`，低于 2.12.3 直接跳过），再让你选 public-name（默认=当前伪装域名，或 cloudflare/google/apple/microsoft/amazon，或自己输）。
-  - 密钥文件：安装时用 `hysteria ech --public-name <名> -o /etc/hysteria/ech.pem --overwrite` 生成（`905-921`）；节点级是 `/etc/hysteria/ech-<名>.pem`（`1387-1390`）。
-  - 客户端拿到的是"configList"（base64 串），写进客户端 `tls.ech`；服务端只写 `ech: {keyPath: <pem>}`（`964-966`）。
-  - 分享链接里是 `&ech=<base64>`，面板做了百分号编码（base64 里的 `+ / =` 会被第三方解析器吃掉，`hy2-panel-b.sh:1033-1035`）。
+  - 开关 + 外层伪装域名：`ask_ech`（`hy2-panel-b.sh:1016-1074`）会先探测内核版本（`ech_version_ok`，`hy2-panel-b.sh:919-930`；低于 2.12.3 直接跳过），再让你选 public-name（默认=当前伪装域名，或 cloudflare/google/apple/microsoft/amazon，或自己输）。
+  - 密钥文件：安装时用 `hysteria ech --public-name <名> -o /etc/hysteria/ech.pem --overwrite` 生成（`hy2-panel-b.sh:1334-1345`）；节点级是 `/etc/hysteria/ech-<名>.pem`（`hy2-panel-b.sh:1812-1822`）。
+  - 客户端拿到的是"configList"（base64 串），写进客户端 `tls.ech`；服务端只写 `ech: {keyPath: <pem>}`（`1393-1395`）。
+  - 分享链接里是 `&ech=<base64>`，面板做了百分号编码（base64 里的 `+ / =` 会被第三方解析器吃掉，`hy2-panel-b.sh:1462-1464`）。
 - **菜单**：建节点/重装时问（`1 服务端 → 1 → 2`，`4 系统与内核 → 3`）。
-- **kctl**：❌ 不支持（`node_add_noninteractive` 里 `ECH_ENABLED=false` 写死）。
-- **风险**：① 客户端换成 mihomo 之类的会**忽略** ech 参数，然后因为 SNI 被打而连不上，很难查；② 外层域名要挑"没被墙、支持 ECH"的大站，乱填等于没开；③ 换 ECH 密钥 = 所有客户端都要重新导入链接；④ 面板解析 configList 时先用 PEM 里的 `BEGIN ECH CONFIGS`，拿不到就退回从 `hysteria ech` 的 stdout 抓长 base64（`913-914`）——万一两个都失败，链接就不带 ech，只会给一句警告。
+- **kctl**：✅ 支持（本次新增）——`--ech on|off`，可配 `--ech-domain cloudflare.com` 指定外层 `public-name`（默认=伪装域名）。版本闸门在面板里用**真内核版本**判：`ech_version_ok`（`hy2-panel-b.sh:1345-1359`）要求 ≥ 2.12.3，否则 `--ech on` 直接 exit 2；密钥由唯一实现 `ech_gen_pem`（`hy2-panel-b.sh:1362-1376`）生成到 `/etc/hysteria/ech-<节点>.pem`（`root:hysteria 0640`）。实测 v2.14.0 + `ech: keyPath:` 能 `server up and running`。
+- **风险**：① 客户端换成 mihomo 之类的会**忽略** ech 参数，然后因为 SNI 被打而连不上，很难查；② 外层域名要挑"没被墙、支持 ECH"的大站，乱填等于没开；③ 换 ECH 密钥 = 所有客户端都要重新导入链接；④ 面板解析 configList 时先用 PEM 里的 `BEGIN ECH CONFIGS`，拿不到就退回从 `hysteria ech` 的 stdout 抓长 base64（`hy2-panel-b.sh:938-941`）——万一两个都失败，链接就不带 ech，只会给一句警告。
 
 ### 3.5 SNI 与证书（自签 / 真证书 / SNI 派生）
 
-- **是什么**：HY2 的 `sni` 必须**等于服务端 TLS 证书里的域名（CN 或 SAN）**，否则 QUIC 握手直接报 `CRYPTO_ERROR 0x150`（代码注释里踩过这个坑：`hy2-panel-b.sh:1151-1152`）。
-- **三种证书来源**（`ask_cert`，`hy2-panel-b.sh:392-515`）：
-  1. **自签**（默认）：`openssl req -x509`，CN/SAN = 伪装域名，36500 天（`hy2-panel-b.sh:794-804`）。多节点每个节点单独一张 `server-<名>.crt/.key`（`1328-1340`）。
-  2. **扫描本机已有证书**：`scan_certs` 会去找 `/etc/letsencrypt`、`/root/.acme.sh`、`/etc/nginx` 等目录里"未过期"的证书（`hy2-panel-b.sh:290-390`），并标出"⚑在用"。
+- **是什么**：HY2 的 `sni` 必须**等于服务端 TLS 证书里的域名（CN 或 SAN）**，否则 QUIC 握手直接报 `CRYPTO_ERROR 0x150`（代码注释里踩过这个坑：`hy2-panel-b.sh:1580-1581`）。
+- **三种证书来源**（`ask_cert`，`hy2-panel-b.sh:1193-1317`）：
+  1. **自签**（默认）：`openssl req -x509`，CN/SAN = 伪装域名，36500 天（`hy2-panel-b.sh:1221-1232`）。多节点每个节点单独一张 `server-<名>.crt/.key`（`1757-1769`）。
+  2. **扫描本机已有证书**：`scan_certs` 会去找 `/etc/letsencrypt`、`/root/.acme.sh`、`/etc/nginx` 等目录里"未过期"的证书（`hy2-panel-b.sh:290-764`），并标出"⚑在用"。
   3. **手动填路径**。
-- **SNI 派生规则**（这是"自动"的关键）：导出客户端时先 `extract_cert_domain` 读证书的 SAN→CN（`254-265`），读到像域名就用它；读不到才退回伪装域名（`1151-1154`，以及单节点路径 `1007-1009`）。
+- **装进 `/etc/hysteria/` 的两种方式**：**复制（copy）**或**直引（link 符号链接）**，见下面 §3.5.1。唯一实现是 `cert_install_core`（`hy2-panel-b.sh:1018-1187`），交互菜单与 kctl 都调它，不再各写一份 `cp/chown`。
+- **SNI 派生规则**（这是"自动"的关键）：导出客户端时先 `extract_cert_domain` 读证书的 SAN→CN（`254-265`），读到像域名就用它；读不到才退回伪装域名（`1580-1583`，以及单节点路径 `1436-1438`）。
 - **什么时候该用真证书**：你有正式域名 + 证书（客户端能正常校验证书链，不用 `insecure`），抗审查更好，也不怕客户端被中间人。**没有真证书就用自签**，面板会自动给客户端加"跳过校验 + 锁指纹"。
-- **风险**：① 自签证书换成真证书（或反过来）→ 所有客户端要重新导入（SNI 和校验方式都变了）；② 伪装域名改了会**重签自签证书**（`3439-3450`），同样要让所有客户端重新导入；③ 面板**不做 ACME 自动签发**，证书过期要你自己换。
+- **风险**：① 自签证书换成真证书（或反过来）→ 所有客户端要重新导入（SNI 和校验方式都变了）；② 伪装域名改了会**重签自签证书**（`hy2-panel-b.sh:1650-1660` 改 CN），同样要让所有客户端重新导入；③ 面板**不做 ACME 自动签发**，证书过期要你自己换。
+
+#### 3.5.1 证书直引（link）vs 复制（copy）—— 续期链路怎么走
+
+这是"真证书 + 自动续期"最容易踩的坑，单独讲清楚。
+
+**问题**：面板以前一律**复制**一份到 `/etc/hysteria/cert-<域名>.crt`。复制件是**死**的：`/home/web/certs/`、`/root/.acme.sh/`、`/etc/letsencrypt/live/` 里的原证书续期后，复制件还是旧内容 → 节点在证书过期后握手失败，而且往往**等到重启/客户端重连才暴露**。
+
+**两种模式的差别**：
+
+| 模式 | `/etc/hysteria/` 里放什么 | 续期后 | 权限要求 | 什么时候用 |
+|---|---|---|---|---|
+| `copy`（复制） | 普通文件副本（证书 `0644`、私钥 `0640`，属主 `root:hysteria`） | **不跟随**，副本变旧；靠 `kctl server nodes` 的 `cert_stale=true` 或 `server certs` 发现，然后重新复制/重建节点 | 目标目录可写 + 能改属主 | 证书是"一次性"的（手工丢在某个目录），或你就是要冻结住 |
+| `link`（直引） | **符号链接** `cert-<域名>.crt -> /home/web/certs/xxx_cert.pem` | **自动跟随**：链接始终指向同一路径，续期写的就是那个路径（**换 inode 也不影响**，符号链接按路径解析） | 源文件必须让 `hysteria` 用户可读（见下） | 源证书在**续期管理**的目录里（`/home/web/certs`、`/root/.acme.sh`、`/etc/letsencrypt/live`、caddy 目录、任何 `*/certs/*`） |
+
+**默认值**：`--cert-mode auto`（不写这个参数就是 auto）按源路径判断——落在上面那些续期目录里用 `link`，否则用 `copy`。交互菜单同样走 auto。要强制就显式 `--cert-mode copy|link`。**默认值写进了 `kctl capabilities` 的 `server.node.create.defaults`。**
+
+**hysteria 什么时候读证书**：**只在启动时**（`hysteria server -c` 解析配置时把证书/私钥读进内存）。
+
+> 所以：续期成功后**必须重启该节点**（`systemctl restart hysteria-server@<节点>`，default 是 `hysteria-server`）才生效。链接自动指向新内容 ≠ 运行中的进程自动换证书。
+
+**link 模式的权限怎么解决**（hysteria 以 `hysteria` 用户运行；RN 实测 `/home/web/certs/xxx_key.pem` 是 `600 root:root`，**私钥对 hysteria 不可读**）。`cert_install_core` 的顺序是"尽力而为，但如实报告"，且**不放宽到 0644 全世界可读**：
+
+1. 先查**路径遍历**：源路径只要有一级目录对 `hysteria` 缺 `x` 位（`/root/...`、`700` 目录等），**直接失败**并指出是哪个目录、缺什么（不会先乱改权限再失败）；
+2. 再查读权限：能读就跳过；不能读就 `setfacl -m u:hysteria:r-- <文件>`；
+3. 没有 `setfacl`/文件系统不支持 ACL → 退路 `chgrp <hysteria 主组>` + `chmod g+r`（暴露面等价，改了什么都写进返回的 `cert_note`）；
+4. 还是读不到 → **拒绝 link 模式并报错**，**绝不静默降级成 copy**（那正是要避免的坑）；真想要副本请显式 `--cert-mode copy`；
+5. 源在续期目录时，额外尝试 `setfacl -d -m u:hysteria:r-- <目录>`（**默认 ACL**，让续期新建的文件自动带读权限）；设不了就警告"续期后可能要重新授权"。
+
+**怎么尽早发现"副本已落后 / 权限掉了"**：
+
+- `kctl.sh server nodes`：每节点多出 `cert_mode`（`copy`/`link`/`selfsigned`/`in-place`）、`cert_source`、`cert_stale`（**副本与源内容不一致 = true**；link 模式恒 `null`，因为"副本"这个概念不存在）、`cert_readable_by_service` / `cert_key_readable_by_service`（`null` = 无法判定）、`cert_notes[]`（人话）；
+- `kctl.sh server certs`（本次新增，**只读**）：列出 `/etc/hysteria` 里每个证书/私钥/ECH 密钥的 `mode`、`source`、`stale`、`readable_by_service`、`used_by`（被哪些节点引用），外加 `stale_count`/`unreadable_count`/`source_missing_count`；
+- 老节点（没有元数据）也能看出来：按域名去 `/home/web/certs/<域名>_cert.pem`、`/etc/letsencrypt/live/<域名>/fullchain.pem`、`/root/.acme.sh/...` 猜源（`cert_source_guessed=true`）。
+
+**元数据放哪**：`/root/catmi/hy2/certmeta/<节点>.json`（面板自己的产物目录，**不写进 `/etc/hysteria`**，内核不会去解析）。记 `mode`/源路径/安装时间/源与副本的 sha256，`server nodes` 靠它判断"副本是不是落后了"。
+
+**取舍**：`link` 少一次复制、自动跟随续期，但把"源文件可读"绑到了 `hysteria` 用户身上（续期工具换了文件模式就可能读不到，`server nodes` 会点出来）；`copy` 简单、与源解耦，但**续期后必须重新复制**。**没有自动续期 → 两种都行；有自动续期 → 用 link。**
 
 ### 3.6 `pinSHA256` / `insecure`
 
@@ -135,7 +173,7 @@
   - `insecure: true`（mihomo 叫 `skip-cert-verify`）：不校验证书，谁都能冒充；
   - `pinSHA256`（mihomo 叫 `fingerprint`）：只认这一张证书的指纹，中间人拿不到私钥就冒充不了。
 - **本项目怎么做的**（自签时**两者都给**，真证书时**都不给**）：
-  - 指纹算法：证书 DER 的 `sha256sum`（`hy2-panel-b.sh:1004, 1157`）；
+  - 指纹算法：证书 DER 的 `sha256sum`（`hy2-panel-b.sh:1433, 1586`）；
   - 官方内核写法：`tls.pinSHA256: AB:CD:...`（大写、冒号分隔，`1194-1205, 2003`）；
   - mihomo 写法：`fingerprint: abcdef...`（小写裸十六进制，`1015, 1259`）；
   - 分享链接：`insecure=1` + `&pin=<裸十六进制>`（`1194-1205, 1061`）。
@@ -148,58 +186,58 @@
 - **方向怎么读**（最容易搞反的地方）：
   - `client.up` = 客户端 → 服务端；`server.down` 是同一件事；
   - `client.down` = 服务端 → 客户端；`server.up` 是同一件事；
-  - 面板换算写过两处：导出时 `server.down → client.up`、`server.up → client.down`（`hy2-panel-b.sh:1222-1235`），单节点路径同理（`1039-1044`）。
+  - 面板换算写过两处：导出时 `server.down → client.up`、`server.up → client.down`（`hy2-panel-b.sh:1651-1664`），单节点路径同理（`1468-1473`）。
 - **参数怎么填**：
-  - 单位必须是"数字 + 空格 + bps/kbps/mbps/gbps"（1000 进制），交互输入支持 `100 mbps` / `2 gbps` / `500000 kbps`（`bw_read_field`，`hy2-panel-b.sh:649-662`）；
-  - 客户端侧面板允许只填数字，会自动补 ` mbps`（`hy2-panel-b.sh:741-742`）；
+  - 单位必须是"数字 + 空格 + bps/kbps/mbps/gbps"（1000 进制），交互输入支持 `100 mbps` / `2 gbps` / `500000 kbps`（`bw_read_field`，`hy2-panel-b.sh:1076-1089`）；
+  - 客户端侧面板允许只填数字，会自动补 ` mbps`（`hy2-panel-b.sh:1168-1169`）；
   - **宁小勿大**：填得比实际带宽高，Brutal 会一直按这个速率硬发，结果是丢包、延迟飙升、比不填还慢；
-  - 只填一个方向 → 该方向 Brutal，另一方向 BBR（官方语义），面板也允许（`hy2-panel-b.sh:1185-1196`）。
+  - 只填一个方向 → 该方向 Brutal，另一方向 BBR（官方语义），面板也允许（`hy2-panel-b.sh:1614-1625`）。
 - **默认值持久化**：`/root/catmi/hy2/bw.env`，初始 `CLIENT_BW_UP=45` / `CLIENT_BW_DOWN=150`（`hy2-panel-b.sh:41-56`）。改它：主菜单 `b`，或 `2 客户端 → 8 带宽默认值`（`bw_menu`，`67-123`）。
-- **"同时写入服务端限速"**（`CLIENT_AS_SERVER_LIMIT`）：打开后，服务端配置也会按对偶方向写一份 `bandwidth`（`hy2-panel-b.sh:763-771`）。**什么时候用**：想用 Brutal 抢带宽；**什么时候别用**：多用户共享/怕被投诉抢带宽。
+- **"同时写入服务端限速"**（`CLIENT_AS_SERVER_LIMIT`）：打开后，服务端配置也会按对偶方向写一份 `bandwidth`（`hy2-panel-b.sh:1190-1198`）。**什么时候用**：想用 Brutal 抢带宽；**什么时候别用**：多用户共享/怕被投诉抢带宽。
 - **菜单**：服务端 `1 → 1 → 2`（建节点时问）/ `4 → 3`（重装）；客户端 `2 → 8`（默认值）、`2 → 2 → 1`（当前节点改带宽）。
-- **kctl**：`server node create --bandwidth up:down`（如 `--bandwidth 100mbps:200mbps`，`hy2-panel-b.sh:1529-1539`）。
-- **风险**：① 方向填反 = 上传按下载的带宽跑，体验极差；② 服务端同时有 `bandwidth` 和 `congestion: bbr` 时，**该方向仍然是 Brutal**，`congestion` 只管非 Brutal 方向（面板会提示，`hy2-panel-b.sh:1380-1382`）；③ 改服务端带宽必须重启该节点才生效。
+- **kctl**：`server node create --bandwidth up:down`（如 `--bandwidth 100mbps:200mbps`，`hy2-panel-b.sh:1986-1961`）。
+- **风险**：① 方向填反 = 上传按下载的带宽跑，体验极差；② 服务端同时有 `bandwidth` 和 `congestion: bbr` 时，**该方向仍然是 Brutal**，`congestion` 只管非 Brutal 方向（面板会提示，`hy2-panel-b.sh:1809-1811`）；③ 改服务端带宽必须重启该节点才生效。
 
 ### 3.8 `congestion`（bbr / reno / profile）
 
 - **是什么**：选拥塞控制算法，只在"该方向没走 Brutal"时才起作用。
 - **参数**：`congestion.type` = `bbr`（默认）/ `reno`；`bbr` 可带 `bbrProfile` = `standard`（默认）/ `conservative` / `aggressive`（官方文档与内核 `normalizeBBRProfile` 就这三个值，其它值会**报错**）。
-- **⚠️ 本次修掉的一个真 bug**：面板原来写的是 `profile: standard`，而内核字段名是 **`bbrProfile`**（`app/cmd/server.go` `mapstructure:"bbrProfile"`、`app/cmd/client.go` 同）。viper 解码**静默忽略**未知字段，所以过去选"稳妥/激进"其实一直是 `standard`——功能等于没生效。现已改为 `hy2-panel-b.sh:753`（客户端）和 `788`（服务端）。
-- **注意**：Brutal **不是** `congestion.type`，它是"填了 bandwidth 才启用"的算法（`hy2-panel-b.sh:662-663` 的注释是对的）。
-- **菜单**：`1 服务端 → 1 → 2`（建节点时问 `ask_srv_congestion`，`664-703`）；客户端 `2 客户端 → 2 当前节点设置 → 1 拥塞控制/带宽`（`cc_traffic_tune`，`2131-2175`）。
-- **kctl**：❌ 不支持（没有 `--congestion` 参数）。
+- **⚠️ 本次修掉的一个真 bug**：面板原来写的是 `profile: standard`，而内核字段名是 **`bbrProfile`**（`app/cmd/server.go` `mapstructure:"bbrProfile"`、`app/cmd/client.go` 同）。viper 解码**静默忽略**未知字段，所以过去选"稳妥/激进"其实一直是 `standard`——功能等于没生效。现已改为 `hy2-panel-b.sh:1180`（客户端）和 `1215`（服务端）。
+- **注意**：Brutal **不是** `congestion.type`，它是"填了 bandwidth 才启用"的算法（`hy2-panel-b.sh:1089-1090` 的注释是对的）。
+- **菜单**：`1 服务端 → 1 → 2`（建节点时问 `ask_srv_congestion`，`1091-1130`）；客户端 `2 客户端 → 2 当前节点设置 → 1 拥塞控制/带宽`（`cc_traffic_tune`，`2614-2658`）。
+- **kctl**：✅ 支持（本次新增）——`--congestion bbr|reno` + `--bbr-profile standard|aggressive|conservative`（`conservative` 就是菜单里的"稳妥"档，内核也认；`reno` 带 profile → exit 2）。字段名走内核的 `bbrProfile`（不是 `profile`）；实测 v2.14.0 接受 `standard/aggressive/conservative`，`bogus` 被内核拒绝，`brutal` 不是合法 `congestion.type`。
 - **风险**：① 你以前的节点 yaml 里如果写着 `profile: xxx`，它**现在也仍然无效**（要手工改成 `bbrProfile` 再重启）；② 官方建议**两端设成一致**，只改一端效果打折。
 
 ### 3.9 `disableLossCompensation`
 
 - **是什么**：Brutal 有个"丢包补偿"：发现丢包就多发一点，硬凑到设定速率。关掉它就严格按设定速率发。
 - **什么时候关**：线路质量差、越"补偿"越糟、或者你不想抢别人带宽。**默认保持开启**。
-- **怎么写**：在 `bandwidth:` 块里 `disableLossCompensation: true`（服务端 `hy2-panel-b.sh:776-779`，客户端 `747`）。
-- **菜单**：建节点时问（"Brutal 丢包补偿 1) 启用 2) 停用"，`hy2-panel-b.sh:695-701`）；客户端在导入节点的高级选项里问（`729-734`）。
+- **怎么写**：在 `bandwidth:` 块里 `disableLossCompensation: true`（服务端 `hy2-panel-b.sh:1203-1206`，客户端 `1174`）。
+- **菜单**：建节点时问（"Brutal 丢包补偿 1) 启用 2) 停用"，`hy2-panel-b.sh:1122-1128`）；客户端在导入节点的高级选项里问（`1156-1161`）。
 - **风险**：只影响**本机发出的方向**（官方语义 local to endpoint），别指望改一端能管住双向。
 
 ### 3.10 `ignoreClientBandwidth`
 
 - **是什么**：服务端"我说了算"开关。开了以后服务端完全忽略客户端申报的带宽，双方都退回各自的非 Brutal 控制器（`congestion` 里选的那个）。
 - **什么时候用**：多用户/共享机器，怕别人乱报带宽把线路占满。**别用**：你自己一个人用、想靠 Brutal 跑满带宽时——开了它 Brutal 就废了。
-- **位置**：服务端专属，写在 `bandwidth:` 块里（`hy2-panel-b.sh:776-777`）；只有开了服务端 bandwidth 才会问（`692-693`）。
+- **位置**：服务端专属，写在 `bandwidth:` 块里（`hy2-panel-b.sh:1203-1204`）；只有开了服务端 bandwidth 才会问（`1119-1120`）。
 - **菜单**：`1 服务端 → 1 → 2`（`ask_srv_congestion` 里问）；或 `2 客户端 → 8 带宽默认值` 里勾"同时写入服务端限速"后连带的 `SRV_IGNORE_CBW_ON`（`110-118`）。
-- **风险**：① 开了以后分享链接里的 `upmbps/downmbps` 只是"参考值"（导出时会提示，`hy2-panel-b.sh:1299-1301`）；② 客户端那边看起来"设置成功"但完全不生效，容易误判成线路问题。
+- **风险**：① 开了以后分享链接里的 `upmbps/downmbps` 只是"参考值"（导出时会提示，`hy2-panel-b.sh:1728-1730`）；② 客户端那边看起来"设置成功"但完全不生效，容易误判成线路问题。
 
 ### 3.11 Chrome Parrot（QUIC 握手伪装成 Chrome）
 
 - **是什么**：QUIC 握手包里有客户端指纹特征。Chrome Parrot 让 HY2 客户端的握手**长得像 Google Chrome**（默认开），抗指纹识别。
-- **什么时候关**：① 服务端证书是 **Ed25519** 时必须关（Chrome 不支持 Ed25519 签名，会 `CRYPTO_ERROR 0x128`，`hy2-panel-b.sh:1365` 会警告，`637-648` 会检测密钥类型）；② 你怀疑是 parrot 导致的握手怪问题。
+- **什么时候关**：① 服务端证书是 **Ed25519** 时必须关（Chrome 不支持 Ed25519 签名，会 `CRYPTO_ERROR 0x128`，`hy2-panel-b.sh:1794` 会警告，`1064-1075` 会检测密钥类型）；② 你怀疑是 parrot 导致的握手怪问题。
 - **代价**：开了以后部分 QUIC 参数会被 Chrome 的值覆盖（`maxIdleTimeout` 固定 30s、初始接收窗口用 Chrome 的值），官方文档明确写了。
-- **怎么写**：客户端 `quic: {disableChromeParrot: true}`（`hy2-panel-b.sh:756`），**默认不写=开启**。
-- **菜单**：`2 客户端 → 2 当前节点设置 → 2 Chrome Parrot`（`cli_parrot_toggle`，`3359-3394`）；导入节点时的高级选项也能选（`2069-2075`）。
+- **怎么写**：客户端 `quic: {disableChromeParrot: true}`（`hy2-panel-b.sh:1183`），**默认不写=开启**。
+- **菜单**：`2 客户端 → 2 当前节点设置 → 2 Chrome Parrot`（`cli_parrot_toggle`，`3842-3877`）；导入节点时的高级选项也能选（`2552-2558`）。
 - **kctl**：❌ 不支持。
 - **风险**：① 关掉后 QUIC 指纹是"标准 hysteria"，更容易被识别；② 改了必须**重启客户端**才生效（菜单会提示）。
 
 ### 3.12 QUIC 参数（🟡 部分实现）
 
 - **是什么**：流/连接的接收窗口、空闲超时、入站流上限、是否禁用路径 MTU 发现。
-- **现状**：`create_server_config` 里**写死**了一套（`hy2-panel-b.sh:988-995`）：
+- **现状**：`create_server_config` 里**写死**了一套（`hy2-panel-b.sh:1417-1424`）：
 
   ```yaml
   quic:
@@ -212,7 +250,7 @@
     disablePathMTUDiscovery: false
   ```
 
-  `node_add`（交互新增节点）另有一套手写 heredoc，几乎一样，但**少了 `disablePathMTUDiscovery`**（`hy2-panel-b.sh:1420-1425`）——不影响可用性（内核默认就是 false），属于历史分叉。
+  `node_add`（交互新增节点）另有一套手写 heredoc，几乎一样，但**少了 `disablePathMTUDiscovery`**（`hy2-panel-b.sh:1418-1423`）——不影响可用性（内核默认就是 false），属于历史分叉。
 - **怎么改**：只能手改 `/etc/hysteria/<节点>.yaml` 再 `systemctl restart`。**没有菜单、没有 kctl 参数**。
 - **什么时候该动**：大带宽长肥管道（跨国/大 RTT）想跑满，可以适当调大窗口；**别乱动** `maxIdleTimeout`（调太小会让长连接反复断）。
 - **风险**：手改不同步会导致"这个节点可以那个节点不行"；改完必须重启，断几秒。
@@ -220,10 +258,10 @@
 ### 3.13 `masquerade` 伪装反代
 
 - **是什么**：有人直接用浏览器访问 `https://<你的域名>:<端口>` 时，HY2 会把请求**反向代理**到另一个真网站，让他看到正常网页，不像"这是个代理服务器"。
-- **本项目写法**（只有 proxy 模式）：`masquerade: {type: proxy, proxy: {url: https://<伪装域名>, rewriteHost: true}}`（`hy2-panel-b.sh:979-984, 1412-1416`）。内核还支持 `file`/`string` 模式，**面板不生成**。
+- **本项目写法**（只有 proxy 模式）：`masquerade: {type: proxy, proxy: {url: https://<伪装域名>, rewriteHost: true}}`（`hy2-panel-b.sh:1408-1413, 1410-1845`）。内核还支持 `file`/`string` 模式，**面板不生成**。
 - **伪装域名怎么选**（`select_masq_domain`，`226-252`）：默认 `bing.com`，也可选常见大站或自己输。要求：**能正常 443 响应、没被墙、不是你自己要用的站**。
-- **联动关系（重要）**：伪装域名一个值同时决定三件事——自签证书的 CN/SAN、`masquerade.proxy.url`、客户端 SNI。改一处必须三处一起改，面板的"修改伪装域名"做了联动（`3439-3450`）：重签自签证书 + `sed` 改 masquerade url + 改客户端 sni + 重启服务。
-- **菜单**：`1 服务端 → 1 → 7 修改节点配置`（**只对 default 节点**，其它节点会提示你手工改，`2951-2961`）。
+- **联动关系（重要）**：伪装域名一个值同时决定三件事——自签证书的 CN/SAN、`masquerade.proxy.url`、客户端 SNI。改一处必须三处一起改，面板的"修改伪装域名"做了联动（`3922-3933`）：重签自签证书 + `sed` 改 masquerade url + 改客户端 sni + 重启服务。
+- **菜单**：`1 服务端 → 1 → 7 修改节点配置`（**只对 default 节点**，其它节点会提示你手工改，`3434-3444`）。
 - **风险**：① 改伪装域名 = 重签自签证书 = **所有客户端要重新导入**；② 反代目标挂了/超时，只能看到 404/502（不影响代理本身可用）；③ 只对 default 节点有交互式改动入口，多节点要手改 yaml。
 
 ### 3.14 中转（客户端的 `tcpForwarding` / `udpForwarding`）
@@ -232,12 +270,12 @@
 
 - **是什么（一句话）**：在**客户端机器**上监听一个本地端口，把这个端口收到的连接，经加密隧道送到**服务器那一侧**，再由服务器去连你指定的"远端地址"。
   - 所以 `remote` 填的是"**从服务器看**的地址"：`127.0.0.1:80` 是**服务器自己的** 80 端口，`10.0.0.6:6600` 是服务器内网里的机器。
-  - 配置项是 Hysteria **客户端**的 `tcpForwarding` / `udpForwarding`（`hy2-panel-b.sh:2715-2739`），**不是**服务端配置——服务端什么都不用配，只要它网络能到那个 remote。
+  - 配置项是 Hysteria **客户端**的 `tcpForwarding` / `udpForwarding`（`hy2-panel-b.sh:3198-3222`），**不是**服务端配置——服务端什么都不用配，只要它网络能到那个 remote。
 - **解决什么问题**（典型三个用法）：
   1. **把服务器本机服务搬到本地**：服务器上跑了个只监听 `127.0.0.1:8080` 的面板，你在家用 `127.0.0.1:8080` 直接打开。
   2. **进服务器内网**：`10.0.0.6:6600` 是内网数据库/NAS，本地映射成 `127.0.0.1:6600` 就能连。
   3. **借服务器当跳板**：本地工具只会连固定端口，用它把流量导到指定目标。
-- **什么时候别用**：① 你用的是 Clash/mihomo 当客户端——**不支持** `tcpForwarding/udpForwarding`（`hy2-panel-b.sh:2707` 明确写了）；② 想"让服务器转发别人的流量进来到我这儿"（那是反向隧道/内网穿透，本项目**没有**这个能力）；③ 目标是大流量下载——中转单流没有多路复用优化，比直连慢。
+- **什么时候别用**：① 你用的是 Clash/mihomo 当客户端——**不支持** `tcpForwarding/udpForwarding`（`hy2-panel-b.sh:3190` 明确写了）；② 想"让服务器转发别人的流量进来到我这儿"（那是反向隧道/内网穿透，本项目**没有**这个能力）；③ 目标是大流量下载——中转单流没有多路复用优化，比直连慢。
 - **需要填哪些参数**：
   | 参数 | 填什么 | 从哪来 |
   |---|---|---|
@@ -246,12 +284,12 @@
   | 远端地址 | `host:port` | **从服务器角度**可达的地址 |
   | 中继服务端 | `IP:端口` + 认证密码 + SNI | 你们服务端的入口；可从本机节点一键导入 |
 - **怎么配（面板 5 步，顺序别乱）**：
-  1. `2 客户端 → 9 中继管理 → 5 配置中继服务端`：选"从本机服务端节点导入"（自动填 `127.0.0.1:<端口>` + 认证 + SNI）或手动填 `IP:端口`。存到 `/root/catmi/hy2/relay-server.conf`（`relay_server_set`，`hy2-panel-b.sh:2743-2780`）。
-  2. `→ 2 添加中继映射`：选协议、本地监听、远端地址。每行追加到 `/root/catmi/hy2/relay.conf`，格式 `tcp 127.0.0.1:8080 10.0.0.6:80`（`relay_add`，`2644-2667`）。
-  3. `→ 4 生成客户端中继配置`：生成 `/root/catmi/hy2/client-relay.yaml`（`relay_gen_config`，`2694-2741`）。
-  4. `→ 6 启动中继客户端`：会自动重新生成配置 + 写 systemd 单元 + 重启服务（`relay_start`，`2799-2815`）。
-  5. `→ 8 查看中继客户端状态`：看服务是否 running、最近 3 行日志（`relay_status`，`2825-2836`）。
-- **生成出来的东西长什么样**（`client-relay.yaml`，`2703-2740`）：
+  1. `2 客户端 → 9 中继管理 → 5 配置中继服务端`：选"从本机服务端节点导入"（自动填 `127.0.0.1:<端口>` + 认证 + SNI）或手动填 `IP:端口`。存到 `/root/catmi/hy2/relay-server.conf`（`relay_server_set`，`hy2-panel-b.sh:3226-3263`）。
+  2. `→ 2 添加中继映射`：选协议、本地监听、远端地址。每行追加到 `/root/catmi/hy2/relay.conf`，格式 `tcp 127.0.0.1:8080 10.0.0.6:80`（`relay_add`，`3127-3150`）。
+  3. `→ 4 生成客户端中继配置`：生成 `/root/catmi/hy2/client-relay.yaml`（`relay_gen_config`，`3177-3224`）。
+  4. `→ 6 启动中继客户端`：会自动重新生成配置 + 写 systemd 单元 + 重启服务（`relay_start`，`3282-3298`）。
+  5. `→ 8 查看中继客户端状态`：看服务是否 running、最近 3 行日志（`relay_status`，`3308-3319`）。
+- **生成出来的东西长什么样**（`client-relay.yaml`，`3186-3223`）：
 
   ```yaml
   server: 1.2.3.4:443      # = relay-server.conf 的 RS_ADDR
@@ -270,17 +308,17 @@
       timeout: 20s
   ```
 
-  对应的 systemd 单元是 **`hysteria-relayclient.service`**，`ExecStart=/usr/local/bin/hysteria client -c /root/catmi/hy2/client-relay.yaml`（`relay_service_unit`，`2782-2797`）。
+  对应的 systemd 单元是 **`hysteria-relayclient.service`**，`ExecStart=/usr/local/bin/hysteria client -c /root/catmi/hy2/client-relay.yaml`（`relay_service_unit`，`3265-3280`）。
 - **同机还有别的客户端怎么办**：中继是**独立进程 + 独立单元**（`hysteria-relayclient.service`），和普通客户端 `hysteria-client.service` 互不影响；停中继不会断你日常的 SOCKS5 代理。
 - **kctl（本次新增，只读）**：`kctl.sh server relay list --json`，把上面四个文件 + 单元状态汇总成一份 JSON（不写、不重启、不回显密码，只给 `auth_set`）。
 - **风险（务必看）**：
-  1. **`insecure: true` 是写死的**（`hy2-panel-b.sh:2712`）。中继客户端不校验服务端身份，理论上可被中间人。用真证书+正常校验的场景也是 insecure，属于已知降级。
-  2. **没有端口占用预检**：`relay_add` 只校验端口是数字（`2655-2657`），不检查本地端口是否已被占用 → 启动时才会失败，去 `journalctl -u hysteria-relayclient` 看。
-  3. **添加/删除映射不会自动生效**：改完 `relay.conf` 必须再"6 启动中继客户端"（`relay_start` 会先重新生成配置，`2803-2805`）。
-  4. **`relay-server_set` 选"从本机节点导入"时，地址固定写成 `127.0.0.1:<端口>`**（`2755`）——只适合"中继客户端和服务端在同一台机器"。跨机要选手动输入。
-  5. **`relay-server.conf` 是整文件覆盖写**（`2772-2776`），你手工加过的注释会丢。
+  1. **`insecure: true` 是写死的**（`hy2-panel-b.sh:3195`）。中继客户端不校验服务端身份，理论上可被中间人。用真证书+正常校验的场景也是 insecure，属于已知降级。
+  2. **没有端口占用预检**：`relay_add` 只校验端口是数字（`3138-3140`），不检查本地端口是否已被占用 → 启动时才会失败，去 `journalctl -u hysteria-relayclient` 看。
+  3. **添加/删除映射不会自动生效**：改完 `relay.conf` 必须再"6 启动中继客户端"（`relay_start` 会先重新生成配置，`3286-3288`）。
+  4. **`relay-server_set` 选"从本机节点导入"时，地址固定写成 `127.0.0.1:<端口>`**（`3238`）——只适合"中继客户端和服务端在同一台机器"。跨机要选手动输入。
+  5. **`relay-server.conf` 是整文件覆盖写**（`3255-3259`），你手工加过的注释会丢。
   6. **回滚**：`→ 3 删除中继映射`（按编号删一行）或直接删 `relay.conf` 里那行，然后重启中继客户端；彻底不要了就"7 停止中继客户端"，或手动 `systemctl disable --now hysteria-relayclient`。
-  7. **UDP 覆盖范围**：`udpForwarding` 对 HTTP 类出站天然不通（协议限制），但中转是纯转发，不受影响；只是 UDP 会话需要 `timeout`（代码给 20s，`2733-2735`），太短会让长 UDP 会话断。
+  7. **UDP 覆盖范围**：`udpForwarding` 对 HTTP 类出站天然不通（协议限制），但中转是纯转发，不受影响；只是 UDP 会话需要 `timeout`（代码给 20s，`3216-3218`），太短会让长 UDP 会话断。
 
 ### 3.15 `relay_*`：中继服务端 / 客户端 / systemd 单元
 
@@ -288,20 +326,20 @@
 
 | 函数 | 干什么 | 代码 |
 |---|---|---|
-| `relay_list` | 按编号列出 `relay.conf` 的映射 | `2629-2643` |
-| `relay_add` | 追加一条 `tcp\|udp 本地 远端` | `2644-2667` |
-| `relay_del` | 按编号 `sed -i "<n>d"` 删一行 | `2668-2675` |
-| `relay_server_info` | 读服务端信息：优先 `relay-server.conf`，否则回退"本机 default 节点"（`client_server` + `server_port` + `server_password` + `server_domain`，`2608-2611`） | `2677-2692` |
-| `relay_gen_config` | 生成 `client-relay.yaml`（socks5 + tcpForwarding + udpForwarding） | `2694-2741` |
-| `relay_server_set` | 写 `relay-server.conf`（`RS_ADDR/RS_AUTH/RS_SNI`） | `2743-2780` |
-| `relay_service_unit` | 写 `/etc/systemd/system/hysteria-relayclient.service` | `2782-2797` |
-| `relay_start` | 重新生成配置 → 写单元 → `daemon-reload` → 重启/启用 | `2799-2815` |
-| `relay_stop` | `disable --now` | `2816-2824` |
-| `relay_status` | 运行状态 + 服务端 + 映射条数 + 最近 3 行日志 | `2825-2836` |
-| `relay_menu` | 上面 8 个菜单项（`2838-2881`） | — |
+| `relay_list` | 按编号列出 `relay.conf` 的映射 | `3112-3126` |
+| `relay_add` | 追加一条 `tcp\|udp 本地 远端` | `3127-3150` |
+| `relay_del` | 按编号 `sed -i "<n>d"` 删一行 | `3151-3158` |
+| `relay_server_info` | 读服务端信息：优先 `relay-server.conf`，否则回退"本机 default 节点"（`client_server` + `server_port` + `server_password` + `server_domain`，`3091-3094`） | `3160-3175` |
+| `relay_gen_config` | 生成 `client-relay.yaml`（socks5 + tcpForwarding + udpForwarding） | `3177-3224` |
+| `relay_server_set` | 写 `relay-server.conf`（`RS_ADDR/RS_AUTH/RS_SNI`） | `3226-3263` |
+| `relay_service_unit` | 写 `/etc/systemd/system/hysteria-relayclient.service` | `3265-3280` |
+| `relay_start` | 重新生成配置 → 写单元 → `daemon-reload` → 重启/启用 | `3282-3298` |
+| `relay_stop` | `disable --now` | `3299-3307` |
+| `relay_status` | 运行状态 + 服务端 + 映射条数 + 最近 3 行日志 | `3308-3319` |
+| `relay_menu` | 上面 8 个菜单项（`3321-3364`） | — |
 
 - **菜单入口有两个**（同一个菜单）：`2 客户端 → 9 中继管理`，以及 `1 服务端 → 4 查看客户端配置 → 2 中继端口映射`。
-- **风险**：`relay_start` 里用的是 `systemctl restart "$RELAY_SERVICE" || systemctl enable --now`（`2807-2809`）——服务第一次不存在时靠后半句创建，所以**第一次启动前必须先"5 配置中继服务端"+"2 添加映射"**，否则 `relay_gen_config` 直接报"配置不完整"（`2697-2699`）。卸载流程（`uninstall_hysteria`，`2546-2589`）会连中继单元一起删（`2577-2583`）。
+- **风险**：`relay_start` 里用的是 `systemctl restart "$RELAY_SERVICE" || systemctl enable --now`（`3290-3292`）——服务第一次不存在时靠后半句创建，所以**第一次启动前必须先"5 配置中继服务端"+"2 添加映射"**，否则 `relay_gen_config` 直接报"配置不完整"（`3180-3182`）。卸载流程（`uninstall_hysteria`，`3029-3072`）会连中继单元一起删（`3060-3066`）。
 
 ### 3.16 分流（`acl` + `outbounds`）
 
@@ -313,15 +351,15 @@
   - **`outbounds` 的第一项非常关键**——它就是默认出口。
 - **什么时候用**：想让不同网站走不同线路（国内直连/国外走代理）、想拒绝某些地址（`reject(geoip:cn)`）、想链下一跳代理。
 - **什么时候别用**：① 你只有一条线路、也不需要拦截——多一层 ACL 只是多一份配置出错的机会；② 想"链式套娃 HY2"——本项目**没有 HY2 原生出站**，要链就得在下游机器跑一个 socks5（比如再跑一个 hysteria client，用它的 socks5 作上游）。
-- **怎么配**（菜单 `1 服务端 → 5 分流管理`，先选节点，`shunt_menu`，`2994-3025`）：
+- **怎么配**（菜单 `1 服务端 → 5 分流管理`，先选节点，`shunt_menu`，`3477-3508`）：
   | 菜单项 | 做什么 | 代码 |
   |---|---|---|
-  | 1 查看当前分流 | 打印出站列表 + 规则编号 | `shunt_show`，`3026-3052` |
-  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `shunt_add_outbound`，`4122-4160` |
-  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | `shunt_add_outbound`，`4122-4160` |
-  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填（匹配类型+表达式+出口） | `shunt_add_rule`，`4162-4219` |
-  | 5 删规则 | 按编号删 | `shunt_del_rule`，`4207-4219` |
-  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `shunt_clear`，`4246-4257` |
+  | 1 查看当前分流 | 打印出站列表 + 规则编号 | `shunt_show`，`3509-3535` |
+  | 2 加 socks5 出站 | 名称 + 地址（预设 `127.0.0.1:33934`）+ 用户名密码 | `shunt_add_outbound`，`4605-4643` |
+  | 3 加 http 出站 | 名称 + `http://user:pass@ip:port` | `shunt_add_outbound`，`4605-4643` |
+  | 4 加分流规则 | 预置 `reject(geoip:cn)` / `direct(geoip:cn)` / 自由填（匹配类型+表达式+出口） | `shunt_add_rule`，`4645-4702` |
+  | 5 删规则 | 按编号删 | `shunt_del_rule`，`4690-4702` |
+  | 6 清空分流 | 删掉 `acl` + `outbounds`，回到纯直连 | `shunt_clear`，`4729-4740` |
 - **写进去长什么样**：
 
   ```yaml
@@ -360,15 +398,15 @@
     | `中文出站` / `pcc ccs` | 同名规则 | ❌ `invalid syntax` |
     | `pcc/ccs` / `pcc+ccs` | 同名规则 | ❌ `invalid syntax` |
 
-    **结论：只允许 ASCII 字母、数字、下划线，1-32 位；`direct`/`reject`/`default` 是内核内建名，不能当新出站名。** 写入前统一过 `shunt_tag_check`（`hy2-panel-b.sh:3129`）：不合法直接 `INVALID_ARGUMENT`/exit 2 且**不写文件**，错误信息里写明允许的字符集与替代例子。`rule add --outbound` 与 `rule delete --value` 里的出站名同样校验（`--value` 是整条 `TAG(matcher:...)` 形态时校验 TAG 段；要清历史遗留的非法名规则请用 `--index`）。另外内核会把出站名转小写，所以**查重忽略大小写**。
+    **结论：只允许 ASCII 字母、数字、下划线，1-32 位；`direct`/`reject`/`default` 是内核内建名，不能当新出站名。** 写入前统一过 `shunt_tag_check`（`hy2-panel-b.sh:3612`）：不合法直接 `INVALID_ARGUMENT`/exit 2 且**不写文件**，错误信息里写明允许的字符集与替代例子。`rule add --outbound` 与 `rule delete --value` 里的出站名同样校验（`--value` 是整条 `TAG(matcher:...)` 形态时校验 TAG 段；要清历史遗留的非法名规则请用 `--index`）。另外内核会把出站名转小写，所以**查重忽略大小写**。
 
   - **写命令共同约定**：要 root（非 root → 6）；写前备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败就拒绝写**（fail-closed）；单行 JSON；口令只回 `has_user`/`has_pass`；写 yaml 用「临时文件 + 原子替换」，写前还用 `yaml.safe_load` 自检新内容。
-  - **唯一实现**：`hy2-panel-b.sh` 里 `shunt_backup_core`（`3065-3090`）、`shunt_tag_check`（`3129`，出站名字符集闸）、`_shunt_yaml_edit`（`3171-3557`）、`shunt_outbound_add_core`（`3563`）、`shunt_rule_add_core`（`3606`）、`shunt_rule_del_core`（`3649`）、`shunt_clear_core`（`3690`）、`shunt_apply_core`（`3977`）——菜单只读输入、kctl 机器入口只做参数解析，两边调的是同一批函数。
+  - **唯一实现**：`hy2-panel-b.sh` 里 `shunt_backup_core`（`3548-3573`）、`shunt_tag_check`（`3612`，出站名字符集闸）、`_shunt_yaml_edit`（`3654-4040`）、`shunt_outbound_add_core`（`4046`）、`shunt_rule_add_core`（`4089`）、`shunt_rule_del_core`（`4132`）、`shunt_clear_core`（`4173`）、`shunt_apply_core`（`4460`）——菜单只读输入、kctl 机器入口只做参数解析，两边调的是同一批函数。
 - **风险（这块风险最高，请先备份）**：
-  1. **菜单里改完会自动重启该节点**（`shunt_apply` → `shunt_apply_core`，`3639-3662`）= 断流几秒；**kctl 的 outbound add / rule add / rule delete / clear 不自动重启**，要再跑 `server shunt apply`（或菜单里的"重启生效"）。这是为了让 PCC 能先攒一批改动再一次重启。
+  1. **菜单里改完会自动重启该节点**（`shunt_apply` → `shunt_apply_core`，`4122-4145`）= 断流几秒；**kctl 的 outbound add / rule add / rule delete / clear 不自动重启**，要再跑 `server shunt apply`（或菜单里的"重启生效"）。这是为了让 PCC 能先攒一批改动再一次重启。
   2. **有自动备份了**：所有分流写操作（菜单与 kctl）写前都把节点 yaml 复制到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败直接拒绝写**。注意 `/tmp` 重启就没，重要节点仍建议自己另存一份。
-  3. **`validate_node_cfg` 不校验 ACL/出站语义**（它只查 YAML 语法、listen、证书、obfs、ECH、端口冲突，`1776-1849`）。所以"出站名字写错/规则语法错/geoip 数据库下载失败"这类问题**验证阶段发现不了**，重启时内核报错 → **节点直接起不来**。这是最容易把线上节点改挂的操作。
-  4. **加完出站一定要加规则**，否则所有流量都走第一个出站（面板有提示，`hy2-panel-b.sh:3697-3698`）。想把"剩下的直连"放最后，顺序不能反。
+  3. **`validate_node_cfg` 不校验 ACL/出站语义**（它只查 YAML 语法、listen、证书、obfs、ECH、端口冲突，`2249-2329`）。所以"出站名字写错/规则语法错/geoip 数据库下载失败"这类问题**验证阶段发现不了**，重启时内核报错 → **节点直接起不来**。这是最容易把线上节点改挂的操作。
+  4. **加完出站一定要加规则**，否则所有流量都走第一个出站（面板有提示，`hy2-panel-b.sh:4180-4181`）。想把"剩下的直连"放最后，顺序不能反。
   5. **geoip/geosite 首次使用要联网下载** `.dat` 到工作目录；纯内网机器会失败。
   6. **面板只写 legacy `inline` 语法**（kctl 的 `rule add` 也一样，`--match` 只给 `domain|keyword|ip|regexp` 四个，`suffix`/`geoip`/`geosite`/`all` 仍在菜单里）；新版 `acl.rules` 语法要手改（`kctl server shunt show` 能读出来，但写不了）。index 编号按 inline 规则计，与 `shunt show` 列出的顺序一致。
   7. **回滚**：菜单 `6 清空分流` / `kctl server shunt clear --yes-i-mean-it` 一键回直连；或从 `/tmp/hy2-shunt-bak/` 取备份覆盖回去再 `systemctl restart hysteria-server@<节点>`。
@@ -378,36 +416,36 @@
 
 - **是什么**：一台机器开多个独立入口，每个入口一份 yaml + 一张证书 + 一个 systemd 实例。
   - `default` 节点 = `/etc/hysteria/config.yaml` + `hysteria-server.service`（老的单节点模型，向后兼容）。
-  - 其它节点 = `/etc/hysteria/<名>.yaml` + `hysteria-server@<名>.service`（实例由**安装包提供的** `hysteria-server@.service` 模板拉起；面板只探测模板存不存在，**不创建单元文件**，`hy2-panel-b.sh:1547-1551`）。
-- **节点名规则**：小写 `a-z0-9_-`、最长 24 位、不能叫 `config`/`default`/`hysteria`/`server`（`sanitize_node_name`，`1081-1092`）；kctl 更严格（首字符不能是 `-`，`kctl.sh` 里正则 `^[a-z0-9][a-z0-9_-]{0,23}$`）。
-- **每个节点独立**：证书（自签时 `server-<名>.crt/.key`，`1328-1340`）、端口、密码、obfs、ECH、带宽、分流**全都独立**。所以"某个节点能连某个不能"是正常的。
-- **菜单**：`1 服务端 → 1 多节点管理`：1 列表 / 2 新增 / 3 启停（含配置验证，验证不过不允许启动，`1726-1741`）/ 4 删除（要输大写 `DEL`）/ 5 导出全部客户端配置 / 6 查看某节点客户端配置+分享链接 / 7 修改节点配置（只 default）。
+  - 其它节点 = `/etc/hysteria/<名>.yaml` + `hysteria-server@<名>.service`（实例由**安装包提供的** `hysteria-server@.service` 模板拉起；面板只探测模板存不存在，**不创建单元文件**，`hy2-panel-b.sh:2018-2022`）。
+- **节点名规则**：小写 `a-z0-9_-`、最长 24 位、不能叫 `config`/`default`/`hysteria`/`server`（`sanitize_node_name`，`1510-1521`）；kctl 更严格（首字符不能是 `-`，`kctl.sh` 里正则 `^[a-z0-9][a-z0-9_-]{0,23}$`）。
+- **每个节点独立**：证书（自签时 `server-<名>.crt/.key`，`1757-1769`）、端口、密码、obfs、ECH、带宽、分流**全都独立**。所以"某个节点能连某个不能"是正常的。
+- **菜单**：`1 服务端 → 1 多节点管理`：1 列表 / 2 新增 / 3 启停（含配置验证，验证不过不允许启动，`2199-2214`）/ 4 删除（要输大写 `DEL`）/ 5 导出全部客户端配置 / 6 查看某节点客户端配置+分享链接 / 7 修改节点配置（只 default）。
 - **kctl**：`server nodes`（列表）、`server node create`、`server node delete`、`server node remove`（别名）、`server config validate`。
-- **风险**：① 端口冲突会被 `validate_node_cfg` 拦（查其它节点 yaml 的 `listen` + 非 hysteria 的 UDP 监听，`1821-1846`）；② `default` **不能**通过 kctl 删除（走面板卸载流程，`kctl.sh` 返回 CONFLICT/5）；③ 删除节点会先备份到 `/tmp/hy2-node-del-bak`（`/tmp` 重启就没了，重要节点请自己长期备份）；④ 新建的节点**不会自动启动**（kctl create 明确 `started:false`），要去菜单 3 启动。
+- **风险**：① 端口冲突会被 `validate_node_cfg` 拦（查其它节点 yaml 的 `listen` + 非 hysteria 的 UDP 监听，`hy2-panel-b.sh:2304-2322`）；② `default` **不能**通过 kctl 删除（走面板卸载流程，`kctl.sh` 返回 CONFLICT/5）；③ 删除节点会先备份到 `/tmp/hy2-node-del-bak`（`/tmp` 重启就没了，重要节点请自己长期备份）；④ 新建的节点**不会自动启动**（kctl create 明确 `started:false`），要去菜单 3 启动。
 
 ### 3.18 客户端面板（本机当客户端）
 
-- **入口**：`2 客户端`，或 `bash hy2-panel-b.sh client`，或 `catmihy2 client`（角色直达，`hy2-panel-b.sh:3797-3843`）。
-- **目录**：`/root/catmi/hy2_client/current.yaml`（当前用的）+ `nodes/<名>.yaml`（导入过的所有节点）。服务是 `hysteria-client.service`，**由面板生成**（`client_ensure_unit`，`2212-2229`），`ExecStart=/usr/local/bin/hysteria client -c .../current.yaml`。
+- **入口**：`2 客户端`，或 `bash hy2-panel-b.sh client`，或 `catmihy2 client`（角色直达，`hy2-panel-b.sh:4280-4326`）。
+- **目录**：`/root/catmi/hy2_client/current.yaml`（当前用的）+ `nodes/<名>.yaml`（导入过的所有节点）。服务是 `hysteria-client.service`，**由面板生成**（`client_ensure_unit`，`2695-2712`），`ExecStart=/usr/local/bin/hysteria client -c .../current.yaml`。
 - **九个菜单项都在干什么**：
   | 菜单 | 功能 | 代码 |
   |---|---|---|
-  | 1 节点管理 | 添加/导入、列表、切换、当前节点信息、删除 | `3256-3282` |
-  | 1→1 添加/导入 | 粘贴 `hysteria2://` 链接（会解析出 server/sni/insecure/pin/ech/obfs/带宽/mport）或直接导入 yaml | `2028-2129`，解析器 `1948-2024` |
-  | 1→3 切换当前节点 | 把 `nodes/<名>.yaml` 复制成 `current.yaml` | `2508-2521` |
-  | 2 当前节点设置 | 看/改 拥塞、带宽、Chrome Parrot | `3283-3326` |
-  | 3 代理设置 | 改本机 SOCKS5/HTTP 监听地址端口（默认 `LAN_IP:26542/26543`），带占用预检和 `0.0.0.0` 警告，并生成局域网 mihomo 片段 | `2345-2404` |
-  | 4 客户端服务 | 启动/停止/重启/状态/测试拨号（启动前会跑 `validate_client_cfg`） | `2475-2490`，`2231-2243` |
-  | 5 诊断 | 健康检查、测试拨号、总状态页 | `3327-3343` |
-  | 6 日志 | `journalctl -u hysteria-client` 最近 40 行或 `-f` | `2492-2496` |
-  | 7 内核管理 | 从 GitHub 下 latest 到 `/usr/local/bin/hysteria`，或指定已有路径 | `3344-3358`，`1908-1946` |
+  | 1 节点管理 | 添加/导入、列表、切换、当前节点信息、删除 | `3739-3765` |
+  | 1→1 添加/导入 | 粘贴 `hysteria2://` 链接（会解析出 server/sni/insecure/pin/ech/obfs/带宽/mport）或直接导入 yaml | `2511-2612`，解析器 `2431-2507` |
+  | 1→3 切换当前节点 | 把 `nodes/<名>.yaml` 复制成 `current.yaml` | `2991-3004` |
+  | 2 当前节点设置 | 看/改 拥塞、带宽、Chrome Parrot | `3766-3809` |
+  | 3 代理设置 | 改本机 SOCKS5/HTTP 监听地址端口（默认 `LAN_IP:26542/26543`），带占用预检和 `0.0.0.0` 警告，并生成局域网 mihomo 片段 | `2828-2887` |
+  | 4 客户端服务 | 启动/停止/重启/状态/测试拨号（启动前会跑 `validate_client_cfg`） | `2958-2973`，`2714-2726` |
+  | 5 诊断 | 健康检查、测试拨号、总状态页 | `3810-3826` |
+  | 6 日志 | `journalctl -u hysteria-client` 最近 40 行或 `-f` | `2975-2979` |
+  | 7 内核管理 | 从 GitHub 下 latest 到 `/usr/local/bin/hysteria`，或指定已有路径 | `3827-3841`，`2391-2429` |
   | 8 带宽默认值 | 改 `bw.env`（新增节点的默认带宽） | `67-123` |
-  | 9 中继管理 | 见 §3.14 | `2838-2881` |
-- **健康检查查什么**（`client_health`，`2277-2344`）：① 客户端进程是否 active；② `current.yaml` 里 `socks5/http` 的端口是否真的在监听（用 `ss` 精确匹配，避免 1080 匹配 10808 的假阳性）；③ 走 SOCKS5 的 HTTPS 出站 + HTTP CONNECT 出站，且两者出口 IP 必须一致；④ 出口 IP 与本机直连 IP**不同**才算"真的走了隧道"；⑤ 隧道 IPv6 出站；⑥ SOCKS5 UDP ASSOCIATE → DNS 1.1.1.1（用 python 手搓 UDP 报文，`2317-2338`）。
+  | 9 中继管理 | 见 §3.14 | `3321-3364` |
+- **健康检查查什么**（`client_health`，`2760-2827`）：① 客户端进程是否 active；② `current.yaml` 里 `socks5/http` 的端口是否真的在监听（用 `ss` 精确匹配，避免 1080 匹配 10808 的假阳性）；③ 走 SOCKS5 的 HTTPS 出站 + HTTP CONNECT 出站，且两者出口 IP 必须一致；④ 出口 IP 与本机直连 IP**不同**才算"真的走了隧道"；⑤ 隧道 IPv6 出站；⑥ SOCKS5 UDP ASSOCIATE → DNS 1.1.1.1（用 python 手搓 UDP 报文，`2800-2821`）。
 - **风险**：
-  1. **`0.0.0.0` 监听 = 把无认证代理暴露给整个局域网/公网**（面板会警告并要求二次确认，`2380-2384`）。
-  2. **内核管理会覆盖 `/usr/local/bin/hysteria`**——如果这台机器**同时**是服务端，等于把服务端二进制也换了。运行中的服务端进程仍用旧二进制，直到重启才换成新的（`update_hysteria` 会主动重启所有节点，`2590-2607`；`client_kernel_install` 不重启服务端）。
-  3. 切换节点只替换 `current.yaml`，**不会自动重启**服务（要手动 `4 客户端服务 → 3 重启`），除非是导入后"首次设为当前节点"那一步（`2106-2113`）。
+  1. **`0.0.0.0` 监听 = 把无认证代理暴露给整个局域网/公网**（面板会警告并要求二次确认，`2863-2867`）。
+  2. **内核管理会覆盖 `/usr/local/bin/hysteria`**——如果这台机器**同时**是服务端，等于把服务端二进制也换了。运行中的服务端进程仍用旧二进制，直到重启才换成新的（`update_hysteria` 会主动重启所有节点，`3073-3090`；`client_kernel_install` 不重启服务端）。
+  3. 切换节点只替换 `current.yaml`，**不会自动重启**服务（要手动 `4 客户端服务 → 3 重启`），除非是导入后"首次设为当前节点"那一步（`2589-2596`）。
   4. 导入的链接如果是 mihomo 导出格式（`proxies:` 段落），`client_parse_uri` 只认 `hysteria2://` 链接，yaml 请走"2) 导入 yaml 文件"。
 
 ### 3.19 日志注入与清理（`log.sh` / `unlog.sh`）
@@ -435,8 +473,9 @@
   | `kctl.sh status [--json]` | 读 | 否 | 服务状态 + 节点列表（含 `listen`/`sni`/`state`） |
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
-  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位） |
-  | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`；建完**不启动** |
+  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service` |
+  | `kctl.sh server certs [--json]` | 读 | 否 | 🆕 证书清单：`copy`/`link`、源路径、`stale`、服务用户是否可读、被哪些节点引用；**只读，不复制、不改权限** |
+  | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` `--ech on\|off` `--ech-domain D` `--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |
   | `kctl.sh server node delete/remove` | **写** | **是** | 删节点；幂等；先备份到 `/tmp/hy2-node-del-bak`；`default` 拒绝 |
   | `kctl.sh server config validate --name` | 读 | **是**（要读私钥权限） | 包装 `validate_node_cfg`，返回 `{ok, errors[]}` |
   | `kctl.sh server relay list [--json]` | 读 | **否** | 🆕 中继四个产物的结构化状态 |
@@ -452,12 +491,12 @@
   - 走**机器入口** `hy2-panel-b.sh __shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear`，落到面板的 `shunt_*_core`（与菜单同一实现，kctl 里没有第二份配置生成代码）。
   - 写前备份 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，**备份失败就拒绝写**；写 yaml 是「临时文件 + `os.replace`」原子替换，且写前用 `yaml.safe_load` 自检（原文件本来合法才做这个检查）。
   - 返回 `data.applied:false`（除 `apply` 外都不重启）；`has_user`/`has_pass` 只报存在性，**不回显口令**；`http` 出站的 URL 由 `--user/--pass` 按 RFC3986 转义后拼成。
-  - **唯一实现证据**（行号见 §3.16）：`shunt_backup_core` / `_shunt_yaml_edit` / `shunt_outbound_add_core` / `shunt_rule_add_core` / `shunt_rule_del_core` / `shunt_clear_core` / `shunt_apply_core`。kctl 侧只有 `_kctl_shunt_machine`（`1091-1118`）+ 5 个参数解析函数（`1129-1255`）。
+  - **唯一实现证据**（行号见 §3.16）：`shunt_backup_core` / `_shunt_yaml_edit` / `shunt_outbound_add_core` / `shunt_rule_add_core` / `shunt_rule_del_core` / `shunt_clear_core` / `shunt_apply_core`。kctl 侧只有 `_kctl_shunt_machine`（`1520-1547`）+ 5 个参数解析函数（`1558-1684`）。
 - **本次新增的两条只读命令**（§3.14 / §3.16 已讲用途）：
   - `server relay list`：输出 `relay.mappings[]`（含 `index`=面板编号、`line`=物理行号、`proto/listen/remote`）、`server`（`addr`/`auth_set`/`sni`/`source`）、`client_config`（`tcp_forwarding`/`udp_forwarding` 计数）、`service`（单元文件是否存在 + active/enabled）、以及 `ready`（映射非空且服务端信息齐全）。
   - `server shunt show --name`：输出 `mode`（`direct`/`acl`/`outbounds`/`acl+outbounds`）、`acl.rules[]`（inline）/`acl.rule_objects[]`（新语法）/`acl.file`/`acl.rules_file`、`outbounds.items[]`（`name/type/addr/url`）+ `default`（第一项）。
   - **两者都不回显密钥**：`relay` 只给 `auth_set`，`shunt` 只给 `has_username`/`has_password`，`http` 出站的 `url` 会把 `user:pass@` 脱敏成 `***@`。
-- **风险**：① 写命令要 root，非 root 返回 exit 6；② `node create` 用 `--cert/--key` 时会把证书**复制**到 `/etc/hysteria/`（因为 `/root` 下 hysteria 用户读不到，`hy2-panel-b.sh:1502-1510`），原件留着也没关系；③ kctl 的 `--bandwidth` 只写服务端方向，客户端方向由导出时的对偶规则决定。
+- **风险**：① 写命令要 root，非 root 返回 exit 6；② `node create` 用 `--cert/--key` 时按 `--cert-mode auto` 决定**复制还是直引**（续期目录 → 符号链接；其它 → 副本，副本会附"续期后变旧"警告），实现在 `cert_install_core`（`hy2-panel-b.sh:1018-1187`）；证书原件不动，仅 link 模式会为 hysteria 用户补读权限（setfacl/属组，写进返回的 `cert_note`）；③ kctl 的 `--bandwidth` 只写服务端方向，客户端方向由导出时的对偶规则决定；④ `--hop` 时 `--port` 必须等于区间起点（或省略），因为内核把起点当主监听端口。
 
 ---
 
@@ -467,19 +506,19 @@
 
 | 功能 | 状态 | 说明 / 证据 |
 |---|---|---|
-| **服务端侧的中转/端口转发** | ❌ 不存在 | `tcpForwarding`/`udpForwarding` **只是客户端配置项**，只在 `relay_gen_config` 里生成（`hy2-panel-b.sh:2715-2739`）。服务端 yaml 里没有这两个字段，面板也不会写。想要"服务器转发端口"请用 nginx/haproxy/iptables。 |
+| **服务端侧的中转/端口转发** | ❌ 不存在 | `tcpForwarding`/`udpForwarding` **只是客户端配置项**，只在 `relay_gen_config` 里生成（`hy2-panel-b.sh:3198-3222`）。服务端 yaml 里没有这两个字段，面板也不会写。想要"服务器转发端口"请用 nginx/haproxy/iptables。 |
 | **反向隧道 / 内网穿透（把内网服务暴露到公网）** | ❌ 不存在 | 没有 frp/ngrok 类能力；中继只能"客户端 → 服务器方向"。 |
-| **多用户 / 流量统计 / 到期时间 / 配额** | ❌ 不存在 | 服务端只有单一 `auth.type: password` + 一个密码（`hy2-panel-b.sh:975-977`）。`grep` 全仓无 `quota`/`trafficStats`/用户表。 |
+| **多用户 / 流量统计 / 到期时间 / 配额** | ❌ 不存在 | 服务端只有单一 `auth.type: password` + 一个密码（`hy2-panel-b.sh:1404-1406`）。`grep` 全仓无 `quota`/`trafficStats`/用户表。 |
 | **在线连接数 / 实时流量查看** | ❌ 不存在 | 没有采集，只有 `journalctl` 日志。 |
 | **订阅链接 / 机场式节点下发** | ❌ 不存在 | 只有"导出 client.yaml + 分享链接"到 `nodes/<名>/`，要自己拷。kctl 里 `isolated` 恒为 `false` 也是这个原因。 |
-| **ACME 自动申请/续期证书** | ❌ 不存在 | `scan_certs` 只会**扫描**已有证书（`/etc/letsencrypt`、`/root/.acme.sh` 等，`hy2-panel-b.sh:290-390`），不申请。 |
-| **HY2 原生出站（链式套娃）** | ❌ 不存在 | 分流出站只有 `direct`/`socks5`/`http`（`hy2-panel-b.sh:2993`、`shunt_outbound_add_core` `3497`）。要套 HY2 就在下游跑一个 hysteria client，拿它的 socks5 当出站。 |
+| **ACME 自动申请/续期证书** | ❌ 不存在 | `scan_certs` 只会**扫描**已有证书（`/etc/letsencrypt`、`/root/.acme.sh` 等，`hy2-panel-b.sh:290-764`），不申请。 |
+| **HY2 原生出站（链式套娃）** | ❌ 不存在 | 分流出站只有 `direct`/`socks5`/`http`（`hy2-panel-b.sh:3476`、`shunt_outbound_add_core` `3980`）。要套 HY2 就在下游跑一个 hysteria client，拿它的 socks5 当出站。 |
 | **TUN 模式** | ❌ 不存在 | `grep -i tun:` 全仓无。面板只有 socks5 + http 入站。 |
 | **Realm（NAT 打洞）** | ❌ 不存在 | 全仓无 `realm`。 |
 | **服务端 HTTP/3 之外的入站协议** | ❌ 不存在 | 单协议：只有 `hysteria2`（`kctl.sh` 里 `protocol` 字段恒为 `hysteria2`）。 |
-| **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:806-815`），所以"更新面板"= 改仓库文件。 |
+| **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:1234-1243`），所以"更新面板"= 改仓库文件。 |
 | **中继的自动备份与回滚** | ❌ 不存在 | 中继仍只有手改 `relay.conf`；**分流已补上**自动备份（见上一条）。 |
-| **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:3563-4257`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；出站名只允许 `[A-Za-z0-9_]`（`shunt_tag_check`，`3129`）；`apply` = 静态校验 + 内核预检 + 重启后轮询 `is-active`，失败自动回滚并再次确认 `active`。**重启/回滚的真实 systemd 行为未在真机验证**（伪根 + 桩 systemctl + 真内核预检验证），仍建议首次在低峰期用测试节点跑一遍 `apply`。 |
+| **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:4046-4740`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；出站名只允许 `[A-Za-z0-9_]`（`shunt_tag_check`，`3612`）；`apply` = 静态校验 + 内核预检 + 重启后轮询 `is-active`，失败自动回滚并再次确认 `active`。**重启/回滚的真实 systemd 行为未在真机验证**（伪根 + 桩 systemctl + 真内核预检验证），仍建议首次在低峰期用测试节点跑一遍 `apply`。 |
 
 ---
 
@@ -487,13 +526,13 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| `congestion.profile` 字段名错 | ✅ **已修** | 内核认 `bbrProfile`，旧代码写 `profile`，被 viper **静默忽略** → 选项等于没生效。证据：`app/cmd/server.go: malformed mapstructure:"bbrProfile"`、`normalizeBBRProfile` 只接受 standard/conservative/aggressive。修正点 `hy2-panel-b.sh:753, 788`。**注意：老节点 yaml 里已有的 `profile:` 仍然无效，要手工改。** |
-| 分流规则校验时的 shell 注入面 | ✅ **已修** | 旧代码把规则**内插进** `python3 -c "..."` 的双引号里，规则中含反引号/`$()` 会被 root shell 执行（已用 `/bin/echo` 实证）。现改为通过 argv 传参（重构后规则拼接集中在 `shunt_rule_add_core`，`hy2-panel-b.sh:3536-3576`；`_shunt_yaml_edit` 全程 argv 传值，规则文本不拼进 `python3 -c` 源码），校验结果不变、注入面消失。 |
+| `congestion.profile` 字段名错 | ✅ **已修** | 内核认 `bbrProfile`，旧代码写 `profile`，被 viper **静默忽略** → 选项等于没生效。证据：`app/cmd/server.go: malformed mapstructure:"bbrProfile"`、`normalizeBBRProfile` 只接受 standard/conservative/aggressive。修正点 `hy2-panel-b.sh:1180, 1215`。**注意：老节点 yaml 里已有的 `profile:` 仍然无效，要手工改。** |
+| 分流规则校验时的 shell 注入面 | ✅ **已修** | 旧代码把规则**内插进** `python3 -c "..."` 的双引号里，规则中含反引号/`$()` 会被 root shell 执行（已用 `/bin/echo` 实证）。现改为通过 argv 传参（重构后规则拼接集中在 `shunt_rule_add_core`，`hy2-panel-b.sh:4019-4059`；`_shunt_yaml_edit` 全程 argv 传值，规则文本不拼进 `python3 -c` 源码），校验结果不变、注入面消失。 |
 | 无用函数 `cc_client_module`（旧客户端菜单） | ✅ **已删** | 全仓仅定义、零调用（`grep -rn` 只剩定义行）；已被 `client_dashboard`/`cli_node_menu` 取代。 |
 | `node_add` 里一句空 `if ... then :; fi` | ✅ **已删** | 无任何副作用，纯死代码。 |
-| `validate_node_cfg` 的 `local sp_v ep_v` 笔误 | ✅ **已修** | 变量名写错导致 `sp`/`ep` 泄漏成全局；已改 `local sp ep`（`hy2-panel-b.sh:1794`）。 |
+| `validate_node_cfg` 的 `local sp_v ep_v` 笔误 | ✅ **已修** | 变量名写错导致 `sp`/`ep` 泄漏成全局；已改 `local sp ep`（`hy2-panel-b.sh:2267`）。 |
 | 两个面板 15 个函数逐字重复 | ⚠️ **已知，未动** | `print_info/print_error/print_warning/select_masq_domain/server_port/server_domain/view_client_config/relay_list/relay_add/relay_del/relay_server_info/relay_gen_config/relay_service_unit/relay_stop/relay_status` 在两个文件里**逐字节相同**。合并必须让其中一个 `source` 另一个，而两个面板都是"下载后 `bash` 直接跑"的单文件形态（`src/README.md` 写得很清楚），**改调用面 = 改生产入口**，所以按约束**只报告不合并**。 |
-| 服务端配置有两套生成器 | ⚠️ 已知 | `create_server_config`（安装/kctl 用，`950-997`）与 `node_add` 的手写 heredoc（`1399-1425`）内容几乎一致但**少了 `disablePathMTUDiscovery`**。合并有回归风险，本次只记录。 |
+| 服务端配置有两套生成器 | ✅ **本次已修** | 以前 `create_server_config`（安装/kctl 用）和 `node_add` 的手写 heredoc 是两份几乎一样的配置生成代码。本次让 `node_add` 也调用 `create_server_config`（`hy2-panel-b.sh:1379-1426`），**只剩一份配置生成实现**；顺带消除了两处差异（`disablePathMTUDiscovery` 等）。 |
 | `relay.conf` 编号与 `sed` 行号可能错位 | ⚠️ 已知 | 面板按"非空行"编号，`relay_del` 却 `sed -i "<编号>d"` 删物理行号；`relay.conf` 里若有空行/注释就会删错行。新加的 `kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物理行号），便于核对。 |
 | 客户端/服务端共用 `/usr/local/bin/hysteria` | ⚠️ 设计如此 | `client_kernel_install` 换内核会覆盖服务端二进制（见 §3.18 风险 2）。 |
 
@@ -579,6 +618,7 @@ kctl status
 kctl capabilities
 kctl service status
 kctl server nodes
+kctl server certs
 kctl server node create
 kctl server node delete
 kctl server config validate
