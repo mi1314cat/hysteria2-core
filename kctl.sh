@@ -70,6 +70,21 @@
 #       -> 在**本机**测目标可达性: TCP 真建连接; UDP 只证明去程包已发出 (诚实标注)
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
 #   kctl.sh server relay list [--json]                  -> 中继配置结构 (只读, 非 root 可跑)
+#   kctl.sh server relay mapping list [--json]          -> 映射明细 (index/local/remote/proto/enabled)
+#   kctl.sh server relay mapping add --local <port|host:port> --remote <host:port> [--proto tcp|udp]
+#   kctl.sh server relay mapping remove (--index N | --local P)
+#       -> 写 $INSTALL_DIR/relay.conf (格式 "tcp 127.0.0.1:8080 10.0.0.6:80");
+#          local 1-65535 且本机端口必须空着 (复用 pick_free_hop_range 的探测口径);
+#          重复映射幂等 (added:false + exit 0); 同 local 不同 remote → CONFLICT/exit 5;
+#          写前备份 relay.conf 到 /tmp/hy2-relay-bak (备份失败拒绝写);
+#          remove 越界/不存在 → exit 4; 非 root → exit 6
+#   kctl.sh server relay apply [--json]
+#       -> 重新生成 client-relay.yaml (复用 relay_render_client_config) + 写/更新
+#          hysteria-relayclient.service + 重启; 判据 = 轮询 is-active 且 active+running+
+#          MainPID≠0 稳定 1.5s (与 node start 同一口径); 失败带内核 FATAL 原文并自动
+#          回滚上一份配置、回滚后也要确认 active; relay.conf 0 条映射 → 终态是"已停止"
+#          返回 {ok,code,applied,restarted,stopped,final_state,generated,service,
+#                kernel_error,log_tail,rolled_back,backup}
 #   kctl.sh server shunt show --name N [--json]         -> 该节点 ACL/outbounds 结构 (只读, 非 root 可跑)
 #   kctl.sh server shunt outbound add --name N --tag T --type socks5|http --addr H --port P
 #                                      [--user U] [--pass P] [--json]
@@ -218,6 +233,8 @@ cmds = {
                      "readonly": True, "root_required": False,
                      "note": "每个节点额外给出 cert_mode(copy|link|selfsigned|in-place)、cert_source、"
                              "cert_stale(副本是否已落后于源证书)、cert_readable_by_service；"
+                             "obfs{type,enabled,password_set} 与 auth{type,password_set} 只报"
+                             "存在性(不回显口令, 供中继向导从节点导入时展示摘要)；"
                              "ech{enabled,key_path,config_list,public_name,parse_ok}(configList 直接从 pem 的 "
                              "ECH CONFIGS 块取, 不用翻内核启动日志)；"
                              "hop{enabled,range,first_port,range_length}(从 listen 的 起-止 解析出端口跳跃)；"
@@ -367,7 +384,9 @@ cmds = {
         "supported": True, "since": 3, "isolated": False, "isolation": iso,
         "options": [], "readonly": True, "root_required": False,
         "note": "汇总 relay.conf / relay-server.conf / client-relay.yaml / "
-                "hysteria-relayclient.service 的状态；认证密码只回 auth_set，不回显明文",
+                "hysteria-relayclient.service 的状态；认证密码只回 auth_set，不回显明文。"
+                "每条 mapping 额外给 local/port/enabled（enabled = 已写进 client-relay.yaml），"
+                "并给 pending_apply/pending_count（有映射还没应用）",
     },
     "server.relay.probe": {
         "supported": True, "since": 7, "isolated": False, "isolation": iso,
@@ -381,19 +400,57 @@ cmds = {
                 "唯一负证据是对端 ICMP port unreachable (evidence=udp_icmp_unreachable, exit 1); "
                 "不要把 UDP 的 ok:true 当成'对端可达'。",
     },
-    "server.relay.add": {
-        "supported": False, "isolated": False,
-        "reason": "写 relay.conf 需要人工确认『远端地址』是否指向服务端网络内可达目标，"
-                  "且中继属于客户端机器而非本机服务端；请在面板『客户端→9.中继管理』里做",
+    "server.relay.mapping.list": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "映射明细: index/line/local/remote/proto/enabled/port/malformed + "
+                "pending_apply/pending_count/applied_count + service{unit,active,enabled}。"
+                "enabled = 这条映射已写进 client-relay.yaml（真正生效还需单元 active）",
     },
-    "server.relay.remove": {
-        "supported": False, "isolated": False,
-        "reason": "删除映射用 sed 按行号改动 relay.conf，需交互确认删哪一条；只读场景请用 server relay list",
+    "server.relay.mapping.add": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--local", "--remote", "--proto"], "root_required": True,
+        "restarts_service": False, "idempotent": True,
+        "note": "写 $INSTALL_DIR/relay.conf（行格式保持 \"tcp 127.0.0.1:8080 10.0.0.6:80\"）。"
+                "--local 是**客户端本机**监听（端口或 host:port，默认 127.0.0.1），"
+                "--remote 是**从服务端看**的目标 host:port（最容易填错的就是这个）。"
+                "校验: local 1-65535 且本机端口必须空着（复用面板 pick_free_hop_range 的口径: "
+                "ss + v4/v6 真 bind）→ 被占 CONFLICT/exit 5；remote 必须 host:port；proto 只 tcp|udp。"
+                "重复映射（同 proto+同 local+同 remote）→ added:false + exit 0（幂等, 不重复写）；"
+                "同 local 已指向另一个 remote → CONFLICT/exit 5。"
+                "写前备份 relay.conf 到 /tmp/hy2-relay-bak；备份失败拒绝写 (code=BACKUP_FAILED)。"
+                "只改文件不重启: 要让映射生效必须再跑 server relay apply。",
+    },
+    "server.relay.mapping.remove": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--index", "--local"], "root_required": True,
+        "restarts_service": False, "destructive": True,
+        "note": "按编号（与 server relay list 的 index 一致）或按本地端口删一条；"
+                "越界/不存在 → NOT_FOUND/exit 4；--index 与 --local 互斥 (exit 2)。"
+                "写前备份 relay.conf；只改文件不重启（删完要 apply 才生效）。",
     },
     "server.relay.apply": {
-        "supported": False, "isolated": False,
-        "reason": "下发会在 /etc/systemd/system 写 hysteria-relayclient.service 并重启服务（会断现有中继流量），"
-                  "本 CLI 的只读契约不接管服务控制；请在面板里做",
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "note": "中继下发的**唯一状态机**（与面板菜单『客户端→9.中继管理→6 启动』同一实现）: "
+                "relay_render_client_config(唯一实现) → 备份旧 client-relay.yaml/单元 → "
+                "写 client-relay.yaml → 写/更新 hysteria-relayclient.service → daemon-reload → "
+                "restart → **轮询 is-active**（沿用 node start 的稳定性判据: active+running+"
+                "MainPID≠0 稳定 1.5s）→ 成功才算 ok。失败返回内核 FATAL 原文 + final_state，"
+                "并自动回滚到写前配置、回滚后也要确认 active (code=ROLLED_BACK/ROLLBACK_FAILED)。"
+                "relay.conf 0 条映射 → 终态是\"已停止\"(停掉并 disable 中继客户端), code=OK/stopped:true。"
+                "返回 {ok,code,applied,restarted,stopped,final_state,generated,service,"
+                "kernel_error,log_tail[],rolled_back,backup,conf_file}",
+    },
+    "server.relay.add": {
+        "supported": False, "isolated": False, "deprecated": True,
+        "alias_of": "server.relay.mapping.add",
+        "reason": "已改名为 server.relay.mapping.add（旧键保留以兼容只读方, 不再有独立含义）",
+    },
+    "server.relay.remove": {
+        "supported": False, "isolated": False, "deprecated": True,
+        "alias_of": "server.relay.mapping.remove",
+        "reason": "已改名为 server.relay.mapping.remove（旧键保留以兼容只读方）",
     },
     # ---- 只读: 某节点的 ACL 分流 ----
     "server.shunt.show": {
@@ -1034,6 +1091,38 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
             sni = s.split(":", 1)[1].strip().strip('"').strip("'")
         elif s.startswith("cert:") and not cert:
             cert = s.split(":", 1)[1].strip().strip('"').strip("'")
+    # ---- obfs / auth 摘要 (PCC 中继向导"从我的节点导入"要展示 obfs/ECH/认证是否开了) ----
+    #   只报"有没有/什么类型", 绝不回显口令 (与 relay list 的 auth_set 同口径)
+    obfs_type, obfs_set = "", False
+    in_obfs = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_obfs = raw.startswith("obfs:")
+            continue
+        if not in_obfs:
+            continue
+        if s.startswith("type:"):
+            obfs_type = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("password:"):
+            obfs_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+    auth_type, auth_set = "", False
+    in_auth = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_auth = raw.startswith("auth:")
+            continue
+        if not in_auth:
+            continue
+        if s.startswith("type:"):
+            auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("password:"):
+            auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
     if not sni:
         sni = cert_domain(cert)
     # ---- 端口跳跃(hop): listen 形如 ":30000-30009" / "[::]:30000-30009" / "0.0.0.0:30000-30009" ----
@@ -1105,6 +1194,10 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "listen": listen,
         # 端口跳跃: enabled/range/first_port/range_length (从 listen 的 起-止 解析, 只读)
         "hop": hop,
+        # obfs{type,enabled,password_set} / auth{type,password_set}: 只报存在性, 不回显口令
+        "obfs": {"type": obfs_type, "enabled": bool(obfs_type and obfs_type != "none"),
+                 "password_set": obfs_set},
+        "auth": {"type": auth_type or "password", "password_set": auth_set},
         "sni": sni,
         "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
         "state": state,
@@ -2362,16 +2455,19 @@ _kctl_unit_dir() {
   fi
 }
 
-_kctl_cmd_relay_list() {
+# 中继只读汇总（唯一实现）：列表 / mapping list 共用这一份 python，
+#   mapping 明细里的 `enabled` = 这条映射已经写进 client-relay.yaml（真正生效还需单元 active）。
+_kctl_relay_doc() {
   local install etc unitd
   install="$(_kctl_install_dir)"
   etc="$(_kctl_etc_dir)"
   unitd="$(_kctl_unit_dir)"
-  _kctl_emit "$(python3 - "$install" "$etc" "$unitd" <<'PY'
+  python3 - "$install" "$etc" "$unitd" <<'PY'
 import json, os, re, subprocess, sys
 
 install_dir, etc_dir, unit_dir = sys.argv[1:4]
 UNIT = "hysteria-relayclient.service"
+LOCAL_RE = re.compile(r"^\[?([A-Za-z0-9._:-]+)\]?:(\d{1,5})$")
 
 def read(p):
     try:
@@ -2387,7 +2483,37 @@ def run(cmd, timeout=5):
     except Exception:
         return "", 1
 
-# ---- relay.conf: 每行 "<proto> <listen> <remote>"（面板 relay_add 写入）----
+# ---- client-relay.yaml: 实际喂给原生客户端的配置（先读, mapping 的 enabled 要用）----
+client_relay = os.path.join(install_dir, "client-relay.yaml")
+cr = {"file": client_relay, "present": os.path.isfile(client_relay),
+      "tcp_forwarding": 0, "udp_forwarding": 0, "has_socks5": False}
+text = read(client_relay)
+applied_triples = set()
+if cr["present"]:
+    section = ""
+    cur = {}
+    for raw in text.splitlines():
+        if re.match(r"^[A-Za-z]", raw):
+            section = raw.split(":", 1)[0].strip()
+            continue
+        s = raw.strip()
+        if s.startswith("- listen:"):
+            if cur.get("listen") and cur.get("remote"):
+                applied_triples.add((cur.get("proto"), cur["listen"], cur["remote"]))
+            cur = {"listen": s.split(":", 1)[1].strip(),
+                   "proto": "tcp" if section == "tcpForwarding" else
+                            ("udp" if section == "udpForwarding" else "")}
+            if section == "tcpForwarding":
+                cr["tcp_forwarding"] += 1
+            elif section == "udpForwarding":
+                cr["udp_forwarding"] += 1
+        elif s.startswith("remote:") and cur:
+            cur["remote"] = s.split(":", 1)[1].strip()
+    if cur.get("listen") and cur.get("remote"):
+        applied_triples.add((cur.get("proto"), cur["listen"], cur["remote"]))
+    cr["has_socks5"] = bool(re.search(r"(?m)^socks5:", text))
+
+# ---- relay.conf: 每行 "<proto> <listen> <remote>"（面板 relay_add / kctl mapping add 写入）----
 conf = os.path.join(install_dir, "relay.conf")
 mappings = []
 if os.path.isfile(conf):
@@ -2398,15 +2524,24 @@ if os.path.isfile(conf):
         parts = s.split()
         item = {
             "index": len(mappings) + 1,   # 面板 relay_list 的编号（按非空行计数）
-            "line": physical,             # 物理行号（面板 relay_del 用 sed "<n>d" 删的就是这个）
+            "line": physical,             # 物理行号（保留注释/空行的删除要用它）
             "proto": parts[0].lower() if parts else "",
             "raw": s,
         }
         if len(parts) >= 3:
             item["listen"], item["remote"] = parts[1], parts[2]
+            item["local"] = parts[1]
+            m = LOCAL_RE.match(parts[1])
+            item["port"] = int(m.group(2)) if m else 0
+            # enabled = 这条映射已经写进了 client-relay.yaml（应用过）
+            item["enabled"] = (item["proto"], item["listen"], item["remote"]) in applied_triples
         else:
             item["malformed"] = True       # 少于 3 段: 面板会静默跳过, 这里标出来
+            item["local"] = ""
+            item["port"] = 0
+            item["enabled"] = False
         mappings.append(item)
+pending = [m for m in mappings if not m.get("enabled")]
 
 # ---- relay-server.conf: RS_ADDR / RS_AUTH / RS_SNI（只报是否已设, 不回显值）----
 srv_conf = os.path.join(install_dir, "relay-server.conf")
@@ -2426,6 +2561,8 @@ if srv["present"]:
             srv["auth_set"] = bool(v)
         elif k == "RS_SNI":
             srv["sni"] = v
+        elif k == "RS_NODE":
+            srv["node"] = v
 else:
     # 与面板 relay_server_info 一致的回退: 本机客户端 config.yaml + 服务端 default 节点
     srv["source"] = "local_default"
@@ -2450,25 +2587,6 @@ else:
             srv["auth_set"] = bool(raw.split(":", 1)[1].strip())
             break
 
-# ---- client-relay.yaml: 实际喂给原生客户端的配置 ----
-client_relay = os.path.join(install_dir, "client-relay.yaml")
-cr = {"file": client_relay, "present": os.path.isfile(client_relay),
-      "tcp_forwarding": 0, "udp_forwarding": 0, "has_socks5": False}
-text = read(client_relay)
-if cr["present"]:
-    section = ""
-    for raw in text.splitlines():
-        if re.match(r"^[A-Za-z]", raw):
-            section = raw.split(":", 1)[0].strip()
-            continue
-        s = raw.strip()
-        if s.startswith("- listen:"):
-            if section == "tcpForwarding":
-                cr["tcp_forwarding"] += 1
-            elif section == "udpForwarding":
-                cr["udp_forwarding"] += 1
-    cr["has_socks5"] = bool(re.search(r"(?m)^socks5:", text))
-
 # ---- systemd 单元（只读查询）----
 unit_path = os.path.join(unit_dir, UNIT)
 active, rc1 = run(["systemctl", "is-active", UNIT])
@@ -2484,7 +2602,10 @@ service = {
 data = {
     "install_dir": install_dir,
     "relay": {"conf_file": conf, "present": os.path.isfile(conf),
-              "count": len(mappings), "mappings": mappings},
+              "count": len(mappings), "mappings": mappings,
+              "applied_count": len(applied_triples),
+              "pending_count": len(pending),
+              "pending_apply": bool(pending)},
     "server": srv,
     "client_config": cr,
     "service": service,
@@ -2492,7 +2613,151 @@ data = {
 }
 print(json.dumps(data, ensure_ascii=False))
 PY
-)" "ok"
+}
+
+_kctl_cmd_relay_list() {
+  _kctl_emit "$(_kctl_relay_doc)" "ok"
+}
+
+# 只取映射明细（PCC 的「映射表」用；与 relay list 同一份 python，不另写解析）
+_kctl_cmd_relay_mapping_list() {
+  local doc; doc="$(_kctl_relay_doc)"
+  _kctl_emit "$(printf '%s' "$doc" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+relay = d.get("relay") or {}
+svc = d.get("service") or {}
+srv = d.get("server") or {}
+print(json.dumps({
+    "conf_file": relay.get("conf_file", ""),
+    "present": bool(relay.get("present")),
+    "count": relay.get("count", 0),
+    "applied_count": relay.get("applied_count", 0),
+    "pending_count": relay.get("pending_count", 0),
+    "pending_apply": bool(relay.get("pending_apply")),
+    "mappings": relay.get("mappings") or [],
+    "server": {"addr": srv.get("addr", ""), "sni": srv.get("sni", ""),
+               "auth_set": bool(srv.get("auth_set")),
+               "source": srv.get("source", "")},
+    "service": {"unit": svc.get("unit", ""), "unit_file": svc.get("unit_file", ""),
+                "unit_file_present": bool(svc.get("unit_file_present")),
+                "active": svc.get("active", "unknown"),
+                "enabled": svc.get("enabled", "unknown")},
+}, ensure_ascii=False))')" "ok"
+}
+
+# ------------------------------------------------------------------ relay 写命令
+#   三条写命令都只做**参数校验 + 退出码映射**，真正的校验/备份/写文件/重启在面板
+#   hy2-panel-b.sh 的 relay_mapping_*_core / relay_apply_core（唯一实现，菜单共用）。
+_hy2_machine_relay() {  # $1=成功消息; 其余=机器入口参数
+  local okmsg="$1"; shift
+  _hy2_machine_call "$@"
+  local spawn_rc=$?
+  local prc="${_HY2_RC:-1}"
+  # 只有"面板根本没跑起来"才是 spawn_rc=7；面板自己返回 7（缺 systemd）必须原样透传,
+  # 否则 apply 的 MISSING_DEPENDENCY 会被误报成"缺少 hy2-panel-b.sh"。
+  if [[ $spawn_rc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7
+    return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code msg rc
+    code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "$okmsg"
+}
+
+_kctl_cmd_relay_mapping_add() {
+  local local_spec="" remote="" proto="tcp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --local)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--local 缺少取值" "null" 2; return 2; }; local_spec="$2"; shift 2 ;;
+      --remote) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--remote 缺少取值" "null" 2; return 2; }; remote="$2"; shift 2 ;;
+      --proto)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$local_spec" ]] || { _json_fail INVALID_ARGUMENT "缺少 --local <端口|host:port>" "null" 2; return 2; }
+  [[ -n "$remote" ]] || { _json_fail INVALID_ARGUMENT "缺少 --remote <host:port>（从服务端视角的目标地址）" "null" 2; return 2; }
+  proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+  [[ "$proto" == "tcp" || "$proto" == "udp" ]] \
+    || { _json_fail INVALID_ARGUMENT "协议非法: '$proto' (只支持 tcp|udp)" "null" 2; return 2; }
+
+  # ---- 参数校验（本地先挡住, 不把明显错的串递给面板）----
+  local lport="" lhost=""
+  if [[ "$local_spec" =~ ^[0-9]{1,5}$ ]]; then
+    lhost="127.0.0.1"; lport="$local_spec"
+  elif [[ "$local_spec" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+    lhost="${BASH_REMATCH[1]}"; lport="${BASH_REMATCH[2]}"
+  else
+    _json_fail INVALID_ARGUMENT "本地监听应为端口或 host:port（如 8080 / 127.0.0.1:8080）: '$local_spec'" "null" 2; return 2
+  fi
+  [[ "$lhost" =~ ^[A-Za-z0-9._:-]+$ ]] \
+    || { _json_fail INVALID_ARGUMENT "本地监听地址非法: '$lhost'" "null" 2; return 2; }
+  (( 10#$lport >= 1 && 10#$lport <= 65535 )) \
+    || { _json_fail INVALID_ARGUMENT "本地端口非法: '$lport'（1-65535）" "null" 2; return 2; }
+  if [[ ! "$remote" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+    _json_fail INVALID_ARGUMENT "远端地址必须是 host:port（从**服务端**看的地址，如 10.0.0.6:80）: '$remote'" "null" 2
+    return 2
+  fi
+  local rport="${BASH_REMATCH[2]}"
+  (( 10#$rport >= 1 && 10#$rport <= 65535 )) \
+    || { _json_fail INVALID_ARGUMENT "远端端口非法: '$rport'（1-65535）" "null" 2; return 2; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_relay "added" __relay_mapping_add --local "$local_spec" --remote "$remote" --proto "$proto"
+}
+
+_kctl_cmd_relay_mapping_remove() {
+  local index="" local_port=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --index) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--index 缺少取值" "null" 2; return 2; }; index="$2"; shift 2 ;;
+      --local) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--local 缺少取值" "null" 2; return 2; }; local_port="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$index" && -n "$local_port" ]]; then
+    _json_fail INVALID_ARGUMENT "--index 与 --local 二选一" "null" 2; return 2
+  fi
+  if [[ -z "$index" && -z "$local_port" ]]; then
+    _json_fail INVALID_ARGUMENT "缺少 --index N 或 --local P" "null" 2; return 2
+  fi
+  if [[ -n "$index" ]]; then
+    [[ "$index" =~ ^[0-9]+$ ]] && (( 10#$index >= 1 )) \
+      || { _json_fail INVALID_ARGUMENT "序号非法: '$index'（从 1 开始）" "null" 2; return 2; }
+  else
+    [[ "$local_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$local_port >= 1 && 10#$local_port <= 65535 )) \
+      || { _json_fail INVALID_ARGUMENT "本地端口非法: '$local_port'（1-65535）" "null" 2; return 2; }
+  fi
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  if [[ -n "$index" ]]; then
+    _hy2_machine_relay "removed" __relay_mapping_remove --index "$index"
+  else
+    _hy2_machine_relay "removed" __relay_mapping_remove --local "$local_port"
+  fi
+}
+
+_kctl_cmd_relay_apply() {
+  if [[ $# -gt 0 ]]; then
+    _json_fail INVALID_ARGUMENT "server relay apply 不接受参数（配置来自 relay.conf / relay-server.conf）: $1" "null" 2
+    return 2
+  fi
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_relay "applied" __relay_apply
 }
 
 # ------------------------------------------------------------------ shunt (只读)
@@ -2747,7 +3012,8 @@ _hy2_machine_call() {
   local -a _pre=()
   command -v timeout >/dev/null 2>&1 && _pre=(timeout 120)
   # HY2_ETC / INSTALL_DIR 为空时面板用生产默认值（/etc/hysteria、/root/catmi/hy2）
-  out=$(HY2_ETC="${_HY2_ETC:-}" \
+  out=$(HY2_ROOT="${HY2_ROOT:-}" \
+        HY2_ETC="${_HY2_ETC:-}" \
         INSTALL_DIR="${_HY2_INSTALL_DIR:-}" \
         HY2_PANEL_LOCK="${_HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}" \
         "${_pre[@]}" bash "$panel" "$sub" "$@" 2>"$errf"); rc=$?
@@ -3348,13 +3614,23 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server config {validate}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server config $op (validate)" "null" 2 ;;
       esac ;;
-    relay)   # 只读: 中继（客户端 tcpForwarding/udpForwarding）配置结构
+    relay)   # 中继: list/probe 只读; mapping add|remove|list 与 apply 是写命令(转交面板)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
         list)  _kctl_cmd_relay_list "$@" ;;
         probe) _kctl_cmd_relay_probe "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|probe}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / probe 本机探测; 增删/下发请在面板『客户端→9.中继管理』里做)" "null" 2 ;;
+        mapping)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add)    _kctl_cmd_relay_mapping_add "$@" ;;
+            remove|delete|rm) _kctl_cmd_relay_mapping_remove "$@" ;;
+            list)   _kctl_cmd_relay_mapping_list "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server relay mapping {list|add|remove}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server relay mapping $op2 (list|add|remove)" "null" 2 ;;
+          esac ;;
+        apply) _kctl_cmd_relay_apply "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|mapping list|mapping add|mapping remove|apply|probe}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / mapping list|add|remove / apply 下发 / probe 本机探测)" "null" 2 ;;
       esac ;;
     shunt)   # 某节点的 ACL/outbounds: show 只读, 其余写命令转交面板 shunt_*_core
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -3381,7 +3657,7 @@ _kctl_server() {
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
     "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|node|config|relay|shunt)" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
   esac
 }
 
@@ -3412,6 +3688,12 @@ main() {
     # 与面板一致: HY2_ETC 本身也是可测试性挂钩 (伪根验证直接指到目录)
     _HY2_ETC="$HY2_ETC"
     _HY2_INSTALL_DIR="${INSTALL_DIR:-}"
+    _HY2_PANEL_LOCK="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
+  elif [[ -n "${INSTALL_DIR:-}" ]]; then
+    # 只给 INSTALL_DIR (真机验证: 产物写临时目录, 节点配置仍读 /etc/hysteria):
+    # 必须把它透给面板, 否则 kctl 读的是临时目录、面板写的却是生产目录 —— 两份真相。
+    _HY2_INSTALL_DIR="$INSTALL_DIR"
+    _HY2_ETC=""
     _HY2_PANEL_LOCK="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
   fi
 
@@ -3445,10 +3727,13 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay probe|shunt ...} ..." >&2
+      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
       echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
       echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2
       echo "      kctl.sh server relay probe --host H --port P [--proto tcp|udp]   # 本机测目标可达性" >&2
+      echo "      kctl.sh server relay mapping add --local P --remote H:P [--proto tcp|udp]  # 加一条映射(写 relay.conf)" >&2
+      echo "      kctl.sh server relay mapping remove (--index N | --local P)      # 删一条映射" >&2
+      echo "      kctl.sh server relay apply                                      # 重新生成配置+重启+确认 active(失败回滚)" >&2
       echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2

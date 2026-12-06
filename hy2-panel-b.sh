@@ -3485,10 +3485,17 @@ view_client_config() {
 
 # ============== 中继 (TCP/UDP Forwarding, 客户端功能) ==============
 # 中继是 Hysteria 客户端的能力: 在客户端机器监听本地端口, 经隧道转发到服务器网络上的任意地址
-RELAY_CONF="$INSTALL_DIR/relay.conf"
+# RELAY_CONF 允许外部覆盖: 真机验证时用临时 relay.conf 避免碰生产映射;
+# 伪根(HY2_ROOT)下交给 kctl.sh 把 INSTALL_DIR 指到伪根, 本行自动跟着走。
+RELAY_CONF="${RELAY_CONF:-$INSTALL_DIR/relay.conf}"
 # 中继服务端信息 (可指定任意 HY2 服务端; 未配置时回退到本机服务端)
-RELAY_SERVER_CONF="$INSTALL_DIR/relay-server.conf"
-RELAY_SERVICE="hysteria-relayclient.service"
+RELAY_SERVER_CONF="${RELAY_SERVER_CONF:-$INSTALL_DIR/relay-server.conf}"
+RELAY_SERVICE="${RELAY_SERVICE:-hysteria-relayclient.service}"
+# 中继产物写前备份目录 (备份失败一律拒绝写, 不允许"没备份就改")
+RELAY_BAK_DIR="${RELAY_BAK_DIR:-/tmp/hy2-relay-bak}"
+
+# 单元文件路径 (HY2_ROOT 伪根下收进伪根: 本机回归测试不会碰真正的 /etc/systemd/system)
+relay_unit_path() { printf '%s/etc/systemd/system/%s' "${HY2_ROOT:-}" "$RELAY_SERVICE"; }
 
 relay_list() {
     echo "==================== 当前中继映射 ===================="
@@ -3506,6 +3513,8 @@ relay_list() {
 }
 
 relay_add() {
+    # 菜单入口只做 read 输入 + 打印; 校验/备份/写入全部走 relay_mapping_add_core
+    # （与 kctl `server relay mapping add` 同一实现, 不存在第二份写 relay.conf 的代码）
     print_info "添加中继映射 (客户端机器上: 监听本地端口 -> 转发到服务器网络上的地址)"
     echo "协议: 1) TCP  2) UDP"
     read -p "请选择协议 [1-2]: " proto
@@ -3524,8 +3533,19 @@ relay_add() {
     read -p "远端地址 (服务器网络上的目标, 如 127.0.0.1:80 或 10.0.0.6:6600): " remote
     [[ -z "$remote" ]] && { print_error "远端地址不能为空"; return; }
 
-    echo "$proto $listen_addr:$listen_port $remote" >> "$RELAY_CONF"
-    print_info "已添加: $proto $listen_addr:$listen_port -> $remote"
+    local rc=0
+    relay_mapping_add_core "${listen_addr}:${listen_port}" "$remote" "$proto" || rc=$?
+    case "$rc" in
+        0)
+            if [[ "$(_relay_field "$RELAY_RESULT_JSON" added)" == "false" ]]; then
+                print_info "这条映射已经存在（幂等, 没有重复写入）"
+            else
+                print_info "已添加: $proto ${listen_addr}:${listen_port} -> $remote"
+                [[ -n "$RELAY_BAK_FILE" ]] && print_info "写前备份: $RELAY_BAK_FILE"
+            fi ;;
+        5) print_error "${RELAY_ERR:-端口冲突}" ;;
+        *) print_error "${RELAY_ERR:-添加失败}" ;;
+    esac
     print_warning "中继是客户端功能, 请在客户端机器使用生成的原生客户端配置 (不是 Clash 格式)"
 }
 
@@ -3533,8 +3553,14 @@ relay_del() {
     relay_list
     read -p "输入要删除的编号 [回车取消]: " num
     [[ "$num" =~ ^[0-9]+$ ]] || { print_info "已取消"; return; }
-    sed -i "${num}d" "$RELAY_CONF" 2>/dev/null
-    print_info "已删除第 $num 条"
+    local rc=0
+    relay_mapping_remove_core index "$num" || rc=$?
+    if (( rc == 0 )); then
+        print_info "${RELAY_RESULT_JSON:+$(_relay_field "$RELAY_RESULT_JSON" message)}"
+        [[ -n "$RELAY_BAK_FILE" ]] && print_info "写前备份: $RELAY_BAK_FILE"
+    else
+        print_error "${RELAY_ERR:-删除失败}"
+    fi
 }
 
 # 读取中继服务端信息 (优先自定义 relay-server.conf, 否则回退本机服务端)
@@ -3816,9 +3842,9 @@ EOF
     print_warning "运行中继前请先执行 '生成客户端中继配置' (选项4)"
 }
 
-# 启动/停止/状态: systemd 管理中继客户端
-relay_service_unit() {
-    cat > /etc/systemd/system/$RELAY_SERVICE << EOF
+# 单元文件正文 (单一定义: 落盘 / 比较 / 备份都读这一份)
+relay_service_unit_content() {
+    cat <<EOF
 [Unit]
 Description=Hysteria 2 Relay Client
 After=network.target
@@ -3834,28 +3860,790 @@ WantedBy=multi-user.target
 EOF
 }
 
-relay_start() {
-    # 启动前按最新 relay.conf / relay-server.conf 检查配置。
-    # ★ 不再"无条件重生成": 内容与模板不一致时 = 用户手工改过 → 先备份 + 提示,
-    #   保留用户那份 (--no-overwrite), 绝不静默覆盖把人的改动冲掉。
-    #   要按模板重写: 用菜单 4「生成客户端中继配置」(它会问 y/N)。
-    echo "---------------------- 检查中继配置 ----------------------"
-    local grc=0
-    relay_gen_config --no-overwrite || grc=$?
-    if (( grc == 1 )); then print_error "配置不完整, 无法启动"; return; fi
-    if (( grc == 2 )); then
-        print_warning "沿用现有 client-relay.yaml (手工修改过, 未被模板覆盖)"
+# 写入单元文件 (菜单/apply 都走这里; 真正的写与比较在 relay_apply_core)
+relay_service_unit() {
+    local dst; dst="$(relay_unit_path)"
+    mkdir -p "$(dirname "$dst")" 2>/dev/null
+    relay_service_unit_content > "$dst"
+}
+
+# =====================================================================
+# 中继映射写核心 (`kctl server relay mapping add|remove` 与菜单 2/3 的**唯一实现**)
+#   用户原话: "中继这个功能我不知道怎么用 … 希望能在 Web 界面上直观使用"。
+#   要能被 PCC 非交互调用, 就必须把"校验 → 备份 → 写 relay.conf"收敛成一份。
+#   返回码: 0 成功 / 1 备份·写入失败 / 2 参数 / 4 目标不存在 / 5 冲突
+#   输出全局: RELAY_ERR(人话原因) / RELAY_RESULT_JSON(给 kctl 的原样数据) / RELAY_BAK_FILE
+# =====================================================================
+
+# relay.conf 的唯一读写器 (python): 解析/判重/判冲突/追加/按序号或端口删
+_relay_conf_tool() {
+    # $1=list                                  → {ok,count,entries[]}
+    # $1=judge  <proto> <port> <remote>        → {state:ok|dup|conflict,...}
+    # $1=find   index|local <值>               → {state:ok|not_found,entry}
+    # $1=append <proto> <listen> <remote> <bak>→ {ok,added,index,count,mapping}
+    # $1=remove index|local <值> <bak>         → {ok,removed,index,count,mapping}
+    local conf="$RELAY_CONF" action="${1:-list}"; shift || true
+    python3 - "$conf" "$action" "$@" <<'PY'
+import json, os, re, sys, tempfile
+
+conf, action = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+LOCAL_RE = re.compile(r"^\[?([A-Za-z0-9._:-]+)\]?:(\d{1,5})$")
+
+
+def out(doc, rc=0):
+    print(json.dumps(doc, ensure_ascii=False))
+    raise SystemExit(rc)
+
+
+def read_lines():
+    try:
+        with open(conf, encoding="utf-8", errors="replace") as fh:
+            return fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        out({"ok": False, "code": "INTERNAL", "err": "读取 relay.conf 失败: %s" % e,
+             "message": "读取 relay.conf 失败: %s" % e}, 1)
+
+
+def parse(raw):
+    parts = raw.split()
+    item = {"proto": parts[0].lower() if parts else "",
+            "listen": parts[1] if len(parts) >= 2 else "",
+            "remote": parts[2] if len(parts) >= 3 else "",
+            "raw": raw, "port": 0, "remote_port": 0, "malformed": True}
+    if len(parts) < 3:
+        return item
+    lm = LOCAL_RE.match(item["listen"])
+    rm = LOCAL_RE.match(item["remote"])
+    if lm:
+        item["port"] = int(lm.group(2))
+    if rm:
+        item["remote_port"] = int(rm.group(2))
+    item["malformed"] = not (lm and rm)
+    return item
+
+
+def entries():
+    out_ = []
+    for physical, raw in enumerate(read_lines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        item = parse(s)
+        item["index"] = len(out_) + 1     # 面板 relay_list 的编号 (按非空行计数)
+        item["line"] = physical           # 物理行号 (删的时候要保留注释/空行)
+        item["local"] = item["listen"]
+        out_.append(item)
+    return out_
+
+
+def write_lines(lines):
+    d = os.path.dirname(conf) or "."
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".relay.conf.", dir=d)
+    except OSError as e:
+        out({"ok": False, "code": "INTERNAL", "err": "创建临时文件失败: %s" % e,
+             "message": "创建临时文件失败: %s" % e}, 1)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+        os.replace(tmp, conf)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        out({"ok": False, "code": "INTERNAL", "err": "写入 relay.conf 失败: %s" % e,
+             "message": "写入 relay.conf 失败: %s" % e}, 1)
+
+
+def same_slot(es, proto, port):
+    return [e for e in es if not e["malformed"] and e["proto"] == proto and e["port"] == port]
+
+
+def brief(e):
+    return {"index": e.get("index"), "line": e.get("line"), "proto": e.get("proto"),
+            "local": e.get("listen") or e.get("local"), "remote": e.get("remote")}
+
+
+if action == "list":
+    es = entries()
+    out({"ok": True, "conf_file": conf, "present": os.path.isfile(conf),
+         "count": len(es), "entries": es})
+
+elif action == "judge":
+    proto = (args[0] if args else "").lower()
+    try:
+        port = int(args[1])
+    except (IndexError, ValueError):
+        out({"ok": False, "code": "INVALID_ARGUMENT", "message": "本地端口非法"}, 2)
+    remote = args[2] if len(args) > 2 else ""
+    same = same_slot(entries(), proto, port)
+    for e in same:
+        if e["remote"] == remote:
+            out({"ok": True, "state": "dup", "added": False, "dup": True,
+                 "index": e["index"], "count": len(entries()), "mapping": brief(e),
+                 "message": "这条映射已经存在（幂等：没有重复写入）"})
+    if same:
+        c = same[0]
+        out({"ok": False, "code": "CONFLICT", "state": "conflict",
+             "conflict_with": brief(c),
+             "message": ("本地端口 %d 已经有一条 %s 映射指向 %s（#%d）；同一个本地端口不允许"
+                         "同时指向两个远端。要么先删掉它，要么换一个本地端口。")
+                        % (port, c["proto"], c["remote"], c["index"])}, 5)
+    out({"ok": True, "state": "ok"})
+
+elif action in ("find", "remove"):
+    mode = args[0] if args else ""
+    raw = args[1] if len(args) > 1 else ""
+    bak = args[2] if len(args) > 2 else ""
+    es = entries()
+    try:
+        val = int(raw)
+    except ValueError:
+        out({"ok": False, "code": "INVALID_ARGUMENT", "message": "序号/端口必须是整数"}, 2)
+    target = None
+    for e in es:
+        if e["malformed"]:
+            continue
+        if mode == "index" and e["index"] == val:
+            target = e
+            break
+        if mode == "local" and e["port"] == val:
+            target = e
+            break
+    if mode not in ("index", "local"):
+        out({"ok": False, "code": "INVALID_ARGUMENT",
+             "message": "只能按 index 或 local 删除"}, 2)
+    if target is None:
+        where = ("序号 #%d" % val) if mode == "index" else ("本地端口 %d" % val)
+        out({"ok": False, "code": "NOT_FOUND", "state": "not_found",
+             "message": "没有找到 %s 对应的中继映射（relay.conf 里共 %d 条）" % (where, len(es))}, 4)
+    if action == "find":
+        out({"ok": True, "state": "ok", "mapping": brief(target)})
+    lines = read_lines()
+    del lines[target["line"] - 1]
+    write_lines(lines)
+    out({"ok": True, "removed": True, "index": target["index"],
+         "count": len(entries()), "mapping": brief(target),
+         "conf_file": conf, "backup": bak,
+         "message": "已删除映射 #%d（%s %s -> %s）"
+                    % (target["index"], target["proto"], target["listen"], target["remote"])})
+
+elif action == "append":
+    proto, listen, remote = args[0].lower(), args[1], args[2]
+    bak = args[3] if len(args) > 3 else ""
+    lm = LOCAL_RE.match(listen)
+    port = int(lm.group(2)) if lm else 0
+    same = same_slot(entries(), proto, port) if port else []
+    for e in same:
+        if e["remote"] == remote:
+            out({"ok": True, "added": False, "dup": True, "index": e["index"],
+                 "count": len(entries()), "mapping": brief(e),
+                 "conf_file": conf, "backup": "",
+                 "message": "这条映射已经存在（幂等：没有重复写入）"})
+    if same:
+        c = same[0]
+        out({"ok": False, "code": "CONFLICT", "state": "conflict",
+             "conflict_with": brief(c),
+             "message": "本地端口 %d 已有一条 %s 映射指向 %s" % (port, c["proto"], c["remote"])}, 5)
+    lines = read_lines()
+    lines.append("%s %s %s" % (proto, listen, remote))
+    write_lines(lines)
+    es = entries()
+    out({"ok": True, "added": True, "index": es[-1]["index"], "count": len(es),
+         "mapping": brief(es[-1]), "conf_file": conf, "backup": bak,
+         "message": "已添加映射 #%d（%s %s -> %s）"
+                    % (es[-1]["index"], proto, listen, remote)})
+
+else:
+    out({"ok": False, "code": "INVALID_ARGUMENT", "message": "未知动作: %s" % action}, 2)
+PY
+}
+
+_relay_field() {  # $1=JSON 文本 $2=字段名 → 标量文本 (没有则空)
+    python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(sys.argv[2])
+if isinstance(v, bool):
+    print("true" if v else "false")
+elif isinstance(v, dict):
+    print(json.dumps(v, ensure_ascii=False))
+else:
+    print("" if v is None else v)' "$1" "$2"
+}
+
+# 备份单个中继产物 (fail-closed: 备份失败/备份为空 → 拒绝写)
+relay_backup_file() {  # $1=文件 $2=标签 → 0 成功(RELAY_BAK_FILE) / 1 失败(RELAY_ERR)
+    local src="$1" label="$2" ts base bak i=1
+    RELAY_BAK_FILE=""
+    [[ -f "$src" ]] || return 0
+    # 0 字节的文件没有可丢的内容（例如 relay.conf 删空了）: 不算"备份失败", 也不用备份
+    [[ -s "$src" ]] || return 0
+    mkdir -p "$RELAY_BAK_DIR" 2>/dev/null \
+        || { RELAY_ERR="无法创建备份目录 $RELAY_BAK_DIR, 拒绝写入"; RELAY_ERR_KIND="backup"; return 1; }
+    ts=$(date +%Y%m%d-%H%M%S)
+    base="$RELAY_BAK_DIR/${label}-${ts}-$$"
+    bak="$base"
+    while [[ -e "$bak" ]]; do bak="$base-${i}"; i=$((i + 1)); done
+    cp -p -- "$src" "$bak" 2>/dev/null \
+        || { rm -f -- "$bak"; RELAY_ERR="备份失败, 拒绝写入: $src"; RELAY_ERR_KIND="backup"; return 1; }
+    [[ -s "$bak" ]] \
+        || { rm -f -- "$bak"; RELAY_ERR="备份为空, 拒绝写入: $src"; RELAY_ERR_KIND="backup"; return 1; }
+    RELAY_BAK_FILE="$bak"
+    return 0
+}
+
+# 本机端口占用探测 (与 pick_free_hop_range 同一口径: ss 之外再真 bind 一次 v4+v6;
+#   区别只有一处 —— pick_free_hop_range 的 forced 起点要求 ≥1024, 而中继本地端口允许 1-65535,
+#   所以低位端口走这一份同口径探测, 高位端口仍复用 pick_free_hop_range)
+relay_port_busy() {  # $1=port $2=tcp|udp → 0 空闲 / 1 被占 (RELAY_PORT_WHY)
+    local res
+    res=$(python3 - "$1" "$2" <<'PY'
+import errno, socket, sys
+port, proto = int(sys.argv[1]), sys.argv[2]
+types = (socket.SOCK_STREAM,) if proto == "tcp" else (socket.SOCK_DGRAM,)
+busy = False
+for fam, addr, dual in ((socket.AF_INET, "0.0.0.0", False),
+                        (socket.AF_INET6, "::", True)):
+    usable = True
+    for typ in types:
+        s = socket.socket(fam, typ)
+        try:
+            if dual:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind((addr, port))
+        except OSError as e:
+            if fam == socket.AF_INET6 and e.errno in (errno.EAFNOSUPPORT,
+                                                      errno.EADDRNOTAVAIL,
+                                                      errno.EPROTONOSUPPORT):
+                usable = False
+                break
+            busy = True
+        finally:
+            s.close()
+print("busy" if busy else "free")
+PY
+)
+    RELAY_PORT_WHY=""
+    if [[ "$res" == "busy" ]]; then
+        RELAY_PORT_WHY="本地端口 $1 在 $2 上已经被占用 (ss 口径 + 真 bind 都探过)"
+        return 1
     fi
-    relay_service_unit
-    systemctl daemon-reload
-    # 已运行 => restart 加载最新配置 (enable --now 只会 no-op, 之前漏管道恰恰因为这句)
-    systemctl restart "$RELAY_SERVICE" 2>/dev/null || systemctl enable --now $RELAY_SERVICE >/dev/null 2>&1
-    systemctl enable $RELAY_SERVICE >/dev/null 2>&1
-    if systemctl is-active --quiet $RELAY_SERVICE; then
-        print_info "中继客户端已运行 (已加载最新配置)"
+    return 0
+}
+
+# 本地端口占用预检: ≥1024 复用 pick_free_hop_range(唯一实现), <1024 用同口径 relay_port_busy
+relay_check_local_free() {  # $1=port $2=tcp|udp → 0 空闲 / 1 被占 (RELAY_ERR)
+    local port="$1" proto="$2"
+    RELAY_ERR=""; RELAY_PICK_DETAIL=""
+    if (( port >= 1024 )); then
+        if pick_free_hop_range 1 "1024-65535" "$port" "$proto"; then
+            RELAY_PICK_DETAIL=""
+            return 0
+        fi
+        # 这里只留"为什么不行"的人话; 探测细节(ss/skipped)放 RELAY_PICK_DETAIL 由上层带回
+        RELAY_PICK_DETAIL="${HOP_PICK_ERR:-}"
+        RELAY_ERR="本地端口 ${port} 已被占用（ss 口径 + 真 bind 都探过: 同端口号可能被别的程序的 TCP/UDP 监听占着）。换一个本地端口，或用『自动挑一个空闲端口』。"
+        return 1
+    fi
+    if relay_port_busy "$port" "$proto"; then
+        return 0
+    fi
+    RELAY_ERR="${RELAY_PORT_WHY}。换一个本地端口。"
+    return 1
+}
+
+# 添加一条映射: <local:sport|host:port> <remote:host:port> [proto=tcp]
+relay_mapping_add_core() {
+    local local_spec="${1:-}" remote="${2:-}" proto="${3:-tcp}"
+    local lhost="" lport="" listen="" rport="" judge state
+    RELAY_ERR=""; RELAY_RESULT_JSON=""; RELAY_BAK_FILE=""; RELAY_ERR_KIND=""
+    proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+    if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+        RELAY_ERR="协议只支持 tcp|udp（当前 '$proto'）"; return 2
+    fi
+    # 本地监听: "8080"（=127.0.0.1:8080）或 "127.0.0.1:8080" / "0.0.0.0:8080" / "[::1]:8080"
+    if [[ "$local_spec" =~ ^[0-9]{1,5}$ ]]; then
+        lhost="127.0.0.1"; lport="$local_spec"
+    elif [[ "$local_spec" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+        lhost="${BASH_REMATCH[1]}"; lport="${BASH_REMATCH[2]}"
     else
-        print_error "启动失败, 查看: journalctl -u $RELAY_SERVICE -n 30"
+        RELAY_ERR="本地监听应为端口或 host:port（如 8080 / 127.0.0.1:8080）: '$local_spec'"; return 2
     fi
+    [[ "$lhost" =~ ^[A-Za-z0-9._:-]+$ ]] || { RELAY_ERR="本地监听地址非法: '$lhost'"; return 2; }
+    (( 10#$lport >= 1 && 10#$lport <= 65535 )) \
+        || { RELAY_ERR="本地端口非法: '$lport'（1-65535）"; return 2; }
+    lport=$((10#$lport))
+    # IPv6 要带方括号写 (hysteria 的 listen 解析器认 [::1]:8080 这种形态)
+    if [[ "$lhost" == *:* ]]; then listen="[${lhost}]:${lport}"; else listen="${lhost}:${lport}"; fi
+    # 远端: 必须是 host:port（从服务端视角可达的地址）
+    if [[ "$remote" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+        rport="${BASH_REMATCH[2]}"
+    else
+        RELAY_ERR="远端地址必须是 host:port（从**服务端**看的地址，如 10.0.0.6:80）: '${remote:-<空>}'"; return 2
+    fi
+    (( 10#$rport >= 1 && 10#$rport <= 65535 )) \
+        || { RELAY_ERR="远端端口非法: '$rport'（1-65535）"; return 2; }
+    rport=$((10#$rport)); remote="$(printf '%s' "$remote" | sed -E 's/:[0-9]+$/:/')${rport}"
+
+    # 1) 幂等 / 冲突（同一 proto + 同一本地端口）
+    #    注意: 冲突时 _relay_conf_tool 以 rc=5 退出, 不能把它当成"读失败"
+    judge="$(_relay_conf_tool judge "$proto" "$lport" "$remote")"
+    local jrc=$?
+    if (( jrc != 0 && jrc != 5 )); then
+        RELAY_ERR="读取 relay.conf 失败: $(printf '%s' "$judge" | head -c 300)"; return 1
+    fi
+    state="$(_relay_field "$judge" state)"
+    if [[ "$state" == "dup" ]]; then
+        RELAY_RESULT_JSON="$judge"          # added:false + 原样数据（幂等 → exit 0）
+        RELAY_ERR=""
+        return 0
+    fi
+    if [[ "$state" == "conflict" ]]; then
+        RELAY_RESULT_JSON="$judge"
+        RELAY_ERR="$(_relay_field "$judge" message)"
+        return 5
+    fi
+
+    # 2) 本地端口必须真的空着（复用 pick_free_hop_range 的口径）
+    relay_check_local_free "$lport" "$proto" || {
+        RELAY_RESULT_JSON=$(printf '{"ok":false,"code":"CONFLICT","message":%s,"local":%s,"remote":%s,"proto":%s,"port_check":"busy","port_check_detail":%s}' \
+            "$(hy2_json_str "$RELAY_ERR")" "$(hy2_json_str "$listen")" \
+            "$(hy2_json_str "$remote")" "$(hy2_json_str "$proto")" \
+            "$(hy2_json_str "${RELAY_PICK_DETAIL:-}")")
+        return 5
+    }
+
+    # 3) 先备份, 备份失败拒绝写
+    relay_backup_file "$RELAY_CONF" relay.conf || return 1
+    local bak="$RELAY_BAK_FILE"
+
+    # 4) 追加（写入前后都在同一份实现里判重, 防止两次 kctl 并发写重）
+    RELAY_RESULT_JSON="$(_relay_conf_tool append "$proto" "$listen" "$remote" "$bak")"
+    local rc=$?
+    if (( rc != 0 )); then
+        RELAY_ERR="$(_relay_field "$RELAY_RESULT_JSON" message)"
+        [[ -z "$RELAY_ERR" ]] && RELAY_ERR="写入 relay.conf 失败"
+        return "$rc"
+    fi
+    if [[ "$(_relay_field "$RELAY_RESULT_JSON" added)" == "false" && -n "$bak" ]]; then
+        # 并发下另一条同内容映射先写进去了: 本次没写, 把没用上的备份删掉
+        rm -f -- "$bak" 2>/dev/null
+        RELAY_BAK_FILE=""
+        RELAY_RESULT_JSON="$(python3 - "$RELAY_RESULT_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+d["backup"] = ""
+print(json.dumps(d, ensure_ascii=False))
+PY
+)"
+    fi
+    RELAY_ERR=""
+    return 0
+}
+
+# 删除一条映射: --index N | --local P
+relay_mapping_remove_core() {
+    local mode="${1:-}" value="${2:-}" found target bak
+    RELAY_ERR=""; RELAY_RESULT_JSON=""; RELAY_BAK_FILE=""; RELAY_ERR_KIND=""
+    case "$mode" in
+        index|local) ;;
+        *) RELAY_ERR="删除必须给序号(--index N)或本地端口(--local P)"; return 2 ;;
+    esac
+    [[ "$value" =~ ^[0-9]+$ ]] || { RELAY_ERR="序号/端口必须是整数: '$value'"; return 2; }
+    if [[ "$mode" == "index" ]] && (( 10#$value < 1 )); then
+        RELAY_ERR="序号从 1 开始（当前 $value）"; return 2
+    fi
+    if [[ "$mode" == "local" ]] && (( 10#$value < 1 || 10#$value > 65535 )); then
+        RELAY_ERR="本地端口非法: $value（1-65535）"; return 2
+    fi
+    found="$(_relay_conf_tool find "$mode" "$value")"
+    local frc=$?
+    if (( frc != 0 && frc != 4 && frc != 2 )); then
+        RELAY_ERR="读取 relay.conf 失败"; return 1
+    fi
+    if [[ "$(_relay_field "$found" state)" != "ok" ]]; then
+        RELAY_RESULT_JSON="$found"
+        RELAY_ERR="$(_relay_field "$found" message)"
+        return 4
+    fi
+    relay_backup_file "$RELAY_CONF" relay.conf || return 1
+    bak="$RELAY_BAK_FILE"
+    RELAY_RESULT_JSON="$(_relay_conf_tool remove "$mode" "$value" "$bak")"
+    local rc=$?
+    if (( rc != 0 )); then
+        RELAY_ERR="$(_relay_field "$RELAY_RESULT_JSON" message)"
+        [[ -z "$RELAY_ERR" ]] && RELAY_ERR="删除映射失败"
+        return "$rc"
+    fi
+    return 0
+}
+
+# 生成配置的摘要（给“应用结果”用: 写了几条 tcp/udp、带没带 obfs/ECH/跳跃）
+relay_config_summary() {  # $1=配置正文 → 一行 JSON
+    # ★ 正文必须走参数而不是 stdin: 这个函数体本身就是 `python3 - <<'PY'`, heredoc
+    #   会把 stdin 占掉, 管道喂进来的正文根本读不到 (实测 bytes=0)。
+    python3 - "$1" <<'PY'
+import hashlib, json, re, sys
+text = sys.argv[1]
+section, tcp, udp = "", 0, 0
+for raw in text.splitlines():
+    if re.match(r"^[A-Za-z]", raw):
+        section = raw.split(":", 1)[0].strip()
+        continue
+    if raw.strip().startswith("- listen:"):
+        if section == "tcpForwarding":
+            tcp += 1
+        elif section == "udpForwarding":
+            udp += 1
+m = re.search(r"(?m)^server:\s*(\S+)$", text)
+server = m.group(1) if m else ""
+hop = ""
+hm = re.search(r"^server:\s*\S*:(\d+-\d+)$", text, re.M)
+if hm:
+    hop = hm.group(1)
+print(json.dumps({
+    "tcp": tcp, "udp": udp,
+    "server": server, "hop": hop,
+    "obfs": bool(re.search(r"(?m)^obfs:", text)),
+    "ech": bool(re.search(r"(?m)^  ech: ", text)),
+    "socks5": bool(re.search(r"(?m)^socks5:", text)),
+    "bytes": len(text.encode("utf-8")),
+    "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+}, ensure_ascii=False))
+PY
+}
+
+# 单元状态 (现读): 必须在下发**之后**取, 否则 apply 成功还报旧的 inactive
+relay_service_state_json() {
+    python3 - "$RELAY_SERVICE" "$(relay_unit_path)" <<'PY'
+import json, subprocess, sys
+
+unit, unit_file = sys.argv[1], sys.argv[2]
+
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return r.stdout.strip(), r.returncode
+    except Exception:
+        return "", 1
+
+
+active, _ = run(["systemctl", "is-active", unit])
+enabled, _ = run(["systemctl", "is-enabled", unit])
+print(json.dumps({"unit": unit, "unit_file": unit_file,
+                  "active": active or "unknown", "enabled": enabled or "unknown"},
+                 ensure_ascii=False))
+PY
+}
+
+_relay_apply_render() {
+    python3 - \
+        "${RELAY_APPLY_OK:-false}" "${RELAY_APPLY_CODE:-INTERNAL}" "${RELAY_APPLY_MSG:-}" \
+        "${RELAY_APPLY_APPLIED:-false}" "${RELAY_APPLY_RESTARTED:-false}" \
+        "${RELAY_APPLY_STOPPED:-false}" "${RELAY_APPLY_FINAL:-unknown}" \
+        "${RELAY_APPLY_ROLLED_BACK:-false}" "${RELAY_APPLY_GEN:-{\}}" \
+        "$(relay_service_state_json)" "${RELAY_APPLY_KERNEL_ERROR:-}" \
+        "${RELAY_APPLY_LOG_TAIL:-}" "${RELAY_APPLY_CONF:-}" \
+        "${RELAY_APPLY_BAK:-}" "${RELAY_APPLY_FAILED_BAK:-}" <<'PY'
+import json, sys
+(ok, code, msg, applied, restarted, stopped, final, rolled,
+ gen, svc, kerr, tail, conf, bak, failed_bak) = sys.argv[1:16]
+
+
+def b(v):
+    return str(v).strip().lower() in ("true", "1", "yes", "on")
+
+
+def load(v, default):
+    try:
+        return json.loads(v)
+    except Exception:
+        return default
+
+
+print(json.dumps({
+    "ok": b(ok), "code": code, "message": msg,
+    "applied": b(applied), "restarted": b(restarted), "stopped": b(stopped),
+    "final_state": final, "rolled_back": b(rolled),
+    "generated": load(gen, {}), "service": load(svc, {}),
+    "kernel_error": kerr,
+    "log_tail": [x for x in tail.splitlines() if x.strip()][-20:],
+    "conf_file": conf, "backup": bak, "failed_config_backup": failed_bak,
+}, ensure_ascii=False))
+PY
+}
+
+# systemd 可用性闸门: 没有 systemd 就没有"启动并确认 active"这回事 → 不写任何文件
+_relay_systemd_check() {
+    local sysd=""
+    if ! command -v systemctl >/dev/null 2>&1; then
+        RELAY_APPLY_CODE="MISSING_DEPENDENCY"
+        RELAY_APPLY_FINAL="unknown"
+        RELAY_APPLY_MSG="这台机器没有 systemctl: 无法启动/验证 $RELAY_SERVICE（配置一个字节都没动）"
+        return 1
+    fi
+    sysd=$(systemctl is-system-running 2>/dev/null | head -n 1 | tr -d '\r\n')
+    case "$sysd" in
+        running|degraded|starting|initializing|maintenance) return 0 ;;
+    esac
+    RELAY_APPLY_CODE="MISSING_DEPENDENCY"
+    RELAY_APPLY_FINAL="$(_shunt_unit_state "$RELAY_SERVICE")"
+    RELAY_APPLY_MSG="systemd 不可用（systemctl is-system-running=${sysd:-空}）: 无法启动/验证 $RELAY_SERVICE，配置一个字节都没动"
+    return 1
+}
+
+relay_apply_core() {
+    # 中继下发的**唯一状态机**（菜单 6「启动中继客户端」与 kctl `server relay apply` 共用）：
+    #   1) 用 relay_render_client_config（唯一实现）渲染配置正文
+    #   2) 先备份旧 client-relay.yaml + 旧单元（备份失败拒绝写）
+    #   3) 写配置（内容相同则不写）/ 写单元（内容相同则不写）
+    #   4) daemon-reload → restart(失败再 enable --now) → **轮询 is-active**
+    #      成功判据沿用 node start: active + running + MainPID≠0 稳定 1.5s
+    #   5) 失败: 带内核 FATAL 原文 + final_state, 自动回滚到写前配置并重启确认
+    #   ★ 没有映射（relay.conf 0 条）时终态是**停止**: 停掉并 disable 中继客户端 ——
+    #     这是"删完最后一条映射再 apply"的正确结果, 不是错误。
+    #   返回码: 0 成功(含"没有映射 → 已停止") / 1 失败 / 2 配置不完整 / 7 缺 systemctl
+    #   输出全局: RELAY_APPLY_JSON / RELAY_APPLY_MSG / RELAY_APPLY_* 各字段
+    RELAY_APPLY_JSON=""; RELAY_APPLY_OK=""; RELAY_APPLY_CODE=""; RELAY_APPLY_MSG=""
+    RELAY_APPLY_APPLIED=""; RELAY_APPLY_RESTARTED=""; RELAY_APPLY_STOPPED=""
+    RELAY_APPLY_FINAL=""; RELAY_APPLY_ROLLED_BACK=""; RELAY_APPLY_GEN="{}"
+    RELAY_APPLY_SVC="{}"; RELAY_APPLY_LOG_TAIL=""; RELAY_APPLY_KERNEL_ERROR=""
+    RELAY_APPLY_BAK=""; RELAY_APPLY_FAILED_BAK=""
+    RELAY_APPLY_CONF="$INSTALL_DIR/client-relay.yaml"
+    local conf="$RELAY_APPLY_CONF" unit="$RELAY_SERVICE" unit_file count list body
+    unit_file="$(relay_unit_path)"
+
+    # ---- 读到映射条数: 0 条 → 终态是"停止"（见函数头注释）
+    list="$(_relay_conf_tool list)" || {
+        RELAY_APPLY_CODE="INTERNAL"; RELAY_APPLY_MSG="读取 relay.conf 失败"
+        RELAY_APPLY_FINAL="unknown"; RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 1; }
+    count="$(_relay_field "$list" count)"
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+
+    if (( count == 0 )); then
+        local st; st="$(_shunt_unit_state "$unit")"
+        if [[ "$st" == "active" || "$st" == "activating" ]]; then
+            # 要真的停服务 → 必须有可用的 systemd（这里才需要它）
+            _relay_systemd_check || { RELAY_APPLY_JSON="$(_relay_apply_render)"; return 7; }
+            timeout "$NODE_CTL_TIMEOUT" systemctl stop "$unit" >/dev/null 2>&1
+            systemctl disable "$unit" >/dev/null 2>&1
+            if _node_ctl_wait_state "$unit" inactive "$NODE_CTL_WAIT_SECS"; then
+                RELAY_APPLY_OK="true"; RELAY_APPLY_CODE="OK"
+                RELAY_APPLY_APPLIED="true"; RELAY_APPLY_STOPPED="true"
+                RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+                RELAY_APPLY_MSG="relay.conf 里没有映射: 已停止并 disable 中继客户端（$unit=inactive）"
+                RELAY_APPLY_JSON="$(_relay_apply_render)"
+                return 0
+            fi
+            RELAY_APPLY_CODE="STOP_FAILED"
+            RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+            RELAY_APPLY_LOG_TAIL="$(_shunt_journal_tail "$unit")"
+            RELAY_APPLY_MSG="停止后 $unit 仍是 ${RELAY_APPLY_FINAL}（预期 inactive）"
+            RELAY_APPLY_JSON="$(_relay_apply_render)"
+            return 1
+        fi
+        RELAY_APPLY_OK="true"; RELAY_APPLY_CODE="OK"
+        RELAY_APPLY_APPLIED="false"; RELAY_APPLY_STOPPED="false"
+        RELAY_APPLY_FINAL="$st"
+        RELAY_APPLY_MSG="relay.conf 里没有映射, 中继客户端本来就没在运行（$unit=${st}），无需下发"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 0
+    fi
+
+    # >0 条映射：要写配置 + 写单元 + 重启并确认 active —— 没有 systemd 就一个字节都不写
+    _relay_systemd_check || { RELAY_APPLY_JSON="$(_relay_apply_render)"; return 7; }
+
+    # ---- 1) 渲染配置正文（唯一实现 relay_render_client_config）
+    RELAY_RENDER_ERR=""
+    body=$(relay_render_client_config)
+    if [[ -z "$body" ]]; then
+        RELAY_APPLY_CODE="VALIDATION_FAILED"
+        RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+        RELAY_APPLY_MSG="${RELAY_RENDER_ERR:-中继配置不完整, 无法生成（先补映射或中继服务端信息）}"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 2
+    fi
+    RELAY_APPLY_GEN="$(relay_config_summary "$body")"
+    RELAY_APPLY_GEN="$(python3 - "$RELAY_APPLY_GEN" "$conf" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+d["path"] = sys.argv[2]
+print(json.dumps(d, ensure_ascii=False))
+PY
+)"
+
+    local old="" unit_old="" unit_body conf_bak="" unit_bak="" generated_written="false" unit_written="false"
+    [[ -f "$conf" ]] && old=$(cat -- "$conf" 2>/dev/null)
+    unit_body="$(relay_service_unit_content)"
+    [[ -f "$unit_file" ]] && unit_old=$(cat -- "$unit_file" 2>/dev/null)
+
+    # ---- 2) 备份（只有真的要写才备份；备份失败拒绝写）
+    if [[ "$old" != "$body" ]]; then
+        if ! relay_backup_file "$conf" client-relay.yaml; then
+            RELAY_APPLY_CODE="BACKUP_FAILED"; RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+            RELAY_APPLY_MSG="${RELAY_ERR}（配置没有改动, 服务没有重启）"
+            RELAY_APPLY_JSON="$(_relay_apply_render)"
+            return 1
+        fi
+        conf_bak="$RELAY_BAK_FILE"
+    fi
+    if [[ "$unit_old" != "$unit_body" ]]; then
+        if ! relay_backup_file "$unit_file" "$RELAY_SERVICE"; then
+            RELAY_APPLY_CODE="BACKUP_FAILED"; RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+            RELAY_APPLY_MSG="${RELAY_ERR}（配置没有改动, 服务没有重启）"
+            RELAY_APPLY_JSON="$(_relay_apply_render)"
+            return 1
+        fi
+        unit_bak="$RELAY_BAK_FILE"
+    fi
+    [[ -n "$conf_bak" ]] && RELAY_APPLY_BAK="$conf_bak"
+
+    # ---- 3) 写配置 / 写单元（内容相同就不写: generated.written 如实为 false）
+    mkdir -p "$INSTALL_DIR" 2>/dev/null
+    if [[ "$old" != "$body" ]]; then
+        if ! printf '%s\n' "$body" > "$conf" 2>/dev/null; then
+            RELAY_APPLY_CODE="INTERNAL"; RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+            RELAY_APPLY_MSG="写入 $conf 失败（旧配置备份在 ${conf_bak:-（无）}）"
+            RELAY_APPLY_JSON="$(_relay_apply_render)"
+            return 1
+        fi
+        generated_written="true"
+    fi
+    if [[ "$unit_old" != "$unit_body" ]]; then
+        mkdir -p "$(dirname "$unit_file")" 2>/dev/null
+        if ! printf '%s\n' "$unit_body" > "$unit_file" 2>/dev/null; then
+            RELAY_APPLY_CODE="INTERNAL"; RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+            RELAY_APPLY_MSG="写入单元 $unit_file 失败（旧单元备份在 ${unit_bak:-（无）}）"
+            RELAY_APPLY_JSON="$(_relay_apply_render)"
+            return 1
+        fi
+        unit_written="true"
+    fi
+    RELAY_APPLY_GEN="$(python3 - "$RELAY_APPLY_GEN" "$generated_written" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+d["written"] = sys.argv[2] == "true"
+try:
+    d["bytes"] = int(d.get("bytes") or 0)
+except Exception:
+    pass
+print(json.dumps(d, ensure_ascii=False))
+PY
+)"
+
+    # ---- 4) reload + 重启 + 轮询（判据 = node start 的稳定 active，不是 systemctl 返回码）
+    timeout "$NODE_CTL_TIMEOUT" systemctl daemon-reload >/dev/null 2>&1
+    local out rc
+    out=$(timeout "$NODE_CTL_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if (( rc != 0 )); then
+        out="$out"$'\n'"$(timeout "$NODE_CTL_TIMEOUT" systemctl enable --now "$unit" 2>&1)"
+    fi
+    if _node_ctl_wait_state "$unit" active "$NODE_CTL_WAIT_SECS"; then
+        systemctl enable "$unit" >/dev/null 2>&1
+        RELAY_APPLY_OK="true"; RELAY_APPLY_CODE="OK"
+        RELAY_APPLY_APPLIED="true"; RELAY_APPLY_RESTARTED="true"
+        RELAY_APPLY_FINAL="${NODE_CTL_STATE:-active}"
+        RELAY_APPLY_MSG="中继客户端已重启并确认 active（$unit=${RELAY_APPLY_FINAL}）"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 0
+    fi
+
+    # ---- 5) 失败: 收内核原文 → 回滚 → 回滚也要重新确认
+    RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+    [[ "$RELAY_APPLY_FINAL" == "unknown" || -z "$RELAY_APPLY_FINAL" ]] \
+        && RELAY_APPLY_FINAL="${NODE_CTL_STATE:-unknown}"
+    RELAY_APPLY_LOG_TAIL="$(_shunt_journal_tail "$unit")"
+    [[ -n "$RELAY_APPLY_LOG_TAIL" ]] || RELAY_APPLY_LOG_TAIL=$(printf '%s\n' "$out" | tail -n 20)
+    RELAY_APPLY_KERNEL_ERROR="$(_shunt_fatal_text "$RELAY_APPLY_LOG_TAIL")"
+    local fail_msg="apply 后 $unit 没稳定在 active（最终状态: ${RELAY_APPLY_FINAL}）"
+    [[ -n "$RELAY_APPLY_KERNEL_ERROR" ]] && fail_msg="$fail_msg。内核原文: ${RELAY_APPLY_KERNEL_ERROR}"
+    [[ -z "$RELAY_APPLY_KERNEL_ERROR" ]] \
+        && fail_msg="$fail_msg。没有内核 FATAL 原文, 看 log_tail 或 journalctl -u ${unit} -n 50"
+
+    # 坏配置另存一份（证据不丢）
+    if [[ "$generated_written" == "true" ]]; then
+        mkdir -p "$RELAY_BAK_DIR" 2>/dev/null
+        local badcfg="${RELAY_BAK_DIR}/client-relay-failed-$(date +%Y%m%d-%H%M%S)-$$.yaml"
+        cp -p -- "$conf" "$badcfg" 2>/dev/null && RELAY_APPLY_FAILED_BAK="$badcfg"
+    fi
+
+    if [[ -z "$conf_bak" ]]; then
+        # 本来就没有上一份配置 → 没有可回滚的东西: 停掉刚拉起的服务, 不删坏配置(留证据)
+        timeout "$NODE_CTL_TIMEOUT" systemctl stop "$unit" >/dev/null 2>&1
+        RELAY_APPLY_CODE="APPLY_FAILED"; RELAY_APPLY_ROLLED_BACK="false"
+        RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+        RELAY_APPLY_MSG="$fail_msg; 这是第一次下发（没有上一份 client-relay.yaml 可回滚）, 已停掉中继客户端。坏配置已另存: ${RELAY_APPLY_FAILED_BAK:-${conf}}"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 1
+    fi
+
+    # 回滚到写前配置（单元也回滚: 单元没有旧版就删掉本次新建的）
+    if ! cp -p -- "$conf_bak" "$conf" 2>/dev/null || ! cmp -s -- "$conf_bak" "$conf"; then
+        RELAY_APPLY_CODE="ROLLBACK_FAILED"; RELAY_APPLY_ROLLED_BACK="true"
+        RELAY_APPLY_MSG="$fail_msg; 回滚失败: 无法把 ${conf_bak} 写回 ${conf}。手工恢复: cp ${conf_bak} ${conf} && systemctl restart ${unit}"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 1
+    fi
+    if [[ -n "$unit_bak" ]]; then
+        cp -p -- "$unit_bak" "$unit_file" 2>/dev/null
+    elif [[ "$unit_written" == "true" ]]; then
+        rm -f -- "$unit_file" 2>/dev/null
+    fi
+    timeout "$NODE_CTL_TIMEOUT" systemctl daemon-reload >/dev/null 2>&1
+    out=$(timeout "$NODE_CTL_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if _node_ctl_wait_state "$unit" active "$NODE_CTL_WAIT_SECS"; then
+        RELAY_APPLY_CODE="ROLLED_BACK"; RELAY_APPLY_ROLLED_BACK="true"
+        RELAY_APPLY_RESTARTED="true"
+        RELAY_APPLY_FINAL="${NODE_CTL_STATE:-active}"
+        RELAY_APPLY_MSG="$fail_msg; 已用写前备份回滚并确认 active（备份: ${conf_bak}）"
+        RELAY_APPLY_JSON="$(_relay_apply_render)"
+        return 1
+    fi
+    RELAY_APPLY_CODE="ROLLBACK_FAILED"; RELAY_APPLY_ROLLED_BACK="true"
+    RELAY_APPLY_FINAL="$(_shunt_unit_state "$unit")"
+    local rt; rt="$(_shunt_journal_tail "$unit")"
+    [[ -n "$rt" ]] && RELAY_APPLY_LOG_TAIL="${RELAY_APPLY_LOG_TAIL}"$'\n'"${rt}"
+    RELAY_APPLY_MSG="$fail_msg; 回滚到 ${conf_bak} 后 $unit 仍未 active（最后状态: ${RELAY_APPLY_FINAL}）。手工恢复: cp ${conf_bak} ${conf} && systemctl restart ${unit}; 查日志: journalctl -u ${unit} -n 50"
+    RELAY_APPLY_JSON="$(_relay_apply_render)"
+    return 1
+}
+
+relay_start() {
+    # 菜单 6「启动中继客户端」= kctl `server relay apply`（同一状态机, 唯一实现）。
+    #   ★ 行为变化: 以前这里用 --no-overwrite 保留手工改过的 client-relay.yaml;
+    #     现在 apply 的语义就是"按当前 relay.conf/relay-server.conf 重新生成并下发",
+    #     手改的内容会在**先备份**之后被覆盖（备份路径打印在结果里）。
+    echo "---------------------- 应用中继配置 ----------------------"
+    local rc=0
+    relay_apply_core || rc=$?
+    case "$rc" in
+        0) print_info "${RELAY_APPLY_MSG:-中继配置已应用}" ;;
+        2) print_error "${RELAY_APPLY_MSG:-配置不完整, 无法下发}" ;;
+        7) print_error "${RELAY_APPLY_MSG:-缺少 systemctl}" ;;
+        *)
+            print_error "${RELAY_APPLY_MSG:-下发失败}"
+            [[ -n "$RELAY_APPLY_KERNEL_ERROR" ]] && print_error "内核原文: ${RELAY_APPLY_KERNEL_ERROR}"
+            [[ -n "$RELAY_APPLY_BAK" ]] && print_info "写前备份: ${RELAY_APPLY_BAK}"
+            ;;
+    esac
+    return "$rc"
 }
 
 relay_stop() {
@@ -6129,7 +6917,7 @@ hy2_bool() {  # 非空 → true / 空 → false
 #   （与面板菜单『服务端 → 5 分流管理』同一实现，不存在第二份写 yaml 的代码）。
 _hy2_machine_require_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]] && return 0
-    hy2_machine_err PERMISSION "分流写命令需要 root 权限（节点配置在 /etc/hysteria）" 6
+    hy2_machine_err PERMISSION "写命令需要 root 权限（节点配置在 /etc/hysteria、中继单元在 /etc/systemd/system）" 6
     return 6
 }
 
@@ -6394,6 +7182,126 @@ hy2_machine_node_ctl() {
     esac
 }
 
+
+# 注意: 不要用 `hy2_machine_emit "${VAR:-{\"ok\":true}}"` —— bash 会把默认值里的
+# `}` 当成参数展开结束符, 多出来的 `}` 会变成字面量, 输出就多一个大括号 (JSON 直接坏掉)。
+hy2_machine_relay_emit() {
+    local payload="$1"
+    [[ -z "$payload" ]] && payload='{"ok":true}'
+    hy2_machine_emit "$payload"
+}
+
+# ---- 中继写命令机器入口 (kctl: server relay mapping add|remove / server relay apply) ----
+#   本层只做参数解析 + JSON 输出 + 返回码映射; 校验/备份/写 relay.conf/下发全部转交
+#   relay_*_core（与面板菜单『客户端 → 9 中继管理』同一实现）。
+hy2_machine_relay_mapping_add() {
+    local local_spec="" remote="" proto="tcp"
+    while (($#)); do
+        case "$1" in
+            --local|--remote|--proto)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --local) local_spec="$2" ;; --remote) remote="$2" ;; --proto) proto="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    local rc=0
+    relay_mapping_add_core "$local_spec" "$remote" "$proto" || rc=$?
+    case "$rc" in
+        0)
+            hy2_machine_relay_emit "${RELAY_RESULT_JSON:-}"
+            return 0 ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${RELAY_ERR:-参数非法}" 2 ;;
+        5)
+            if [[ -n "${RELAY_RESULT_JSON:-}" ]]; then
+                hy2_machine_relay_emit "$RELAY_RESULT_JSON"
+            else
+                hy2_machine_err CONFLICT "${RELAY_ERR:-本地端口冲突}" 5
+            fi
+            return 5 ;;
+        4)
+            if [[ -n "${RELAY_RESULT_JSON:-}" ]]; then
+                hy2_machine_relay_emit "$RELAY_RESULT_JSON"
+            else
+                hy2_machine_err NOT_FOUND "${RELAY_ERR:-映射不存在}" 4
+            fi
+            return 4 ;;
+        1)
+            if [[ "${RELAY_ERR_KIND:-}" == "backup" ]]; then
+                hy2_machine_err BACKUP_FAILED "${RELAY_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${RELAY_ERR:-写入失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${RELAY_ERR:-写入失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_relay_mapping_remove() {
+    local index="" local_port=""
+    while (($#)); do
+        case "$1" in
+            --index|--local)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
+                case "$1" in
+                    --index) index="$2" ;; --local) local_port="$2" ;;
+                esac
+                shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    if [[ -n "$index" && -n "$local_port" ]]; then
+        hy2_machine_err INVALID_ARGUMENT "--index 与 --local 二选一（同时给等于没说清删哪条）" 2
+        return 2
+    fi
+    if [[ -z "$index" && -z "$local_port" ]]; then
+        hy2_machine_err INVALID_ARGUMENT "缺少 --index N 或 --local P" 2
+        return 2
+    fi
+    _hy2_machine_require_root || return $?
+    local rc=0 mode value
+    if [[ -n "$index" ]]; then mode="index"; value="$index"; else mode="local"; value="$local_port"; fi
+    relay_mapping_remove_core "$mode" "$value" || rc=$?
+    case "$rc" in
+        0) hy2_machine_relay_emit "${RELAY_RESULT_JSON:-}"; return 0 ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${RELAY_ERR:-参数非法}" 2 ;;
+        4)
+            if [[ -n "${RELAY_RESULT_JSON:-}" ]]; then
+                hy2_machine_relay_emit "$RELAY_RESULT_JSON"
+            else
+                hy2_machine_err NOT_FOUND "${RELAY_ERR:-映射不存在}" 4
+            fi
+            return 4 ;;
+        1)
+            if [[ "${RELAY_ERR_KIND:-}" == "backup" ]]; then
+                hy2_machine_err BACKUP_FAILED "${RELAY_ERR:-备份失败, 已拒绝写入}" 1
+            else
+                hy2_machine_err INTERNAL "${RELAY_ERR:-删除失败}" 1
+            fi ;;
+        *) hy2_machine_err INTERNAL "${RELAY_ERR:-删除失败}" 1 ;;
+    esac
+    return "$rc"
+}
+
+hy2_machine_relay_apply() {
+    if (($#)); then
+        hy2_machine_err INVALID_ARGUMENT "server relay apply 不接受参数（配置来自 relay.conf / relay-server.conf）: $1" 2
+        return 2
+    fi
+    _hy2_machine_require_root || return $?
+    local rc=0
+    relay_apply_core || rc=$?
+    if [[ -n "${RELAY_APPLY_JSON:-}" ]]; then
+        hy2_machine_emit "$RELAY_APPLY_JSON"
+    else
+        hy2_machine_err INTERNAL "${RELAY_APPLY_MSG:-apply 失败}" 1
+    fi
+    return "$rc"
+}
+
 _hy2_machine_dispatch() {
     local sub="${1:-}"; (($#)) && shift
     case "$sub" in
@@ -6409,6 +7317,9 @@ _hy2_machine_dispatch() {
         __shunt_rule_del)     hy2_machine_shunt_rule_del "$@" ;;
         __shunt_apply)        hy2_machine_shunt_apply "$@" ;;
         __shunt_clear)        hy2_machine_shunt_clear "$@" ;;
+        __relay_mapping_add)    hy2_machine_relay_mapping_add "$@" ;;
+        __relay_mapping_remove) hy2_machine_relay_mapping_remove "$@" ;;
+        __relay_apply)          hy2_machine_relay_apply "$@" ;;
         *) hy2_machine_err INVALID_ARGUMENT "未知机器子命令: $sub" 2 ;;
     esac
 }
@@ -6425,7 +7336,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

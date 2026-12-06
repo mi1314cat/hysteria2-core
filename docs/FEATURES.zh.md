@@ -50,7 +50,7 @@
 | 3.11 | Chrome Parrot | ✅ 已实现（客户端专属） | 让 QUIC 握手看起来像 Chrome 浏览器，默认开 | `hy2-panel-b.sh:1183, 3842-3877, 1064-1075, 1794` |
 | 3.12 | QUIC 参数 | 🟡 部分实现 | 窗口/超时是**写死的**，没有菜单也没有 kctl 参数 | `hy2-panel-b.sh:1808-1860` |
 | 3.13 | `masquerade` 伪装反代 | ✅ 已实现 | 有人用浏览器打开你的域名，就把某个真网站原样反代给他看 | `hy2-panel-b.sh:1808-1860, 1650-1660` |
-| 3.14 | **中转** `tcpForwarding`/`udpForwarding` | ✅ 已实现（客户端方向） | 本机开端口 → 经隧道 → 服务器网络里的某个地址 | `hy2-panel-b.sh:3177-3224, 3198-3222` |
+| 3.14 | **中转** `tcpForwarding`/`udpForwarding` | ✅ 已实现（客户端方向）· 🆕 可在 Web/kctl 里增删与应用 | 本机开端口 → 经隧道 → 服务器网络里的某个地址 | `hy2-panel-b.sh:3637-3744, 4165-4618`、`kctl.sh:2642-2725` |
 | 3.15 | `relay_*`（中继服务端/客户端/单元） | ✅ 已实现 | 中继的"配置文件 + 生成 + systemd 单元 + 启停"一整套 | `hy2-panel-b.sh:3112-3364` |
 | 3.16 | 分流 `acl` + `outbounds` | ✅ 已实现（只写 legacy inline 语法） | 按规则把流量分给 direct/reject/socks5/http 出站 | `hy2-panel-b.sh:4943-5085` |
 | 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:2360-2529, 1992-1937` |
@@ -459,7 +459,7 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 
 - **是什么（一句话）**：在**客户端机器**上监听一个本地端口，把这个端口收到的连接，经加密隧道送到**服务器那一侧**，再由服务器去连你指定的"远端地址"。
   - 所以 `remote` 填的是"**从服务器看**的地址"：`127.0.0.1:80` 是**服务器自己的** 80 端口，`10.0.0.6:6600` 是服务器内网里的机器。
-  - 配置项是 Hysteria **客户端**的 `tcpForwarding` / `udpForwarding`（`hy2-panel-b.sh:3198-3222`），**不是**服务端配置——服务端什么都不用配，只要它网络能到那个 remote。
+  - 配置项是 Hysteria **客户端**的 `tcpForwarding` / `udpForwarding`（`hy2-panel-b.sh:3637-3744`），**不是**服务端配置——服务端什么都不用配，只要它网络能到那个 remote。
 - **解决什么问题**（典型三个用法）：
   1. **把服务器本机服务搬到本地**：服务器上跑了个只监听 `127.0.0.1:8080` 的面板，你在家用 `127.0.0.1:8080` 直接打开。
   2. **进服务器内网**：`10.0.0.6:6600` 是内网数据库/NAS，本地映射成 `127.0.0.1:6600` 就能连。
@@ -473,11 +473,11 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | 远端地址 | `host:port` | **从服务器角度**可达的地址 |
   | 中继服务端 | `IP:端口` + 认证密码 + SNI | 你们服务端的入口；可从本机节点一键导入 |
 - **怎么配（面板 5 步，顺序别乱）**：
-  1. `2 客户端 → 9 中继管理 → 5 配置中继服务端`：选"从本机服务端节点导入"（自动填 `127.0.0.1:<端口>` + 认证 + SNI）或手动填 `IP:端口`。存到 `/root/catmi/hy2/relay-server.conf`（`relay_server_set`，`hy2-panel-b.sh:3226-3263`）。
-  2. `→ 2 添加中继映射`：选协议、本地监听、远端地址。每行追加到 `/root/catmi/hy2/relay.conf`，格式 `tcp 127.0.0.1:8080 10.0.0.6:80`（`relay_add`，`3127-3150`）。
-  3. `→ 4 生成客户端中继配置`：生成 `/root/catmi/hy2/client-relay.yaml`（`relay_gen_config`，`3177-3224`）。
-  4. `→ 6 启动中继客户端`：会自动重新生成配置 + 写 systemd 单元 + 重启服务（`relay_start`，`3282-3298`）。
-  5. `→ 8 查看中继客户端状态`：看服务是否 running、最近 3 行日志（`relay_status`，`3308-3319`）。
+  1. `2 客户端 → 9 中继管理 → 5 配置中继服务端`：选"从本机服务端节点导入"（自动填 `127.0.0.1:<端口>` + 认证 + SNI）或手动填 `IP:端口`。存到 `/root/catmi/hy2/relay-server.conf`（`relay_server_set`，`hy2-panel-b.sh:3803-3845`）。
+  2. `→ 2 添加中继映射`：选协议、本地监听、远端地址。每行追加到 `/root/catmi/hy2/relay.conf`，格式 `tcp 127.0.0.1:8080 10.0.0.6:80`（`relay_add`，`3515-3551` → 落 `relay_mapping_add_core`，`4165-4251`）。
+  3. `→ 4 生成客户端中继配置`：生成 `/root/catmi/hy2/client-relay.yaml`（`relay_gen_config`，`3746-3802`）。
+  4. `→ 6 启动中继客户端`：会自动重新生成配置 + 写 systemd 单元 + 重启服务（`relay_start`，`4619-4639` → 落 `relay_apply_core`，`4360-4618`）。
+  5. `→ 8 查看中继客户端状态`：看服务是否 running、最近 3 行日志（`relay_status`，`4649-4661`）。
 - **生成出来的东西长什么样**（`client-relay.yaml`，`3186-3223`）：
 
   ```yaml
@@ -497,16 +497,38 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
       timeout: 20s
   ```
 
-  对应的 systemd 单元是 **`hysteria-relayclient.service`**，`ExecStart=/usr/local/bin/hysteria client -c /root/catmi/hy2/client-relay.yaml`（`relay_service_unit`，`3265-3280`）。
+  对应的 systemd 单元是 **`hysteria-relayclient.service`**，`ExecStart=/usr/local/bin/hysteria client -c /root/catmi/hy2/client-relay.yaml`（`relay_service_unit`，`3864-3869`）。
 - **同机还有别的客户端怎么办**：中继是**独立进程 + 独立单元**（`hysteria-relayclient.service`），和普通客户端 `hysteria-client.service` 互不影响；停中继不会断你日常的 SOCKS5 代理。
 - **kctl（本次新增，只读）**：`kctl.sh server relay list --json`，把上面四个文件 + 单元状态汇总成一份 JSON（不写、不重启、不回显密码，只给 `auth_set`）。
+- **🆕 在 Web / 脚本里怎么用（PCC 2.1 · 三步向导）**：同一个功能现在有三条等价入口 ——
+  面板菜单、`kctl`、PCC 的「中继与分流 → 三段向导」。后两条都是**非交互**的，而且与菜单
+  共用同一份实现（不允许两套状态机）：
+
+  | 步骤 | kctl 命令 | PCC 页面 | 说明 |
+  |---|---|---|---|
+  | 1 服务端 | `server relay list` | 向导第 1 段 | 看 `relay-server.conf`（或回退到本机 default 节点）当前生效的地址/认证/SNI |
+  | 2 映射表 | `server relay mapping add\|remove\|list`、`server relay probe` | 向导第 2 段 | 增删映射；「探测可达性」= `relay probe`（TCP 真连、UDP 只证明去程） |
+  | 3 应用 | `server relay apply` | 向导第 3 段 | 生成配置 → 写单元 → 重启 → 确认 active；失败自动回滚 |
+
+  ```bash
+  kctl server relay mapping add --local 18080 --remote 127.0.0.1:22 --proto tcp
+  kctl server relay mapping list
+  kctl server relay apply          # 这一步才会重启中继客户端
+  systemctl is-active hysteria-relayclient
+  kctl server relay mapping remove --index 1 && kctl server relay apply   # 删完最后一条 → 服务被停掉
+  ```
+  - **`--remote` 填的是"从服务端看"的地址**（`127.0.0.1:22` 是服务端自己的 22/22，`10.0.0.6:80` 是服务端内网），这是最容易填错的一格。
+  - **映射增删不重启**，只有 `apply` 会重启（与分流 apply 同一套"先看再动"）；`apply` 会**先备份**旧 `client-relay.yaml` 到 `/tmp/hy2-relay-bak` 再覆盖 —— 也就是说 apply 会盖掉你手改的内容（备份路径在返回值 `backup` 里）。
+  - **0 条映射时 apply = 停止**：停掉并 `disable` 中继客户端，返回 `applied:true, restarted:false, stopped:true, final_state:inactive`，不是错误。
+  - 真机证据见 §3.24（RN：加映射 → apply → `is-active`=active → 经中继连本机 22 拿到 SSH banner → 删映射 → apply → inactive → 还原）。
+
 - **风险（务必看）**：
   1. **`insecure: true` 是写死的**（`hy2-panel-b.sh:3195`）。中继客户端不校验服务端身份，理论上可被中间人。用真证书+正常校验的场景也是 insecure，属于已知降级。
-  2. **没有端口占用预检**：`relay_add` 只校验端口是数字（`3138-3140`），不检查本地端口是否已被占用 → 启动时才会失败，去 `journalctl -u hysteria-relayclient` 看。
-  3. **添加/删除映射不会自动生效**：改完 `relay.conf` 必须再"6 启动中继客户端"（`relay_start` 会先重新生成配置，`3286-3288`）。
+  2. **端口占用预检（本次新增）**：`kctl server relay mapping add` 会先用面板 `pick_free_hop_range` 的同一口径（`ss` + v4/v6 真 bind）探一次本地端口，被占直接 `CONFLICT`/exit 5。面板菜单 2（`relay_add`）也走同一实现，所以菜单里也不会再"填完到启动才发现被占"。
+  3. **添加/删除映射不会自动生效**：改完 `relay.conf` 必须再应用（菜单 6 / `kctl server relay apply`）——apply 会重新生成配置 + 重启 + 确认 active。
   4. **`relay-server_set` 选"从本机节点导入"时，地址固定写成 `127.0.0.1:<端口>`**（`3238`）——只适合"中继客户端和服务端在同一台机器"。跨机要选手动输入。
   5. **`relay-server.conf` 是整文件覆盖写**（`3255-3259`），你手工加过的注释会丢。
-  6. **回滚**：`→ 3 删除中继映射`（按编号删一行）或直接删 `relay.conf` 里那行，然后重启中继客户端；彻底不要了就"7 停止中继客户端"，或手动 `systemctl disable --now hysteria-relayclient`。
+  6. **回滚**：`kctl server relay mapping remove --index N`（或菜单 `→ 3`）删掉映射 → `kctl server relay apply`；`apply` 失败时内核会**自动**把上一份 `client-relay.yaml` 盖回去并重启确认（返回 `rolled_back:true` + 备份路径）。彻底不要了就"7 停止中继客户端"，或手动 `systemctl disable --now hysteria-relayclient`。改乱了还可以从 `/tmp/hy2-relay-bak/` 里挑一份备份 `cp` 回 `client-relay.yaml` 再 apply。
   7. **UDP 覆盖范围**：`udpForwarding` 对 HTTP 类出站天然不通（协议限制），但中转是纯转发，不受影响；只是 UDP 会话需要 `timeout`（代码给 20s，`3216-3218`），太短会让长 UDP 会话断。
 
 ### 3.15 `relay_*`：中继服务端 / 客户端 / systemd 单元
@@ -515,19 +537,25 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 
 | 函数 | 干什么 | 代码 |
 |---|---|---|
-| `relay_list` | 按编号列出 `relay.conf` 的映射 | `3112-3126` |
-| `relay_add` | 追加一条 `tcp\|udp 本地 远端` | `3127-3150` |
-| `relay_del` | 按编号 `sed -i "<n>d"` 删一行 | `3151-3158` |
-| `relay_server_info` | 读服务端信息：优先 `relay-server.conf`，否则回退"本机 default 节点"（`client_server` + `server_port` + `server_password` + `server_domain`，`3091-3094`） | `3160-3175` |
+| `relay_list` | 按编号列出 `relay.conf` 的映射 | `3500-3514` |
+| `relay_add` | 菜单入口：read 输入 → `relay_mapping_add_core`（校验/备份/写入全在 core，与 kctl 同一实现） | `3515-3551` |
+| `relay_del` | 菜单入口：read 编号 → `relay_mapping_remove_core`（按**面板编号**删，保留注释/空行，不再 `sed -i "<n>d"` 删物理行） | `3552-3566` |
+| `relay_server_info` | 读服务端信息：优先 `relay-server.conf`，否则回退"本机 default 节点"（`client_server` + `server_port` + `server_password` + `server_domain`） | `3567-3596` |
+| 🆕 `relay_mapping_add_core` | 唯一"加映射"实现：参数/协议校验 → 幂等与 local 冲突判定 → 本机端口占用预检（`pick_free_hop_range` 口径）→ 备份 → 原子追加 | `4165-4251` |
+| 🆕 `relay_mapping_remove_core` | 唯一"删映射"实现：`--index`/`--local` → 找不到 exit 4 → 备份 → 按物理行删（保留注释） | `4252-4288` |
+| 🆕 `_relay_conf_tool` | `relay.conf` 的唯一读写器（python）：list/judge/find/append/remove，写入用临时文件 + `os.replace` | `3879-4083` |
+| 🆕 `relay_apply_core` | 唯一"下发"状态机（`relay_start` 与 `kctl server relay apply` 共用）：渲染 → 备份 → 写配置/单元 → restart → 轮询 active → 失败回滚 | `4360-4618` |
+| 🆕 `relay_config_summary` | 从生成的配置正文里数 tcp/udp 条数与 obfs/ECH/跳跃，作为 apply 的 `generated` 摘要 | `4289-4315` |
 | `relay_target_node` | 🆕 认"中继对端是哪台本机节点"：`RS_NODE` → 认证密码匹配 → 本机地址+端口匹配；认不到=外部服务端 | `relay_target_node` |
 | `relay_render_client_config` | 🆕 生成中继客户端配置**正文**（唯一实现）：抄全 `obfs` / `ECH configList` / `listen` 端口跳跃区间 + 正确 `sni`（证书 SAN）与 `insecure`/`pinSHA256` | `relay_render_client_config` |
 | `relay_gen_config` | 🆕 由 `relay_render_client_config` 出正文 → **内容不同才写**；手工改过 → 备份 `/tmp/hy2-relay-bak/` + 提示，`--no-overwrite` 保留、`--force` 覆盖 | `relay_gen_config` |
 | `relay_server_set` | 写 `relay-server.conf`（`RS_ADDR/RS_AUTH/RS_SNI` + 🆕 `RS_NODE`） | `relay_server_set` |
 | `relay_service_unit` | 写 `/etc/systemd/system/hysteria-relayclient.service` | `relay_service_unit` |
-| `relay_start` | 🆕 检查/生成配置（**不静默覆盖手工修改**）→ 写单元 → `daemon-reload` → 重启/启用 | `relay_start` |
-| `relay_stop` | `disable --now` | `3299-3307` |
-| `relay_status` | 运行状态 + 服务端 + 映射条数 + 最近 3 行日志 | `3308-3319` |
-| `relay_menu` | 上面 8 个菜单项（`3321-3364`） | — |
+| `relay_start` | 菜单 6 = `relay_apply_core`（与 `kctl server relay apply` 同一状态机；**会先备份再覆盖** `client-relay.yaml`） | `4619-4639` |
+| `relay_stop` | `disable --now` | `4640-4648` |
+| `relay_status` | 运行状态 + 服务端 + 映射条数 + 最近 3 行日志 | `4649-4661` |
+| `relay_menu` | 上面 8 个菜单项 | `4662-4700` |
+| 🆕 `relay_unit_path` | 单元文件路径（`HY2_ROOT` 伪根下收进伪根，本机回归测试不碰真的 `/etc/systemd/system`） | `3498` |
 
 - **菜单入口有两个**（同一个菜单）：`2 客户端 → 9 中继管理`，以及 `1 服务端 → 4 查看客户端配置 → 2 中继端口映射`。
 - **⚠ 旧版的真伤（v2.1.7 修）**：`relay_gen_config` 以前只写 `server/auth/tls.sni/insecure`，
@@ -537,7 +565,10 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   （`obfs.type/salamander.password`、`ech.keyPath` → pem 的 `ECH CONFIGS` 块 → 客户端 `tls.ech`、
   `listen` 的 `起-止` → `server: host:起-止` + `transport.udp.hopInterval`）。
   `relay_start` 也**不再无条件重生成**：内容与模板不一致就备份 + 提示，不静默把人的手改冲掉。
-- **风险**：`relay_start` 里用的是 `systemctl restart "$RELAY_SERVICE" || systemctl enable --now`（`3290-3292`）——服务第一次不存在时靠后半句创建，所以**第一次启动前必须先"5 配置中继服务端"+"2 添加映射"**，否则 `relay_gen_config` 直接报"配置不完整"（`3180-3182`）。卸载流程（`uninstall_hysteria`，`3029-3072`）会连中继单元一起删（`3060-3066`）。
+- **风险**：`relay_apply_core` 里用的是 `systemctl restart`（失败再 `enable --now` 兜底）——第一次下发时单元刚写、`daemon-reload` 之后 `restart` 就能创建并启动。但**第一次 apply 前必须先有服务端信息 + 至少一条映射**，否则返回 `VALIDATION_FAILED`（`message` 就是 `relay_render_client_config` 的原因，例如"没有中继映射"）。
+  - **apply 的行为变化（重要）**：面板菜单 6 以前用 `relay_gen_config --no-overwrite` 保留手改过的 `client-relay.yaml`；现在它与 kctl `server relay apply` 是**同一状态机**，语义是"按当前 `relay.conf`/`relay-server.conf` 重新生成并下发"，手改内容会在**备份之后**被覆盖（备份路径在返回 `backup`）。想保留手改就用菜单 4（`relay_gen_config --no-overwrite`，不重启）。
+  - **没有 systemd 的机器**（容器 / `is-system-running=offline`）→ `MISSING_DEPENDENCY`/exit 7，且**一个字节都不写**（不写配置、不写单元）。
+  - 卸载流程（`uninstall_hysteria`，`3029-3072`）会连中继单元一起删（`3060-3066`）。
 
 ### 3.16 分流（`acl` + `outbounds`）
 
@@ -682,7 +713,11 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh server node start\|stop\|restart --name N` | **写** | **是** | 🆕 启停/重启节点（单元：`default` → `hysteria-server.service`，其余 → `hysteria-server@<名>.service`）。`start`/`restart` 必须轮询 `is-active`（0.5s×10s）**并稳定 1.5s** 才算成功，失败回内核 FATAL 原文 + `final_state`（`code=START_FAILED`/`RESTART_FAILED`，exit 1）；`stop` 幂等（本来没跑 → `ok:true changed:false`）且**不 disable**。返回 `ok/code/action/name/unit/file/changed/previous_state/final_state/enabled/kernel_error/log_tail[]` |
   | `kctl.sh server relay probe --host H --port P [--proto tcp\|udp]` | 读 | 否 | 🆕 在本机测目标可达性：TCP 真建连接（`reachable:true` / 超时·被拒·解析失败 → `UNREACHABLE` exit 1）；UDP **只证明去程包已发出**（`reachable:null`），唯一负证据是对端 ICMP port unreachable |
   | `kctl.sh server config validate --name` | 读 | **是**（要读私钥权限） | 包装 `validate_node_cfg`，返回 `{ok, errors[]}` |
-  | `kctl.sh server relay list [--json]` | 读 | **否** | 中继四个产物的结构化状态 |
+  | `kctl.sh server relay list [--json]` | 读 | **否** | 中继四个产物的结构化状态（每条 mapping 额外带 `local`/`port`/`enabled`，并给 `pending_apply`） |
+  | `kctl.sh server relay mapping list [--json]` | 读 | **否** | 🆕 只取映射明细：`mappings[{index,line,local,remote,proto,enabled,port,malformed}]` + `applied_count`/`pending_count`/`pending_apply` + `service{unit,active,enabled}` |
+  | `kctl.sh server relay mapping add --local <端口\|host:port> --remote <host:port> [--proto tcp\|udp]` | **写** | **是** | 🆕 写 `relay.conf`（行格式 `tcp 127.0.0.1:8080 10.0.0.6:80`）。`--local` 是**客户端本机**监听，`--remote` 是**从服务端看**的目标。local 1-65535 且本机端口必须空着（复用 `pick_free_hop_range` 口径）；重复映射幂等（`added:false`+0）；同 local 不同 remote → `CONFLICT`/5；写前备份 `/tmp/hy2-relay-bak`，备份失败拒绝写；**只改文件不重启** |
+  | `kctl.sh server relay mapping remove (--index N \| --local P)` | **写** | **是** | 🆕 删一条映射（`--index` 与 `server relay list` 的编号一致）；越界/不存在 → 4；写前备份；不重启 |
+  | `kctl.sh server relay apply [--json]` | **写** | **是** | 🆕 中继下发的唯一状态机：重新生成 `client-relay.yaml`（`relay_render_client_config`）→ 写/更新 `hysteria-relayclient.service` → `restart` → **轮询 `is-active`（active+running+MainPID≠0 稳定 1.5s）**；失败回内核 FATAL 原文并**自动回滚**上一份配置、回滚后也要 active；`relay.conf` 0 条映射 → 终态是「已停止」 |
   | `kctl.sh server shunt show --name N [--json]` | 读 | **否** | 某节点的 ACL + outbounds 结构 |
   | `kctl.sh server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` | **写** | **是** | 🆕 加出站；tag 重复→5；写完不重启（`applied:false`） |
   | `kctl.sh server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | **写** | **是** | 🆕 加 `T(match:EXPR)` 规则；outbound 不存在→4；重复→幂等 0 |
@@ -727,6 +762,49 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 - **⚠️ nft 的独立表打不开端口**：nftables 里 `accept` **不是终态**，别的表若有 `policy drop`，独立表里的 accept 救不了。所以 `multiple` 时真正生效的是 ufw/iptables 那侧；`verified.nft_shadow` 会把"别的表里有 policy drop / drop 规则"如实报出来（只在独立表里放行 ≠ 端口开了）。
 - **真机证据（RN，2026-12-06）**：`allow 39871/udp` 后 `ufw status` 只多了两行（v4+v6，都带 `# pcc-auto-39871`），其余 323 行**逐字节不变**；重复 allow 零差异；`deny` 后 `ufw status` 与改动前**逐字节一致**，`nft list tables` 里 `pcc_auto` 消失，`hysteria_*` 表与 59860 的 `catSafety-legacy` 规则**全部未动**。
 
+### 3.24 中继映射的增删与应用：`server relay mapping add|remove` + `server relay apply`（🚧 写命令，本次新增）
+
+> 用户原话："中继这个功能我不知道怎么用，需要三台服务器吗？希望能在 Web 界面上直观使用。"
+> §3.14 讲的是"中继是什么"，本节讲的是**用什么命令把它真的用起来**（以及 PCC 的三段向导调的就是这几条）。
+
+- **一句话**：加/删映射只改 `relay.conf`（**不重启**），`apply` 才真正生成配置 + 重启中继客户端并**确认它真的起来了**。三条命令都只有一个实现（面板菜单与 kctl 共用），没有第二份写文件的代码。
+
+- **命令契约**：
+
+  | 命令 | 成功 | 参数错 | 不存在 | 冲突 | 权限 | 缺依赖 |
+  |---|---|---|---|---|---|---|
+  | `server relay mapping add --local <端口\|host:port> --remote <host:port> [--proto tcp\|udp]` | 0（`added:true`；重复 → `added:false` 也算 0） | 2 | — | 5（local 被占 / 同 local 指向别的 remote） | 6 | 7 |
+  | `server relay mapping remove (--index N \| --local P)` | 0 | 2 | 4 | — | 6 | 7 |
+  | `server relay mapping list` | 0 | 2 | — | — | 否 | 7 |
+  | `server relay apply` | 0（含"0 条映射 → 已停止"） | 2 | — | — | 6 | 7（含 systemd 不可用） |
+
+- **`mapping add` 做了什么（顺序不能乱）**：
+  1. **参数校验**（`kctl` 侧先挡一遍，不把明显错的串递进面板）：`--local` 是端口（等价 `127.0.0.1:<端口>`）或 `host:port`，端口 1-65535；`--remote` **必须** `host:port`（IPv6 用 `[::1]:443`）；`--proto` 只 `tcp|udp`。
+  2. **幂等/冲突**：同 `proto`+同本地端口+同 remote → `added:false` + exit 0（**不写、不备份**）；同 `proto`+同本地端口但 remote 不同 → `CONFLICT`/exit 5，`data.conflict_with` 带上那条已有映射（`{index,proto,local,remote}`）。
+  3. **本地端口占用预检**：端口 ≥1024 时复用面板 `pick_free_hop_range`（唯一实现：`ss` 口径 + `0.0.0.0`/`[::]` 真 bind 都成功才算空闲）；<1024 时用同一口径的 `relay_port_busy`（`pick_free_hop_range` 只接受 ≥1024 的固定起点）。被占 → `CONFLICT`/exit 5，`data.port_check="busy"`。
+  4. **写前备份** `relay.conf` → `/tmp/hy2-relay-bak/relay.conf-<时间戳>-<pid>`；备份失败/备份为空 → `BACKUP_FAILED`/exit 1，**拒绝写**。（0 字节的 `relay.conf` 没有可丢内容，跳过备份。）
+  5. **原子追加**（临时文件 + `os.replace`），保留原有的注释行与空行。
+
+- **`mapping remove`**：`--index` 用的是 `server relay list` 里那个**面板编号**（按非空行计数），内部再换算成物理行号删除 —— 所以 `relay.conf` 里有注释/空行也不会删错行（旧代码 `sed -i "<编号>d"` 就会错，见 §5）。越界/端口不存在 → `NOT_FOUND`/exit 4，`message` 会写"共 N 条"。
+
+- **`relay apply` 的状态机（唯一实现 `relay_apply_core`，`hy2-panel-b.sh:4360-4618`）**：
+  1. **0 条映射 → 终态是「已停止」**：`systemctl stop` + `disable`，轮询到 `inactive` 才算成功 → `{ok:true, code:OK, applied:true, restarted:false, stopped:true, final_state:"inactive"}`。本来就没在跑 → `applied:false, stopped:false`（同样是 OK）。**这不是错误**：删完最后一条映射再 apply，服务就该停。
+  2. **systemd 不可用**（`is-system-running` = `offline` 等）→ `MISSING_DEPENDENCY`/exit 7，**一个字节都不写**。
+  3. **渲染**：`relay_render_client_config`（§3.15，唯一实现，抄全 obfs/ECH/跳跃）→ 拿到正文；失败（映射有但服务端信息不齐）→ `VALIDATION_FAILED`/exit 2，`message` 就是渲染器给的原因。
+  4. **备份**：旧 `client-relay.yaml` 与旧单元各备份到 `/tmp/hy2-relay-bak/`（内容相同则不写、不备份），失败 → `BACKUP_FAILED`，不重启。
+  5. **写配置 / 写单元**：`{INSTALL_DIR}/client-relay.yaml`、`/etc/systemd/system/hysteria-relayclient.service`（`ExecStart=... client -c <conf>`）；`daemon-reload` 后 `systemctl restart`（失败再 `enable --now` 兜底）。
+  6. **成功判据不是 systemctl 返回码**：轮询 `is-active`（0.5s×10s），看到 `ActiveState=active` + `SubState=running` + `MainPID≠0` 后再稳定观察 **1.5s**（与 `server node start` 同一套 `_node_ctl_wait_state`/`NODE_CTL_SETTLE_SECS`）——因为"起来就 FATAL 退出"在一瞬间也是 active。
+  7. **失败**：收集 `journalctl -u hysteria-relayclient -n 20` 的 **FATAL 原文**（`kernel_error`）+ `final_state`；坏配置另存 `/tmp/hy2-relay-bak/client-relay-failed-*.yaml`；然后**自动回滚**到写前配置（单元也回滚；本来没有单元就删掉本次新建的）→ 重启 → 再确认 active：
+     - 回滚后 active → `code=ROLLED_BACK`、`rolled_back:true`、exit 1（环境是好的，但你要的结果没达成）；
+     - 回滚后仍不 active → `ROLLBACK_FAILED`、`rolled_back:true`、exit 1（`message` 里带手工恢复命令）；
+     - **第一次下发**（没有上一份配置可回滚）→ `APPLY_FAILED`、`rolled_back:false`，并停掉刚拉起的服务。
+
+- **返回结构**：`{ok, code, message, applied, restarted, stopped, final_state, rolled_back, generated{tcp,udp,server,hop,obfs,ech,socks5,bytes,sha256,path,written}, service{unit,unit_file,active,enabled}, kernel_error, log_tail[], conf_file, backup, failed_config_backup}`。
+
+- **中继服务端（`relay-server.conf`）本版仍只能从面板菜单 5 写**：这一版 kctl 只开放了"映射 + 应用"，PCC 向导第 1 段是**只读展示**（含"从我的节点导入"的摘要）。要在 Web 里改服务端地址/认证，还需要再加一条 kctl 写命令（不在本次范围）。
+
+- **真机证据（RN，2026-12-06）**：见 `/tmp/relay-ui/`（本次交付目录）——加映射 → `apply` → `systemctl is-active hysteria-relayclient` = `active` → `ssh` 连本地 18080 **拿到 `SSH-2.0-OpenSSH_*` banner**（证明流量真的经 HY2 隧道到了服务端视角的 `127.0.0.1:22`）→ 删映射 → apply → `inactive` → 全量还原（`relay.conf`/单元/生产目录逐字节核对）。映射与下发的"一次性写"细节见该目录的日志。
+
 ---
 
 ## 4. 明确不存在的功能（别找了）
@@ -735,7 +813,7 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 
 | 功能 | 状态 | 说明 / 证据 |
 |---|---|---|
-| **服务端侧的中转/端口转发** | ❌ 不存在 | `tcpForwarding`/`udpForwarding` **只是客户端配置项**，只在 `relay_gen_config` 里生成（`hy2-panel-b.sh:3198-3222`）。服务端 yaml 里没有这两个字段，面板也不会写。想要"服务器转发端口"请用 nginx/haproxy/iptables。 |
+| **服务端侧的中转/端口转发** | ❌ 不存在 | `tcpForwarding`/`udpForwarding` **只是客户端配置项**，只在 `relay_gen_config` 里生成（`hy2-panel-b.sh:3637-3744`）。服务端 yaml 里没有这两个字段，面板也不会写。想要"服务器转发端口"请用 nginx/haproxy/iptables。 |
 | **反向隧道 / 内网穿透（把内网服务暴露到公网）** | ❌ 不存在 | 没有 frp/ngrok 类能力；中继只能"客户端 → 服务器方向"。 |
 | **多用户 / 流量统计 / 到期时间 / 配额** | ❌ 不存在 | 服务端只有单一 `auth.type: password` + 一个密码（`hy2-panel-b.sh:1404-1406`）。`grep` 全仓无 `quota`/`trafficStats`/用户表。 |
 | **在线连接数 / 实时流量查看** | ❌ 不存在 | 没有采集，只有 `journalctl` 日志。 |
@@ -746,7 +824,8 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 | **Realm（NAT 打洞）** | ❌ 不存在 | 全仓无 `realm`。 |
 | **服务端 HTTP/3 之外的入站协议** | ❌ 不存在 | 单协议：只有 `hysteria2`（`kctl.sh` 里 `protocol` 字段恒为 `hysteria2`）。 |
 | **面板自更新** | ❌ 不存在 | `catmihy2` 每次都是现拉 `hy2-panel-b.sh`（`hy2-panel-b.sh:1234-1243`），所以"更新面板"= 改仓库文件。 |
-| **中继的自动备份与回滚** | ❌ 不存在 | 中继仍只有手改 `relay.conf`；**分流已补上**自动备份（见上一条）。 |
+| ~~中继的自动备份与回滚~~ | ✅ **本次已补** | `server relay mapping add/remove` 写前备份 `relay.conf`（`/tmp/hy2-relay-bak`，失败拒绝写）；`server relay apply` 下发前备份 `client-relay.yaml` + 单元，失败自动回滚并重启确认（`rolled_back`/`ROLLBACK_FAILED`）。见 §3.24。 |
+| **在 Web 里改中继服务端（`relay-server.conf`）** | ❌ 暂缺 | 本版 kctl 只开放映射增删 + 应用；服务端地址/认证仍要在面板菜单 `2 → 9 → 5` 写一次（PCC 向导第 1 段只读展示）。 |
 | **分流写命令（ACL + 出站）的编程入口** | ✅ **本次新增** | `kctl server shunt outbound add / rule add / rule delete / apply / clear`，与面板菜单共用 `shunt_*_core`（`hy2-panel-b.sh:4046-4740`）；写前备份 `/tmp/hy2-shunt-bak`，备份失败拒绝写；出站名只允许 `[A-Za-z0-9_]`（`shunt_tag_check`，`3612`）；`apply` = 静态校验 + 内核预检 + 重启后轮询 `is-active`，失败自动回滚并再次确认 `active`。**重启/回滚的真实 systemd 行为未在真机验证**（伪根 + 桩 systemctl + 真内核预检验证），仍建议首次在低峰期用测试节点跑一遍 `apply`。 |
 
 ---
@@ -762,7 +841,7 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 | `validate_node_cfg` 的 `local sp_v ep_v` 笔误 | ✅ **已修** | 变量名写错导致 `sp`/`ep` 泄漏成全局；已改 `local sp ep`（`hy2-panel-b.sh:2267`）。 |
 | 两个面板 15 个函数逐字重复 | ⚠️ **已知，未动** | `print_info/print_error/print_warning/select_masq_domain/server_port/server_domain/view_client_config/relay_list/relay_add/relay_del/relay_server_info/relay_gen_config/relay_service_unit/relay_stop/relay_status` 在两个文件里**逐字节相同**。合并必须让其中一个 `source` 另一个，而两个面板都是"下载后 `bash` 直接跑"的单文件形态（`src/README.md` 写得很清楚），**改调用面 = 改生产入口**，所以按约束**只报告不合并**。 |
 | 服务端配置有两套生成器 | ✅ **本次已修** | 以前 `create_server_config`（安装/kctl 用）和 `node_add` 的手写 heredoc 是两份几乎一样的配置生成代码。本次让 `node_add` 也调用 `create_server_config`（`hy2-panel-b.sh:1379-1426`），**只剩一份配置生成实现**；顺带消除了两处差异（`disablePathMTUDiscovery` 等）。 |
-| `relay.conf` 编号与 `sed` 行号可能错位 | ⚠️ 已知 | 面板按"非空行"编号，`relay_del` 却 `sed -i "<编号>d"` 删物理行号；`relay.conf` 里若有空行/注释就会删错行。新加的 `kctl server firewall
+| `relay.conf` 编号与 `sed` 行号可能错位 | ✅ **本次已修** | 旧 `relay_del` 按"非空行编号"却 `sed -i "<编号>d"` 删**物理**行号，`relay.conf` 里有空行/注释就会删错行。现在删除走 `_relay_conf_tool remove`：编号 → 物理行号换算后再删，注释/空行原样保留（`hy2-panel-b.sh:3879-4083`）。新加的 `kctl server firewall
 kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物理行号），便于核对。 |
 | 客户端/服务端共用 `/usr/local/bin/hysteria` | ⚠️ 设计如此 | `client_kernel_install` 换内核会覆盖服务端二进制（见 §3.18 风险 2）。 |
 | 面板的"跳跃冲突"预检只查 iptables | ✅ **本次已修** | 内核在 nft 可用时**只写 nft**（自建 `table ip/ip6 hysteria_<hash>`），`iptables -t nat -S` 里什么都没有 → 旧检测形同虚设。现在 `ask_port_hopping` 额外 `nft list ruleset \| grep 'redirect to :<起始>'`（`hy2-panel-b.sh:1193+`）。 |
@@ -861,6 +940,10 @@ kctl server node restart
 kctl server config validate
 kctl server relay list
 kctl server relay probe
+kctl server relay mapping list
+kctl server relay mapping add
+kctl server relay mapping remove
+kctl server relay apply
 kctl server shunt show
 kctl server shunt outbound add
 kctl server shunt rule add
@@ -881,7 +964,7 @@ VERIFY -->
 | 启动/停止某个节点 | `1 → 1 → 3` | — |
 | 删掉一个节点 | `1 → 1 → 4` | `server node delete` |
 | 把节点导入到手机/Clash | `1 → 1 → 6`（看链接）或 `1 → 1 → 5`（全部导出） | — |
-| **中转**：本地端口 → 服务器内网 | `2 → 9 → 5 → 2 → 4 → 6` | `server relay list`（看） |
+| **中转**：本地端口 → 服务器内网 | `2 → 9 → 5 → 2 → 6`（或 PCC「中继与分流」三段向导） | `server relay mapping add` → `server relay apply`（看：`relay list` / `relay mapping list`） |
 | **分流**：某网站走指定代理 / 禁 CN IP | `1 → 5 → 2/3/4` | `server shunt show`（看） |
 | 换伪装域名（default） | `1 → 1 → 7` | — |
 | 端口被墙，开端口跳跃 | 建节点时选 `y`（无独立菜单） | ❌ |

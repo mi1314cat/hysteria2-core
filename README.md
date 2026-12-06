@@ -113,6 +113,7 @@ bash kctl.sh server config validate --name n1 --json
 
 # 中继 / 分流（只读，非 root 可跑；不回显密码，只给 auth_set / has_password 这类布尔）
 bash kctl.sh server relay list --json                  # relay.conf / relay-server.conf / client-relay.yaml / 单元状态
+bash kctl.sh server relay mapping list --json           # 映射明细: index/local/remote/proto/enabled + pending_apply
 # 中继连不上先测一下"本机到服务端通不通"（在本机发探测包，不写文件、不改路由）
 bash kctl.sh server relay probe --host 1.2.3.4 --port 443 --json
 bash kctl.sh server relay probe --host 1.2.3.4 --port 443 --proto udp --json
@@ -121,6 +122,19 @@ bash kctl.sh server relay probe --host 1.2.3.4 --port 443 --proto udp --json
 #        唯一负证据是对端 ICMP port unreachable (evidence=udp_icmp_unreachable, exit 1)。
 #        别把 UDP 的 ok:true 当成"对端可达"—— UDP 不主动回包。
 bash kctl.sh server shunt show --name n1 --json         # 该节点 acl(inline/rules/file) + outbounds 结构
+
+# 中继映射的增删与应用（需要 root；与面板菜单 2/3/6 是同一份实现）
+bash kctl.sh server relay mapping add --local 18080 --remote 127.0.0.1:22 --proto tcp --json
+#   --local  = **客户端本机**监听（端口或 host:port，默认 127.0.0.1）
+#   --remote = **从服务端看**的目标（最容易填错的就是这个：127.0.0.1 指服务端自己）
+#   重复映射幂等 (added:false + exit 0)；同 local 指向别的 remote → CONFLICT/exit 5；
+#   本地端口被占 → CONFLICT/exit 5（复用 pick_free_hop_range 的 ss + 真 bind 口径）；
+#   写前备份 relay.conf 到 /tmp/hy2-relay-bak，备份失败拒绝写；只改文件、不重启
+bash kctl.sh server relay mapping remove --index 1 --json   # 或 --local 18080；越界/不存在 → exit 4
+bash kctl.sh server relay apply --json                       # 生成 client-relay.yaml + 写单元 + 重启 + 轮询 is-active
+#   成功判据 = 轮询到 active 且 running 且 MainPID≠0 稳定 1.5s（与 node start 同一套）；
+#   失败带内核 FATAL 原文并**自动回滚**上一份配置、回滚后也要确认 active；
+#   relay.conf 0 条映射 → 终态是"已停止"（stopped:true, final_state:inactive，不是错误）
 
 # 分流写入（需要 root；全部复用面板 shunt_*_core，与菜单是同一份实现）
 bash kctl.sh server shunt outbound add --name n1 --tag socks01 --type socks5 \
@@ -135,7 +149,7 @@ bash kctl.sh server shunt apply --name n1 [--backup BAK] --json   # 校验+内�
 bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+outbounds（缺护栏参数 exit 2）
 ```
 
-写命令（create / delete / start / stop / restart / validate / shunt 写）**需要 root**，非 root 返回 `exit 6`；
+写命令（create / delete / start / stop / restart / validate / shunt 写 / relay mapping|apply）**需要 root**，非 root 返回 `exit 6`；
 客户端命令（`kctl client *`）与**整机**服务启停（`kctl service start|stop|restart`）仍是 `UNSUPPORTED` ——
 服务控制只在**节点**粒度暴露（`server node start|stop|restart --name N`），因为这些操作只对
 `/etc/hysteria/<名>.yaml` + 对应单元这一对东西有意义，不会把整机其它节点一起停掉。
@@ -154,16 +168,18 @@ bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+
 目标节点怎么认：`relay-server.conf` 的 `RS_NODE`（面板"从本机节点导入"会写）→ 认证密码匹配 →
 本机地址+端口匹配；认不到（连的是外部服务端）就只写 server/auth/tls，不瞎抄。
 
-另外 `relay_start` **不再无条件重生成**：内容与模板不一致（手工改过 / 旧模板）时，
-先备份到 `/tmp/hy2-relay-bak/` 再提示，**不静默覆盖**（`--no-overwrite`），要按模板重写走菜单 4（会问 y/N）。`capabilities` 里会给出 `entrypoints`、每条能力的
+另外 `relay_start`（菜单 6）现在与 `kctl server relay apply` 是**同一个状态机**：
+按当前 `relay.conf`/`relay-server.conf` 重新生成、**先备份**再覆盖 `client-relay.yaml`、
+写单元、重启并轮询确认 active，失败自动回滚。想保留手改就用菜单 4（`relay_gen_config --no-overwrite`，不重启）。`capabilities` 里会给出 `entrypoints`、每条能力的
 `supported` 与 `isolated:false`（HY2 没有来源概念）。分流写命令（`server.shunt.outbound.add` /
 `rule.add` / `rule.delete` / `apply` / `clear`）在 `capabilities` 中如实标 `supported:true`；
 **写前一律备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，备份失败就拒绝写**；口令只回
 `has_user`/`has_pass`。**出站名只允许 ASCII 字母/数字/下划线**（hysteria 的 ACL 解析器
 不认 `-` `.` `@` `:` 等字符，写进去节点会 FATAL 起不来）：非法名直接 `INVALID_ARGUMENT`/exit 2
 且不写文件。`apply` 不再用 `systemctl restart` 的返回码判成功——重启后必须轮询到 `active`，
-否则自动回滚到写前备份并再次确认 `active`（`code=ROLLED_BACK` / `ROLLBACK_FAILED`，均 exit 1）。中继的写操作仍需交互确认，仍只在面板菜单里做，`capabilities` 中标
-`supported:false` 并给出 `reason`。
+否则自动回滚到写前备份并再次确认 `active`（`code=ROLLED_BACK` / `ROLLBACK_FAILED`，均 exit 1）。中继的映射增删与应用（`server.relay.mapping.add` / `mapping.remove` / `apply`）在 `capabilities` 里如实标
+`supported:true`（`since:8`），旧的 `server.relay.add` / `server.relay.remove` 键保留为
+`deprecated` + `alias_of`；**中继服务端（`relay-server.conf`）的写入仍只在面板菜单 5**（本版没有对应 kctl 命令）。
 
 > 每个功能到底有没有实现、怎么用、有什么坑：见 **[`docs/FEATURES.zh.md`](docs/FEATURES.zh.md)**
 > （逐项标注 `文件:行号`，可用 `bash docs/check-features.sh` 自校验）。
