@@ -49,6 +49,13 @@
 #                        域名没发布 ECH → exit 2; 发布的是别人的密钥(如 Cloudflare) → exit 5
 #   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
 #   kctl.sh server node remove --name N [--json]        （delete 的别名）
+#   kctl.sh server node start|stop|restart --name N [--json]
+#       -> 单元: default → hysteria-server.service, 其余 → hysteria-server@<name>.service
+#          start/restart 必须轮询 is-active (0.5s×10s) 看到 active 才算成功, 否则带内核
+#          FATAL 原文 (journalctl -u <unit> -n 20) + final_state 返回 (code=START_FAILED/RESTART_FAILED);
+#          stop 幂等 (本来没跑 → ok:true changed:false), 不 disable
+#   kctl.sh server relay probe --host H --port P [--proto tcp|udp] [--json]
+#       -> 在**本机**测目标可达性: TCP 真建连接; UDP 只证明去程包已发出 (诚实标注)
 #   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
 #   kctl.sh server relay list [--json]                  -> 中继配置结构 (只读, 非 root 可跑)
 #   kctl.sh server shunt show --name N [--json]         -> 该节点 ACL/outbounds 结构 (只读, 非 root 可跑)
@@ -274,6 +281,34 @@ cmds = {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "alias_of": "server.node.delete",
     },
+    # ---- 写: 节点启停 (systemd 单元; 状态机在面板 node_ctl_core, 唯一实现) ----
+    "server.node.start": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "idempotent": True,
+        "note": "单元映射: default → hysteria-server.service, 其余 → hysteria-server@<name>.service。"
+                "等价 `systemctl enable --now <unit>`; **成功判据不是 systemctl 返回码**: "
+                "启动后轮询 is-active (0.5s×10s) 看到 active 才算成功 (进程可能立刻 FATAL 退出)。"
+                "失败返回内核 FATAL 原文 (journalctl -u <unit> -n 20) + final_state, "
+                "code=START_FAILED/exit 1; 本来就 active → ok:true changed:false 不重复启动。"
+                "建节点不会自动启动 (先看再动), 所以刚建完的节点必须显式 start。"
+                "data: ok/code/message/action/name/unit/file/changed/previous_state/final_state/"
+                "enabled/kernel_error/log_tail[]",
+    },
+    "server.node.stop": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "idempotent": True, "destructive": True,
+        "note": "`systemctl stop <unit>` (不 disable: 单元仍 enabled =「已停止」, 下次开机还会起来; "
+                "disable 只在删除节点时做)。幂等: 本来就没跑 → ok:true changed:false (exit 0)。"
+                "停止会断掉所有在线连接 (改配置前先停是常规操作)。",
+    },
+    "server.node.restart": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "note": "`systemctl restart <unit>`, 判据与 start 相同 (轮询 is-active 看到 active); "
+                "失败 code=RESTART_FAILED + kernel_error/log_tail + final_state, exit 1。",
+    },
     "server.config.validate": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "note": "包装 validate_node_cfg，返回 {ok, errors[]}",
@@ -284,6 +319,18 @@ cmds = {
         "options": [], "readonly": True, "root_required": False,
         "note": "汇总 relay.conf / relay-server.conf / client-relay.yaml / "
                 "hysteria-relayclient.service 的状态；认证密码只回 auth_set，不回显明文",
+    },
+    "server.relay.probe": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--host", "--port", "--proto"], "readonly": True,
+        "root_required": False, "restarts_service": False,
+        "note": "在**本机**测一次目标可达性 (只发探测包/建连接, 不写文件、不改路由)。"
+                "TCP: 真建连接, 握手成功 = reachable:true (evidence=tcp_connect_ok); "
+                "超时/被拒/解析失败 = ok:false code=UNREACHABLE exit 1, 并给 evidence "
+                "(tcp_timeout|tcp_refused|dns_error|tcp_error)。"
+                "UDP: **只能证明去程包已发出** (evidence=udp_sent_only, reachable:null), "
+                "唯一负证据是对端 ICMP port unreachable (evidence=udp_icmp_unreachable, exit 1); "
+                "不要把 UDP 的 ok:true 当成'对端可达'。",
     },
     "server.relay.add": {
         "supported": False, "isolated": False,
@@ -360,7 +407,8 @@ cmds = {
     "client.check": ro, "client.apply": ro,
     # 旧版泛化键：不再单独支持，保留键位以兼容只读方
     "server.node": {"supported": False, "isolated": False,
-                    "reason": "请用 server nodes / server node create|delete / server config validate"},
+                    "reason": "请用 server nodes / server node create|delete|start|stop|restart / "
+                              "server config validate"},
 }
 print(json.dumps({
     "schema": schema, "role": "server",
@@ -946,6 +994,10 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
     state = run(["systemctl", "is-active", unit]) or "unknown"
     if state not in ("active", "inactive", "failed", "activating", "deactivating"):
         state = "unknown"
+    # enabled: 「已停止」与「未启用」的区别就在这里 ——
+    #   inactive + enabled  = 曾经起来过、现在停了 (跟着机器自启)
+    #   inactive + disabled = 建完从没启动过 (kctl 建节点不启动), 开机也不会起来
+    enabled = run(["systemctl", "is-enabled", unit]) or "unknown"
     cf = (facts.get("nodes") or {}).get(name) or {}
     # ---- ECH: 服务端只写 keyPath; configList 就在 pem 的 ECH CONFIGS 块里 (不再靠翻启动日志) ----
     ech_path = ""
@@ -995,6 +1047,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
         "state": state,
         "active": state == "active",
+        # enabled/disabled/not-found/static: PCC 用 active+enabled 判「运行中·已停止·未启用」
+        "enabled": enabled,
         "unit": unit,
         # 证书: 副本(copy) 还是直引(link)、源路径、副本是否已落后于源 (cert_stale=true 就是坑)
         "cert": cert,
@@ -1491,6 +1545,131 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
 )" "ok"
+}
+
+# ------------------------------------------------------------------ relay probe (只读)
+# 「中继连不上, 到底是本机到服务端不通, 还是别的原因?」—— 在**本机**测一次目标可达性。
+#   本命令只发探测包/建连接: 不写文件、不改路由、不启停服务。
+#   TCP: 真建一次连接 (三次握手成功 = 对端在该端口监听且本机可达它)。
+#   UDP: 只能说"去程包已发出" —— UDP 是无连接协议, 对端不监听也不会主动回包;
+#        唯一能拿到的负证据是对端回 ICMP port unreachable (connected socket 上表现为 ECONNREFUSED),
+#        所以 UDP 的 reachable 默认是 null(未知), 不拿"没报错"冒充"通了"。
+_kctl_cmd_relay_probe() {
+  local host="" port="" proto="tcp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--host 缺少取值" "null" 2; return 2; }; host="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --proto) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$host" ]] || { _json_fail INVALID_ARGUMENT "缺少 --host" "null" 2; return 2; }
+  [[ -n "$port" ]] || { _json_fail INVALID_ARGUMENT "缺少 --port" "null" 2; return 2; }
+  if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    _json_fail INVALID_ARGUMENT "端口非法: '$port' (1-65535)" "null" 2; return 2
+  fi
+  proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+  if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+    _json_fail INVALID_ARGUMENT "协议非法: '$proto' (只支持 tcp|udp)" "null" 2; return 2
+  fi
+
+  local doc rc
+  doc=$(python3 - "$host" "$port" "$proto" "$_KCTL_SCHEMA" <<'PYPROBE'
+import json, socket, sys, time
+
+host, port, proto, schema = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+res = {"host": host, "port": port, "proto": proto, "reachable": None, "sent": False,
+       "evidence": "", "elapsed_ms": 0, "errno": None, "error": "", "note": "",
+       "scope": "在本机发起的一次探测; 不写文件、不改路由、不启停服务"}
+t0 = time.time()
+
+
+def done(ok, code, message, rc):
+    res["elapsed_ms"] = int((time.time() - t0) * 1000)
+    print(json.dumps({"ok": ok, "code": code, "message": message, "data": res,
+                      "meta": {"schema": schema, "project": "hysteria2"}},
+                     ensure_ascii=False))
+    raise SystemExit(rc)
+
+
+if proto == "tcp":
+    try:
+        s = socket.create_connection((host, port), timeout=5)
+        s.close()
+        res.update(reachable=True, sent=True, evidence="tcp_connect_ok")
+        done(True, "OK", "TCP 连接成功 %s:%d (对端在该端口监听且本机可达)" % (host, port), 0)
+    except socket.timeout:
+        res.update(reachable=False, evidence="tcp_timeout",
+                   error="timeout: 5s 内 TCP 握手没完成")
+        res["note"] = ("SYN 没有回应: 端口没开 / 防火墙 DROP / 路由黑洞 —— 本机分不出是哪一个; "
+                       "云安全组只放行了别的端口时也长这样")
+        done(False, "UNREACHABLE", "TCP %s:%d 不可达 (超时)" % (host, port), 1)
+    except ConnectionRefusedError as e:
+        res.update(reachable=False, evidence="tcp_refused", errno=e.errno, error=str(e))
+        res["note"] = "收到 RST: 包能到对端主机, 但那个端口没人监听 (或被 REJECT 规则拒绝)"
+        done(False, "UNREACHABLE", "TCP %s:%d 被拒绝 (端口没监听)" % (host, port), 1)
+    except socket.gaierror as e:
+        res.update(reachable=False, evidence="dns_error",
+                   error=str(e), note="域名没解析出来, 连包都没发出去")
+        done(False, "UNREACHABLE", "解析不了主机名 %s: %s" % (host, e), 1)
+    except OSError as e:
+        res.update(reachable=False, evidence="tcp_error", errno=e.errno, error=str(e))
+        res["note"] = "连 TCP 都没建立起来 (没有路由 / 网络不可达)"
+        done(False, "UNREACHABLE", "TCP %s:%d 失败: %s" % (host, port, e), 1)
+else:
+    # UDP: 诚实口径 —— 只证明"去程包已发出"
+    note_ok = ("UDP 无连接: 这里只证明**去程包已从本机发出**, 不能证明对端在监听/放行 "
+               "(UDP 不主动回包)。要判断 HY2 是否真的可用, 用真实客户端 "
+               "hysteria client -c 跑一次看有没有 connected to server")
+    try:
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_DGRAM)
+        sock.settimeout(1.5)
+        ai = socket.getaddrinfo(host, port, fam, socket.SOCK_DGRAM)[0]
+        sock.connect(ai[4][:2])
+        sock.send(b"\x00" * 1200)          # 1200B: QUIC Initial 的典型大小, 只为穿过常见 MTU
+        res.update(sent=True, evidence="udp_sent_only", reachable=None, note=note_ok)
+        try:
+            sock.recv(2048)
+            res.update(evidence="udp_reply", reachable=True,
+                       note="收到对端 UDP 回包: 对端确实在回 (HY2 正常时不会有明文回包)")
+        except socket.timeout:
+            pass
+        except ConnectionRefusedError as e:
+            res.update(reachable=False, evidence="udp_icmp_unreachable",
+                       errno=e.errno, error=str(e),
+                       note=("收到 ICMP port unreachable: 对端主机在, 但该 UDP 端口没监听 "
+                             "(或被 REJECT)。这是 UDP 唯一能拿到的负证据"))
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        if res["reachable"] is False:
+            done(False, "UNREACHABLE",
+                 "UDP %s:%d 收到 ICMP 不可达 (端口没监听/被拒)" % (host, port), 1)
+        done(True, "OK",
+             "UDP 探测包已发出 %s:%d (仅证明去程, 不代表对端可达)" % (host, port), 0)
+    except socket.gaierror as e:
+        res.update(sent=False, reachable=False, evidence="dns_error", error=str(e),
+                   note="域名没解析出来, 包没发出去")
+        done(False, "UNREACHABLE", "解析不了主机名 %s: %s" % (host, e), 1)
+    except OSError as e:
+        res.update(sent=False, reachable=False, evidence="udp_send_failed",
+                   errno=e.errno, error=str(e), note="包都没发出去 (没有路由 / 网络不可达)")
+        done(False, "UNREACHABLE", "UDP %s:%d 发送失败: %s" % (host, port, e), 1)
+PYPROBE
+)
+  rc=$?
+  if [[ -z "$doc" ]]; then
+    _json_fail INTERNAL "relay probe 没有产出结果 (python3 未安装?)" "null" 1; return 1
+  fi
+  if [[ "${JSON:-0}" == "1" ]]; then
+    printf '%s\n' "$doc"
+  else
+    _human "$doc"
+  fi
+  return "$rc"
 }
 
 # ------------------------------------------------------------------ relay (只读)
@@ -2168,6 +2347,31 @@ _kctl_cmd_node_delete() {
   _kctl_emit "$_HY2_PAYLOAD" "deleted"   # 幂等: removed:false 也是 OK/exit 0
 }
 
+_kctl_cmd_node_ctl() {
+  # $1=start|stop|restart; 其余 --name N
+  # 服务控制转交面板机器入口 __node_start|__node_stop|__node_restart
+  # （状态机在 hy2-panel-b.sh 的 node_ctl_core，唯一实现：必须轮询到 active 才算成功）
+  local action="$1"; shift || true
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  local msg="ok"
+  case "$action" in
+    start)   msg="started" ;;
+    stop)    msg="stopped" ;;
+    restart) msg="restarted" ;;
+  esac
+  _kctl_shunt_machine "$msg" "__node_${action}" --name "$name"
+}
+
 _kctl_cmd_config_validate() {
   local name=""
   while [[ $# -gt 0 ]]; do
@@ -2455,8 +2659,11 @@ _kctl_server() {
       case "$op" in
         create)         _kctl_cmd_node_create "$@" ;;
         delete|remove)  _kctl_cmd_node_delete "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete)" "null" 2 ;;
+        start)          _kctl_cmd_node_ctl start "$@" ;;
+        stop)           _kctl_cmd_node_ctl stop "$@" ;;
+        restart)        _kctl_cmd_node_ctl restart "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart)" "null" 2 ;;
       esac ;;
     config)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -2468,9 +2675,10 @@ _kctl_server() {
     relay)   # 只读: 中继（客户端 tcpForwarding/udpForwarding）配置结构
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
-        list) _kctl_cmd_relay_list "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (仅 list 只读; 增删/下发请在面板『客户端→9.中继管理』里做)" "null" 2 ;;
+        list)  _kctl_cmd_relay_list "$@" ;;
+        probe) _kctl_cmd_relay_probe "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|probe}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / probe 本机探测; 增删/下发请在面板『客户端→9.中继管理』里做)" "null" 2 ;;
       esac ;;
     shunt)   # 某节点的 ACL/outbounds: show 只读, 其余写命令转交面板 shunt_*_core
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -2561,7 +2769,9 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay probe|shunt ...} ..." >&2
+      echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2
+      echo "      kctl.sh server relay probe --host H --port P [--proto tcp|udp]   # 本机测目标可达性" >&2
       echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2

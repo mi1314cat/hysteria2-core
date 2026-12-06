@@ -57,6 +57,7 @@
 | 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3699-3881` |
 | 3.19 | 日志注入与清理 | ✅ 已实现 | 把服务端日志落到文件并按天裁剪（`log.sh`/`unlog.sh`） | `log.sh:1-227, unlog.sh:1-177` |
 | 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + `server firewall`、`--hop-count`/`--listen-host`/`--ech-mode`、`server nodes` 带 ECH configList / **`hop{}`** / IPv6 QUIC 风险 + **本次新增 `server ports free`（只读连续空闲端口探测）** | `kctl.sh` 全文 |
+| 3.22 | 节点启停 + 中继连通性 | ✅ 已实现（本次） | `kctl server node start\|stop\|restart`（轮询确认真的 active，失败带内核 FATAL）与 `kctl server relay probe`（本机测可达性，UDP 诚实标注） | `kctl.sh` / `hy2-panel-b.sh node_ctl_core` |
 | 3.21 | 端口跳跃 × 防火墙 | ✅ 已核实（本次） | 内核**只放行到首端口**这件事不用你做；宿主防火墙也只需首端口，但**云安全组要整段** → 见 §3.2.1 | `hy2-panel-b.sh:1662`(旧注释) + 真机 nft 表 `hysteria_<hash>` |
 | 3.22 | 多 IPv6 的 QUIC 源地址问题 | ✅ 已核实（本次，真机复现 + 排除） | 裸 UDP 服务会"回包源地址 ≠ 你连的地址"，HY2 不会（quic-go 用 IPV6_PKTINFO 保住源地址）→ 见 §3.1.1 | `kctl.sh` `server nodes` 的 `ipv6.quic_risk` |
 
@@ -517,15 +518,24 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 | `relay_add` | 追加一条 `tcp\|udp 本地 远端` | `3127-3150` |
 | `relay_del` | 按编号 `sed -i "<n>d"` 删一行 | `3151-3158` |
 | `relay_server_info` | 读服务端信息：优先 `relay-server.conf`，否则回退"本机 default 节点"（`client_server` + `server_port` + `server_password` + `server_domain`，`3091-3094`） | `3160-3175` |
-| `relay_gen_config` | 生成 `client-relay.yaml`（socks5 + tcpForwarding + udpForwarding） | `3177-3224` |
-| `relay_server_set` | 写 `relay-server.conf`（`RS_ADDR/RS_AUTH/RS_SNI`） | `3226-3263` |
-| `relay_service_unit` | 写 `/etc/systemd/system/hysteria-relayclient.service` | `3265-3280` |
-| `relay_start` | 重新生成配置 → 写单元 → `daemon-reload` → 重启/启用 | `3282-3298` |
+| `relay_target_node` | 🆕 认"中继对端是哪台本机节点"：`RS_NODE` → 认证密码匹配 → 本机地址+端口匹配；认不到=外部服务端 | `relay_target_node` |
+| `relay_render_client_config` | 🆕 生成中继客户端配置**正文**（唯一实现）：抄全 `obfs` / `ECH configList` / `listen` 端口跳跃区间 + 正确 `sni`（证书 SAN）与 `insecure`/`pinSHA256` | `relay_render_client_config` |
+| `relay_gen_config` | 🆕 由 `relay_render_client_config` 出正文 → **内容不同才写**；手工改过 → 备份 `/tmp/hy2-relay-bak/` + 提示，`--no-overwrite` 保留、`--force` 覆盖 | `relay_gen_config` |
+| `relay_server_set` | 写 `relay-server.conf`（`RS_ADDR/RS_AUTH/RS_SNI` + 🆕 `RS_NODE`） | `relay_server_set` |
+| `relay_service_unit` | 写 `/etc/systemd/system/hysteria-relayclient.service` | `relay_service_unit` |
+| `relay_start` | 🆕 检查/生成配置（**不静默覆盖手工修改**）→ 写单元 → `daemon-reload` → 重启/启用 | `relay_start` |
 | `relay_stop` | `disable --now` | `3299-3307` |
 | `relay_status` | 运行状态 + 服务端 + 映射条数 + 最近 3 行日志 | `3308-3319` |
 | `relay_menu` | 上面 8 个菜单项（`3321-3364`） | — |
 
 - **菜单入口有两个**（同一个菜单）：`2 客户端 → 9 中继管理`，以及 `1 服务端 → 4 查看客户端配置 → 2 中继端口映射`。
+- **⚠ 旧版的真伤（v2.1.7 修）**：`relay_gen_config` 以前只写 `server/auth/tls.sni/insecure`，
+  **漏了 `obfs`、`ECH`、端口跳跃**。服务端开了 salamander 时，这样生成的中继配置**必然连不上**
+  （真机原话：`FATAL failed to initialize client {"error": "connect error: timeout: no recent network activity"}`；
+  同一节点只把 obfs 补上就 `connected to server`）。现在三样都从**目标节点 yaml** 抄
+  （`obfs.type/salamander.password`、`ech.keyPath` → pem 的 `ECH CONFIGS` 块 → 客户端 `tls.ech`、
+  `listen` 的 `起-止` → `server: host:起-止` + `transport.udp.hopInterval`）。
+  `relay_start` 也**不再无条件重生成**：内容与模板不一致就备份 + 提示，不静默把人的手改冲掉。
 - **风险**：`relay_start` 里用的是 `systemctl restart "$RELAY_SERVICE" || systemctl enable --now`（`3290-3292`）——服务第一次不存在时靠后半句创建，所以**第一次启动前必须先"5 配置中继服务端"+"2 添加映射"**，否则 `relay_gen_config` 直接报"配置不完整"（`3180-3182`）。卸载流程（`uninstall_hysteria`，`3029-3072`）会连中继单元一起删（`3060-3066`）。
 
 ### 3.16 分流（`acl` + `outbounds`）
@@ -666,8 +676,10 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh server certs [--json]` | 读 | 否 | 🆕 证书清单：`copy`/`link`、源路径、`stale`、服务用户是否可读、被哪些节点引用；**只读，不复制、不改权限** |
   | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` \| **`--hop-count N [--hop-base A-B]`**、**`--ech-mode off\|own\|public`** `--ech-domain D` `--ech-public-name P`（旧 `--ech on\|off` 兼容）、**`--listen-host ::\|0.0.0.0\|IP`**、`--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |
   | `kctl.sh server node delete/remove` | **写** | **是** | 删节点；幂等；先备份到 `/tmp/hy2-node-del-bak`；`default` 拒绝 |
+  | `kctl.sh server node start\|stop\|restart --name N` | **写** | **是** | 🆕 启停/重启节点（单元：`default` → `hysteria-server.service`，其余 → `hysteria-server@<名>.service`）。`start`/`restart` 必须轮询 `is-active`（0.5s×10s）**并稳定 1.5s** 才算成功，失败回内核 FATAL 原文 + `final_state`（`code=START_FAILED`/`RESTART_FAILED`，exit 1）；`stop` 幂等（本来没跑 → `ok:true changed:false`）且**不 disable**。返回 `ok/code/action/name/unit/file/changed/previous_state/final_state/enabled/kernel_error/log_tail[]` |
+  | `kctl.sh server relay probe --host H --port P [--proto tcp\|udp]` | 读 | 否 | 🆕 在本机测目标可达性：TCP 真建连接（`reachable:true` / 超时·被拒·解析失败 → `UNREACHABLE` exit 1）；UDP **只证明去程包已发出**（`reachable:null`），唯一负证据是对端 ICMP port unreachable |
   | `kctl.sh server config validate --name` | 读 | **是**（要读私钥权限） | 包装 `validate_node_cfg`，返回 `{ok, errors[]}` |
-  | `kctl.sh server relay list [--json]` | 读 | **否** | 🆕 中继四个产物的结构化状态 |
+  | `kctl.sh server relay list [--json]` | 读 | **否** | 中继四个产物的结构化状态 |
   | `kctl.sh server shunt show --name N [--json]` | 读 | **否** | 某节点的 ACL + outbounds 结构 |
   | `kctl.sh server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` | **写** | **是** | 🆕 加出站；tag 重复→5；写完不重启（`applied:false`） |
   | `kctl.sh server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value EXPR --outbound T` | **写** | **是** | 🆕 加 `T(match:EXPR)` 规则；outbound 不存在→4；重复→幂等 0 |
@@ -815,8 +827,12 @@ kctl server nodes
 kctl server certs
 kctl server node create
 kctl server node delete
+kctl server node start
+kctl server node stop
+kctl server node restart
 kctl server config validate
 kctl server relay list
+kctl server relay probe
 kctl server shunt show
 kctl server shunt outbound add
 kctl server shunt rule add

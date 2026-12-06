@@ -2567,19 +2567,26 @@ node_menu() {
                 echo "节点 $n 选项: 1)启动 2)停止 3)重启 4)状态 5)配置验证"
                 read -p "选择 [1-5]: " op
                 case "$op" in
-                    1)
+                    1|3)
+                        # 启停走 node_ctl_core (与 kctl server node start|restart 同一实现):
+                        # 必须轮询到"真的 active 并稳得住"才算成功, 起来就死的进程不会被报成功。
+                        local act="start"; [[ "$op" == "3" ]] && act="restart"
                         if validate_node_cfg "$uf"; then
-                            systemctl start "${un}" && print_ok "已启动"
+                            node_ctl_core "$act" "$n"
+                            if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
+                                print_ok "${NODE_CTL_MSG}"
+                            else
+                                print_error "✗ ${NODE_CTL_ERR}"
+                                printf '%s\n' "${NODE_CTL_LOG_TAIL:-}" | tail -n 8
+                            fi
                         else
                             print_error "✗ 启动被拦截, 原因见上方红字; 修好后重试"
                         fi;;
-                    2) systemctl stop "${un}" && print_ok "已停止";;
-                    3)
-                        if validate_node_cfg "$uf"; then
-                            systemctl restart "${un}" && print_ok "已重启"
-                        else
-                            print_error "✗ 重启被拦截, 原因见上方红字; 修好后重试"
-                        fi;;
+                    2)
+                        # 停止同样走 node_ctl_core: 停止后确认 inactive, 本来没跑 → 幂等
+                        node_ctl_core stop "$n"
+                        if [[ "${NODE_CTL_OK:-}" == "true" ]]; then print_ok "${NODE_CTL_MSG}"
+                        else print_error "✗ ${NODE_CTL_ERR}"; fi ;;
                     4) systemctl status "${un}" --no-pager | head -12 ;;
                     5) validate_node_cfg "$uf" && print_ok "配置验证通过" ;;
                 esac ;;
@@ -3532,7 +3539,7 @@ relay_del() {
 
 # 读取中继服务端信息 (优先自定义 relay-server.conf, 否则回退本机服务端)
 relay_server_info() {
-    unset RS_ADDR RS_AUTH RS_SNI
+    unset RS_ADDR RS_AUTH RS_SNI RS_NODE
     if [ -f "$RELAY_SERVER_CONF" ]; then
         # shellcheck disable=SC1090
         . "$RELAY_SERVER_CONF"
@@ -3548,63 +3555,234 @@ relay_server_info() {
     fi
 }
 
-relay_gen_config() {
-    [ -f "$RELAY_CONF" ] || { print_error "没有中继映射, 请先添加"; return; }
-    relay_server_info
-    if [ -z "$RS_ADDR" ] || [ -z "$RS_AUTH" ]; then
-        print_error "中继服务端信息不完整, 请先安装本机服务端或配置中继服务端(选项5)"
-        return
-    fi
-    [[ -z "$RS_SNI" ]] && RS_SNI=$(echo "$RS_ADDR" | cut -d: -f1)
+# =====================================================================
+# 中继客户端配置生成 (唯一实现: relay_gen_config / relay_start 都走 relay_render_client_config)
+#   ★ 2026-12 用户实测: 旧版只写 server/auth/tls.sni/insecure, **漏了 obfs / ECH / 端口跳跃**,
+#     于是"带混淆/带 ECH/开跳跃"的节点生成出来的中继配置**必然连不上**:
+#       漏 obfs → 服务端 salamander 解不出包 → 客户端 FATAL "timeout: no recent network activity"
+#       漏 ECH  → 能连(退化成明文 SNI), 但用户以为开了 ECH(安全预期落空)
+#       漏跳跃  → 只连首端口, 抗封锁能力打折
+#   现在这三项都从**目标节点自己的 yaml** 抄: obfs(type/password)、ech.keyPath → pem 的
+#   ECH CONFIGS 块、listen 的 起-止 区间; sni 取证书 SAN(与 node_export_client 同一口径,
+#   sni 必须等于证书域名否则 quic-go 服务端 TLS 校验直接拒)。
+# =====================================================================
 
-    out_file="$INSTALL_DIR/client-relay.yaml"
-    {
-        echo "# Hysteria 2 客户端配置 (含中继端口映射)"
-        echo "# 用法: 拷贝到客户端机器, hysteria client -c client-relay.yaml 运行"
-        echo "# 注意: 中继需要原生 hysteria 客户端, Clash 不支持 tcpForwarding/udpForwarding"
-        echo "server: $RS_ADDR"
-        echo "auth: $RS_AUTH"
-        echo "tls:"
-        echo "  sni: $RS_SNI"
-        echo "  insecure: true"
-        echo "socks5:"
-        echo "  listen: 127.0.0.1:1080"
-        echo "tcpForwarding:"
-        n=0
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            set -- $line
-            proto=$1; laddr=$2; remote=$3
-            if [ "$proto" = "tcp" ]; then
-                echo "  - listen: $laddr"
-                echo "    remote: $remote"
-            fi
-        done < "$RELAY_CONF"
-        echo "udpForwarding:"
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            set -- $line
-            proto=$1; laddr=$2; remote=$3
-            if [ "$proto" = "udp" ]; then
-                echo "  - listen: $laddr"
-                echo "    remote: $remote"
-                echo "    timeout: 20s"
-            fi
-        done < "$RELAY_CONF"
-    } > "$out_file"
+# 中继对端是哪个本机节点: 1) relay-server.conf 的 RS_NODE 2) auth 密码匹配 3) 本机地址+端口匹配
+#   匹配不到返回 1: 说明用户填的是**外部**服务端, 没有本地 yaml 可抄 → 只能写 server/auth/tls
+relay_target_node() {
+    local n f pw host port lip
+    if [[ -n "${RS_NODE:-}" ]] && [[ -f "$(node_file "$RS_NODE")" ]]; then
+        printf '%s' "$RS_NODE"; return 0
+    fi
+    # 认证密码是随机生成且每节点唯一的 → 最可靠的匹配依据
+    if [[ -n "${RS_AUTH:-}" ]]; then
+        scan_nodes
+        for n in "${NODE_NAMES[@]}"; do
+            f=$(node_file "$n")
+            pw=$(node_get "$f" auth 2>/dev/null | tr -d '"')
+            if [[ -n "$pw" && "$pw" == "$RS_AUTH" ]]; then printf '%s' "$n"; return 0; fi
+        done
+    fi
+    # 端口兜底: 只在中继地址确实是本机时做 (外网同端口不是同一个节点, 抄错了会连不上)
+    host="${RS_ADDR%%:*}"; port="${RS_ADDR##*:}"; port="${port%%-*}"
+    if [[ -n "$port" ]]; then
+        local is_local=0
+        case "$host" in
+            127.0.0.1|127.*|localhost|::1|"[::1]") is_local=1 ;;
+        esac
+        if (( ! is_local )); then
+            for lip in $(hostname -I 2>/dev/null); do
+                [[ "$lip" == "$host" ]] && { is_local=1; break; }
+            done
+        fi
+        if (( is_local )); then
+            scan_nodes
+            for n in "${NODE_NAMES[@]}"; do
+                f=$(node_file "$n")
+                local spec
+                spec=$(listen_portspec "$(node_get "$f" listen 2>/dev/null)")
+                if [[ "${spec%%-*}" == "$port" ]]; then printf '%s' "$n"; return 0; fi
+            done
+        fi
+    fi
+    return 1
+}
+
+relay_render_client_config() {
+    # 生成中继客户端配置正文 → stdout; 失败返回 1 且原因写 RELAY_RENDER_ERR
+    RELAY_RENDER_ERR=""
+    [[ -f "$RELAY_CONF" ]] || { RELAY_RENDER_ERR="没有中继映射, 请先添加 (relay.conf 不存在)"; return 1; }
+    relay_server_info
+    if [[ -z "${RS_ADDR:-}" ]] || [[ -z "${RS_AUTH:-}" ]]; then
+        RELAY_RENDER_ERR="中继服务端信息不完整, 请先安装本机服务端或配置中继服务端(选项5)"
+        return 1
+    fi
+    local host port server_spec sni insecure pin_field ech_cfg obfs_pw tsp_hop
+    host="${RS_ADDR%%:*}"; port="${RS_ADDR##*:}"; port="${port%%-*}"
+    [[ -z "$host" && -n "$RS_ADDR" ]] && host="$RS_ADDR"
+    [[ -z "$port" ]] && port="$RS_SNI"
+    sni="${RS_SNI:-$host}"
+    insecure="true"; pin_field=""; ech_cfg=""; obfs_pw=""; tsp_hop=""
+
+    local tn="" tnf=""
+    tn=$(relay_target_node) && tnf=$(node_file "$tn") || tnf=""
+    if [[ -n "$tnf" && -f "$tnf" ]]; then
+        local obfs_typ
+        obfs_typ=$(awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit}' "$tnf" 2>/dev/null)
+        obfs_pw=$(node_get "$tnf" obfs_pw 2>/dev/null)
+        [[ "$obfs_typ" != "salamander" ]] && obfs_pw=""
+        # ECH: 服务端 yaml 只写 keyPath; 客户端要的是 pem 里 ECH CONFIGS 块的 base64
+        local epem
+        epem=$(node_get "$tnf" ech_key 2>/dev/null)
+        if [[ -n "$epem" && -f "$epem" ]]; then
+            ech_cfg=$(awk '/BEGIN ECH CONFIGS/{f=1;next}/END ECH CONFIGS/{f=0}f' "$epem" | tr -d '\n')
+        fi
+        # 端口跳跃: 节点 listen 的 起-止; 只有区间起点 == 中继地址端口时才照抄
+        # (用户在中继里手填了别的端口, 就不能硬套节点的跳跃区间)
+        local spec
+        spec=$(listen_portspec "$(node_get "$tnf" listen 2>/dev/null)")
+        if [[ "$spec" =~ ^([0-9]+)-([0-9]+)$ ]] && [[ "${BASH_REMATCH[1]}" == "$port" ]]; then
+            tsp_hop="$spec"
+        fi
+        # sni 必须等于证书域名 (与 node_export_client 同一口径)
+        local cert cdom
+        cert=$(node_get "$tnf" cert 2>/dev/null)
+        cdom=$(extract_cert_domain "$cert" 2>/dev/null)
+        [[ -n "$cdom" && "$cdom" == *.* ]] && sni="$cdom"
+        if [[ -n "$cert" && -f "$cert" ]] && cert_is_trusted "$cert"; then
+            insecure="false"
+        elif [[ -n "$cert" && -f "$cert" ]]; then
+            local ph
+            ph=$(openssl x509 -in "$cert" -outform der 2>/dev/null | sha256sum | awk '{print tolower($1)}')
+            [[ "$ph" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]] && ph=""
+            [[ -n "$ph" ]] && pin_field="  pinSHA256: ${ph}"
+        fi
+    fi
+    server_spec="${host}:${tsp_hop:-$port}"
+
+    echo "# Hysteria 2 客户端配置 (含中继端口映射)"
+    echo "# generated-by: hy2-panel relay_gen_config (template v2) — 手工改过的文件不会被静默覆盖"
+    echo "# 用法: 拷贝到客户端机器, hysteria client -c client-relay.yaml 运行"
+    echo "# 注意: 中继需要原生 hysteria 客户端, Clash 不支持 tcpForwarding/udpForwarding"
+    if [[ -n "$tn" ]]; then
+        echo "# 服务端节点: ${tn} (${tnf}) — obfs/ECH/端口跳跃都从这个 yaml 抄"
+    else
+        echo "# 服务端节点: 外部/未知 (没有本地 yaml 可抄 → 只能写 server/auth/tls)"
+    fi
+    echo "server: $server_spec"
+    echo "auth: $RS_AUTH"
+    echo "tls:"
+    echo "  sni: $sni"
+    echo "  insecure: $insecure"
+    [[ -n "$pin_field" ]] && echo "$pin_field"
+    [[ -n "$ech_cfg" ]] && echo "  ech: $ech_cfg"
+    if [[ -n "$obfs_pw" ]]; then
+        echo "obfs:"
+        echo "  type: salamander"
+        echo "  salamander:"
+        echo "    password: $obfs_pw"
+    fi
+    if [[ -n "$tsp_hop" ]]; then
+        echo "transport:"
+        echo "  udp:"
+        echo "    hopInterval: 30s"
+    fi
+    echo "socks5:"
+    echo "  listen: 127.0.0.1:1080"
+    echo "tcpForwarding:"
+    local line proto laddr remote
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        set -- $line
+        proto=$1; laddr=$2; remote=$3
+        if [[ "$proto" == "tcp" ]]; then
+            echo "  - listen: $laddr"
+            echo "    remote: $remote"
+        fi
+    done < "$RELAY_CONF"
+    echo "udpForwarding:"
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        set -- $line
+        proto=$1; laddr=$2; remote=$3
+        if [[ "$proto" == "udp" ]]; then
+            echo "  - listen: $laddr"
+            echo "    remote: $remote"
+            echo "    timeout: 20s"
+        fi
+    done < "$RELAY_CONF"
+}
+
+# 生成客户端中继配置
+#   $1: --force        内容不一致也直接覆盖 (仍会先备份)
+#       --no-overwrite 内容不一致时只备份 + 提示, 不覆盖 (relay_start 用: 不静默改写手工配置)
+#   退出码: 0 已写入/本来就一致 / 1 失败 / 2 检测到手工修改且按参数保留 (不是错误)
+relay_gen_config() {
+    local mode="ask"
+    case "${1:-}" in
+        --force) mode="force" ;;
+        --no-overwrite) mode="keep" ;;
+        "") ;;
+        *) print_error "未知参数: $1"; return 1 ;;
+    esac
+    local body
+    body=$(relay_render_client_config) || { print_error "${RELAY_RENDER_ERR:-配置不完整, 无法生成}"; return 1; }
+    local out_file="$INSTALL_DIR/client-relay.yaml"
+    mkdir -p "$INSTALL_DIR" 2>/dev/null
+
+    if [[ -f "$out_file" ]]; then
+        local old
+        old=$(cat "$out_file" 2>/dev/null)
+        if [[ "$old" == "$body" ]]; then
+            print_info "中继配置与模板一致: $out_file (未改动)"
+            return 0
+        fi
+        # 内容与模板不一致 = 手工改过 / 旧模板 → 先备份, 再按 mode 决定
+        local bak_dir="/tmp/hy2-relay-bak" bak=""
+        mkdir -p "$bak_dir" 2>/dev/null
+        bak="${bak_dir}/client-relay-$(date +%m%d%H%M%S)-$$.yaml"
+        cp -p "$out_file" "$bak" 2>/dev/null || bak=""
+        if grep -q "generated-by: hy2-panel" "$out_file" 2>/dev/null; then
+            print_warning "现有 $out_file 与当前模板不一致 (旧模板, 或生成后被手工改过)"
+        else
+            print_warning "现有 $out_file 不是内核生成的 (手工创建/手工改过)"
+        fi
+        [[ -n "$bak" ]] && print_info "已备份现有内容: $bak" || print_warning "备份失败 (目录 $bak_dir 不可写)"
+        if [[ "$mode" == "keep" ]]; then
+            print_warning "本次**不覆盖**: 手工修改优先 (要按模板重写请用菜单 4 生成, 它会问你 y/N)"
+            return 2
+        fi
+        if [[ "$mode" != "force" ]]; then
+            local ans=""
+            printf "用内核模板覆盖? (y/N): "
+            read -r ans || ans="n"
+            case "$ans" in
+                [Yy]*) ;;
+                *) print_info "已保留现有配置${bak:+ (备份: $bak)}"; return 2 ;;
+            esac
+        fi
+    fi
+
+    printf '%s\n' "$body" > "$out_file" || { print_error "写入失败: $out_file"; return 1; }
     print_info "已生成原生客户端配置: $out_file"
+    # 把"抄了什么"讲清楚 —— 这三项漏一项用户就会遇到"连不上/以为开了其实没开"
+    if grep -q "^obfs:" "$out_file"; then print_info "已带上 obfs(salamander) 混淆"; else print_warning "该节点没开 obfs → 客户端配置里没有 obfs"; fi
+    if grep -q "^  ech: " "$out_file"; then print_info "已带上 ECH configList (tls.ech)"; else print_info "该节点没开 ECH → 客户端配置里没有 tls.ech"; fi
+    if grep -q "^    hopInterval: " "$out_file"; then print_info "已带上端口跳跃区间: $(grep '^server:' "$out_file" | cut -d' ' -f2)"; fi
     cat "$out_file"
+    return 0
 }
 
 # 配置中继服务端 (手动指定任意 HY2 服务端 IP:端口 + 认证密码)
 relay_server_set() {
     relay_server_info
     echo "==================== 中继服务端配置 ===================="
-    echo "当前: 地址=${RS_ADDR:-未设置}  认证=${RS_AUTH:-未设置}  SNI=${RS_SNI:-未设置}"
+    echo "当前: 地址=${RS_ADDR:-未设置}  认证=${RS_AUTH:-未设置}  SNI=${RS_SNI:-未设置}  节点=${RS_NODE:-未记录}"
     echo ""
-    echo "  1) 从本机服务端节点导入 (自动填 地址+认证+SNI)"
+    echo "  1) 从本机服务端节点导入 (自动填 地址+认证+SNI, 并记下节点名好抄 obfs/ECH/跳跃)"
     echo "  2) 手动输入"
     read -p "选择 (默认1): " rs_mode || rs_mode="1"
+    local new_node="${RS_NODE:-}"
     if [[ "${rs_mode:-1}" == "1" ]]; then
         local rn; rn=$(node_pick) || { print_warning "无节点"; return; }
         local rnf="/etc/hysteria/${rn}.yaml"
@@ -3612,6 +3790,7 @@ relay_server_set() {
         new_addr="127.0.0.1:$(listen_portspec "$(node_get "$rnf" listen 2>/dev/null)" | sed 's/-.*$//')"
         new_auth=$(node_get "$rnf" auth 2>/dev/null | head -n1 | tr -d '\"')
         new_sni=$(node_get "$rnf" masq 2>/dev/null | head -n1 | tr -d '\"')
+        new_node="$rn"
         printf "已就绪: 地址=%s 认证=%s SNI=%s (回车往下)\n" "$new_addr" "$new_auth" "$new_sni"
     else
     echo "(直接回车保持不变)"
@@ -3621,6 +3800,7 @@ relay_server_set() {
     new_addr=${new_addr:-$RS_ADDR}
     new_auth=${new_auth:-$RS_AUTH}
     new_sni=${new_sni:-$RS_SNI}
+    new_node=""
     fi
     if [ -z "$new_addr" ] || [ -z "$new_auth" ]; then
         print_error "地址和认证密码不能都为空"
@@ -3630,8 +3810,9 @@ relay_server_set() {
 RS_ADDR=$new_addr
 RS_AUTH=$new_auth
 RS_SNI=$new_sni
+RS_NODE=$new_node
 EOF
-    print_info "中继服务端已保存: $RELAY_SERVER_CONF (目标节点: ${rn:-手动输入})"
+    print_info "中继服务端已保存: $RELAY_SERVER_CONF (目标节点: ${new_node:-手动输入/外部})"
     print_warning "运行中继前请先执行 '生成客户端中继配置' (选项4)"
 }
 
@@ -3654,10 +3835,17 @@ EOF
 }
 
 relay_start() {
-    # 启动前自动根据最新 relay.conf / relay-server.conf 重新生成配置,
-    # 这样"纯客户端"场景: 配好信息 -> 启动即用, 无需手动分两步
-    echo "---------------------- 重新生成中继配置 ----------------------"
-    relay_gen_config || { print_error "配置不完整, 无法启动"; return; }
+    # 启动前按最新 relay.conf / relay-server.conf 检查配置。
+    # ★ 不再"无条件重生成": 内容与模板不一致时 = 用户手工改过 → 先备份 + 提示,
+    #   保留用户那份 (--no-overwrite), 绝不静默覆盖把人的改动冲掉。
+    #   要按模板重写: 用菜单 4「生成客户端中继配置」(它会问 y/N)。
+    echo "---------------------- 检查中继配置 ----------------------"
+    local grc=0
+    relay_gen_config --no-overwrite || grc=$?
+    if (( grc == 1 )); then print_error "配置不完整, 无法启动"; return; fi
+    if (( grc == 2 )); then
+        print_warning "沿用现有 client-relay.yaml (手工修改过, 未被模板覆盖)"
+    fi
     relay_service_unit
     systemctl daemon-reload
     # 已运行 => restart 加载最新配置 (enable --now 只会 no-op, 之前漏管道恰恰因为这句)
@@ -4975,6 +5163,179 @@ shunt_apply_core() {
     return 1
 }
 
+# =====================================================================
+# 节点启停核心 (`kctl server node start|stop|restart` 的唯一实现)
+#   为什么单独一步: 建节点只写 yaml、不碰服务 (先看再动), 所以刚建完的节点
+#   一定是"未启用"。要它跑起来必须显式 start —— 但 systemctl 的返回码**不能**
+#   当成功判据: 进程可能立刻 FATAL 退出 (端口被占 / 证书没权限 / 配置被改坏),
+#   退出码却是 0。判据与 shunt apply 同一套:
+#     * start / restart 后轮询 `systemctl is-active` (0.5s × 10s), 看到 active 才算成功;
+#     * 失败把内核 FATAL 原文 (`journalctl -u <unit> -n 20`) 与 final_state 一起返回;
+#     * stop 幂等: 本来就没在跑 → ok:true / changed:false;
+#     * stop **不** disable: 单元仍 enabled =「已停止」(下次开机还会起来);
+#       disable 只发生在删除节点 (node_delete_core) 里。
+#   $1=start|stop|restart  $2=节点名
+#   退出码: 0 OK / 1 失败 (code=START_FAILED|RESTART_FAILED|STOP_FAILED) /
+#           2 参数 / 4 节点不存在 / 7 缺 systemctl 或单元模板
+#   输出全局: NODE_CTL_JSON(机器入口原样透传) / NODE_CTL_ERR / NODE_CTL_CODE
+# =====================================================================
+NODE_CTL_WAIT_SECS="${NODE_CTL_WAIT_SECS:-10}"     # 轮询 is-active 上限 (秒)
+NODE_CTL_POLL_SECS="${NODE_CTL_POLL_SECS:-0.5}"    # 轮询间隔 (秒)
+NODE_CTL_SETTLE_SECS="${NODE_CTL_SETTLE_SECS:-1.5}" # 看到 active 后再稳定观察这么久 (秒)
+NODE_CTL_TIMEOUT="${NODE_CTL_TIMEOUT:-30}"         # systemctl start/stop/restart 超时 (秒)
+
+node_unit() {  # $1=节点名 → 单元名 (default → hysteria-server.service, 其余走 @ 模板)
+    [[ "${1:-}" == "default" ]] && printf 'hysteria-server.service' || printf 'hysteria-server@%s.service' "$1"
+}
+
+_node_ctl_now_ms() { date +%s%N 2>/dev/null | cut -c1-13 || echo $(( $(date +%s) * 1000 )); }
+
+# 「真的 active」= ActiveState=active 且 SubState=running 且 MainPID≠0, 并且**稳得住**。
+#   ★ 真机实测 (2026-12-05 RN): 端口被占时 hysteria 进程起来立刻 FATAL 退出
+#     ("listen udp :59860: bind: address already in use"), 但 `systemctl enable --now`
+#     返回后第一次采样读到的仍是 active —— 只看一次 is-active 会把"起来就死"当成成功。
+#     所以看到 active 后还要连续观察到 NODE_CTL_SETTLE_SECS 仍是 running 才算成功。
+_node_ctl_settle_active() {  # $1=unit → 0 稳定 active / 1 掉出 active 或进程没了
+    local unit="$1" deadline st sub pid
+    deadline=$(( $(_node_ctl_now_ms) + ${NODE_CTL_SETTLE_SECS%.*} * 1000 ))
+    while :; do
+        st=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')
+        sub=$(systemctl show -p SubState --value "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')
+        pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')
+        NODE_CTL_STATE="${st:-unknown}"
+        [[ "$st" == "active" && "$sub" == "running" && -n "$pid" && "$pid" != "0" ]] || return 1
+        (( $(_node_ctl_now_ms) >= deadline )) && return 0
+        sleep "$NODE_CTL_POLL_SECS"
+    done
+}
+
+_node_ctl_wait_state() {  # $1=unit $2=期望状态(active|inactive) $3=超时秒 → 0 到达且(active 时)稳定
+    # 先轮询到期望状态 (看到 failed 立刻失败, 不必等满 10s); 期望 active 时再做稳定性确认。
+    local unit="$1" want="$2" limit="${3:-$NODE_CTL_WAIT_SECS}" deadline state seen=0
+    deadline=$(( $(_node_ctl_now_ms) + limit * 1000 ))
+    NODE_CTL_STATE=""
+    while :; do
+        state="$(_shunt_unit_state "$unit")"
+        NODE_CTL_STATE="$state"
+        if [[ "$state" == "$want" ]]; then seen=1; break; fi
+        [[ "$want" == "active" && "$state" == "failed" ]] && return 1
+        (( $(_node_ctl_now_ms) >= deadline )) && return 1
+        sleep "$NODE_CTL_POLL_SECS"
+    done
+    (( seen )) || return 1
+    [[ "$want" != "active" ]] && return 0
+    _node_ctl_settle_active "$unit"
+}
+
+_node_ctl_render() {  # 把 NODE_CTL_* 变量收敛成一行 JSON (字段与 shunt apply 同一套命名)
+    local tail_json='[]' ok=false
+    [[ -n "${NODE_CTL_LOG_TAIL:-}" ]] && tail_json=$(printf '%s\n' "$NODE_CTL_LOG_TAIL" | hy2_json_list)
+    [[ "${NODE_CTL_OK:-}" == "true" ]] && ok=true
+    NODE_CTL_JSON="{\"ok\":$ok,\"code\":$(hy2_json_str "${NODE_CTL_CODE:-INTERNAL}"),\"message\":$(hy2_json_str "${NODE_CTL_MSG:-${NODE_CTL_ERR:-}}"),\"action\":$(hy2_json_str "${NODE_CTL_ACTION:-}"),\"name\":$(hy2_json_str "${NODE_CTL_NAME:-}"),\"unit\":$(hy2_json_str "${NODE_CTL_UNIT:-}"),\"file\":$(hy2_json_str "${NODE_CTL_FILE:-}"),\"changed\":$(hy2_bool "${NODE_CTL_CHANGED:-}"),\"previous_state\":$(hy2_json_str "${NODE_CTL_PREV:-}"),\"final_state\":$(hy2_json_str "${NODE_CTL_FINAL:-}"),\"enabled\":$(hy2_json_str "${NODE_CTL_ENABLED:-}"),\"kernel_error\":$(hy2_json_str "${NODE_CTL_KERNEL_ERROR:-}"),\"log_tail\":$tail_json}"
+}
+
+node_ctl_core() {
+    local action="${1:-}" name="${2:-}" f unit prev enabled out rc
+    NODE_CTL_JSON=""; NODE_CTL_ERR=""; NODE_CTL_CODE=""; NODE_CTL_MSG=""
+    NODE_CTL_OK=""; NODE_CTL_CHANGED=""; NODE_CTL_PREV=""; NODE_CTL_FINAL=""
+    NODE_CTL_KERNEL_ERROR=""; NODE_CTL_LOG_TAIL=""; NODE_CTL_STATE=""
+    NODE_CTL_UNIT=""; NODE_CTL_ENABLED=""; NODE_CTL_ACTION="$action"; NODE_CTL_NAME="$name"
+    case "$action" in
+        start|stop|restart) ;;
+        *) NODE_CTL_ERR="动作非法: '$action' (只支持 start|stop|restart)"; return 2 ;;
+    esac
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+        NODE_CTL_ERR="节点名非法: '$name'"; return 2
+    fi
+    f=$(node_file "$name")
+    NODE_CTL_FILE="$f"
+    [[ -f "$f" ]] || { NODE_CTL_ERR="节点不存在: $f"; return 4; }
+    unit=$(node_unit "$name")
+    NODE_CTL_UNIT="$unit"
+    if ! command -v systemctl >/dev/null 2>&1; then
+        NODE_CTL_ERR="systemctl 不存在, 无法启停 $unit (节点文件 $f 未动)"
+        return 7
+    fi
+    # 单元模板必须在: 没有它 start 只会得到 "Unit not found" 这种看不懂的错
+    if ! systemctl cat "$unit" >/dev/null 2>&1; then
+        NODE_CTL_ERR="缺少单元 $unit (hysteria-server@.service 模板未安装): 先重跑面板安装; 节点文件 $f 仍在, 未做任何改动"
+        return 7
+    fi
+
+    prev="$(_shunt_unit_state "$unit")"
+    NODE_CTL_PREV="$prev"
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    NODE_CTL_ENABLED="${enabled:-unknown}"
+
+    # ---- 已经是目标状态: 幂等, 什么都不做 ----
+    if [[ "$action" == "start" && "$prev" == "active" ]]; then
+        NODE_CTL_OK="true"; NODE_CTL_CHANGED=""; NODE_CTL_CODE="OK"
+        NODE_CTL_FINAL="active"
+        NODE_CTL_MSG="节点 $name 本来就在运行 ($unit=active), 未做任何改动"
+        _node_ctl_render; return 0
+    fi
+    if [[ "$action" == "stop" && "$prev" != "active" && "$prev" != "activating" ]]; then
+        # stop 幂等: 本来就没跑 → ok:true changed:false (final_state 取实际值, 不编)
+        NODE_CTL_OK="true"; NODE_CTL_CHANGED=""; NODE_CTL_CODE="OK"
+        NODE_CTL_FINAL="$prev"
+        NODE_CTL_MSG="节点 $name 本来就没在运行 ($unit=$prev), 未做任何改动"
+        _node_ctl_render; return 0
+    fi
+
+    # ---- 执行 ----
+    case "$action" in
+        start)   out=$(timeout "$NODE_CTL_TIMEOUT" systemctl enable --now "$unit" 2>&1); rc=$? ;;
+        restart) out=$(timeout "$NODE_CTL_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$? ;;
+        stop)    out=$(timeout "$NODE_CTL_TIMEOUT" systemctl stop "$unit" 2>&1); rc=$? ;;
+    esac
+
+    local want="active"
+    [[ "$action" == "stop" ]] && want="inactive"
+    if _node_ctl_wait_state "$unit" "$want" "$NODE_CTL_WAIT_SECS"; then
+        NODE_CTL_OK="true"; NODE_CTL_CHANGED="true"; NODE_CTL_CODE="OK"
+        NODE_CTL_FINAL="${NODE_CTL_STATE:-$want}"
+        # enabled 要**动作之后**重读: start 走的是 enable --now, 动作前读到的会是 disabled
+        NODE_CTL_ENABLED="$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+        NODE_CTL_ENABLED="${NODE_CTL_ENABLED:-unknown}"
+        case "$action" in
+            stop)    NODE_CTL_MSG="节点 $name 已停止并确认 inactive ($unit=${NODE_CTL_FINAL})" ;;
+            restart) NODE_CTL_MSG="节点 $name 已重启并确认 active ($unit=${NODE_CTL_FINAL})" ;;
+            *)       NODE_CTL_MSG="节点 $name 已启动并确认 active ($unit=${NODE_CTL_FINAL})" ;;
+        esac
+        _node_ctl_render; return 0
+    fi
+
+    # ---- 失败: 收集内核原文 + final_state (不回滚: 配置没改过, 没什么可回滚的) ----
+    # final_state 必须**重新读一次真实状态**: 进程"起来就死"时轮询曾经看到过 active,
+    # 把那个值报成 final_state 会骗人 (真机实测: 端口冲突 → active 一瞬间 → failed)。
+    NODE_CTL_FINAL="$(_shunt_unit_state "$unit")"
+    [[ "$NODE_CTL_FINAL" == "unknown" || -z "$NODE_CTL_FINAL" ]] && NODE_CTL_FINAL="${NODE_CTL_STATE:-unknown}"
+    NODE_CTL_LOG_TAIL="$(_shunt_journal_tail "$unit")"
+    [[ -n "$NODE_CTL_LOG_TAIL" ]] || NODE_CTL_LOG_TAIL=$(printf '%s\n' "$out" | tail -n 20)
+    NODE_CTL_KERNEL_ERROR="$(_shunt_fatal_text "$NODE_CTL_LOG_TAIL")"
+    case "$action" in
+        start)   NODE_CTL_CODE="START_FAILED" ;;
+        restart) NODE_CTL_CODE="RESTART_FAILED" ;;
+        stop)    NODE_CTL_CODE="STOP_FAILED" ;;
+    esac
+    local failmsg
+    if [[ "$action" == "stop" ]]; then
+        failmsg="停止后 $unit 仍是 ${NODE_CTL_FINAL} (预期 inactive)"
+    else
+        failmsg="${action} 后 $unit 没稳定在 active (最终状态: ${NODE_CTL_FINAL})"
+    fi
+    # 只有 systemctl 自己报错才把它的输出贴进来 (成功建 symlink 的噪音没必要)
+    (( rc != 0 )) && [[ -n "$out" ]] && failmsg="$failmsg; systemctl: $(printf '%s\n' "$out" | tail -n 1)"
+    if [[ -n "$NODE_CTL_KERNEL_ERROR" ]]; then
+        failmsg="$failmsg。内核原文: ${NODE_CTL_KERNEL_ERROR}"
+    else
+        failmsg="$failmsg。没有内核 FATAL 原文, 看 log_tail 或 journalctl -u ${unit} -n 50"
+    fi
+    NODE_CTL_ERR="$failmsg"; NODE_CTL_MSG="$failmsg"
+    _node_ctl_render
+    return 1
+}
+
 # ---------- 交互菜单 (只做 read 输入 + 打印; 配置生成一律走上面的 core) ----------
 shunt_add_outbound() {
     # $1=yaml  $2=type(socks5/http)
@@ -5998,6 +6359,41 @@ hy2_machine_shunt_clear() {
     return "$rc"
 }
 
+hy2_machine_node_ctl() {
+    # kctl `server node start|stop|restart` 的机器入口 (状态机在 node_ctl_core, 唯一实现)
+    local action="${1:-}" name=""
+    case "$action" in
+        start|stop|restart) ;;
+        *) hy2_machine_err INVALID_ARGUMENT "未知动作: '$action' (start|stop|restart)" 2; return 2 ;;
+    esac
+    shift || true
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    _hy2_machine_require_root || return $?
+    node_ctl_core "$action" "$name"
+    local rc=$?
+    case "$rc" in
+        0|1)
+            # ok/code/changed/previous_state/final_state/enabled/kernel_error/log_tail 全在 payload
+            if [[ -n "${NODE_CTL_JSON:-}" ]]; then
+                hy2_machine_emit "$NODE_CTL_JSON"
+            else
+                hy2_machine_err INTERNAL "${NODE_CTL_ERR:-启停失败}" 1
+            fi
+            return "$rc" ;;
+        2) hy2_machine_err INVALID_ARGUMENT "${NODE_CTL_ERR:-参数非法}" 2; return 2 ;;
+        4) hy2_machine_err NOT_FOUND "${NODE_CTL_ERR:-节点不存在}" 4; return 4 ;;
+        7) hy2_machine_err MISSING_DEPENDENCY "${NODE_CTL_ERR:-缺 systemctl 或单元模板}" 7; return 7 ;;
+        *) hy2_machine_err INTERNAL "${NODE_CTL_ERR:-启停失败}" 1; return 1 ;;
+    esac
+}
+
 _hy2_machine_dispatch() {
     local sub="${1:-}"; (($#)) && shift
     case "$sub" in
@@ -6005,6 +6401,9 @@ _hy2_machine_dispatch() {
         __node_delete)     hy2_machine_node_delete "$@" ;;
         __pick_hop_range)  hy2_machine_pick_hop_range "$@" ;;
         __config_validate) hy2_machine_config_validate "$@" ;;
+        __node_start)         hy2_machine_node_ctl start "$@" ;;
+        __node_stop)          hy2_machine_node_ctl stop "$@" ;;
+        __node_restart)       hy2_machine_node_ctl restart "$@" ;;
         __shunt_outbound_add) hy2_machine_shunt_outbound_add "$@" ;;
         __shunt_rule_add)     hy2_machine_shunt_rule_add "$@" ;;
         __shunt_rule_del)     hy2_machine_shunt_rule_del "$@" ;;
@@ -6026,7 +6425,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

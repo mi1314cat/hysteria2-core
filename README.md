@@ -82,6 +82,18 @@ bash kctl.sh server node create --name n4 --port 24446 --domain bing.com \
 bash kctl.sh server node create --name n5 --port 24447 --cert /home/web/certs/a_cert.pem --key /home/web/certs/a_key.pem
 bash kctl.sh server node create --name n6 --port 24448 --cert /path/a.crt --key /path/a.key --cert-mode copy
 
+# 启停节点（kctl 唯一支持的服务控制入口；单元: default → hysteria-server.service，其余 → hysteria-server@<名>）
+bash kctl.sh server node start   --name n1 --json    # 建完不会自动启动，要跑起来必须显式 start
+bash kctl.sh server node stop    --name n1 --json    # 幂等：本来没跑 → ok:true changed:false（不 disable）
+bash kctl.sh server node restart --name n1 --json
+# ⭐ 成功判据**不是 systemctl 的返回码**：start/restart 之后轮询 is-active（0.5s×10s），
+#    还要"稳得住"（ActiveState=active 且 SubState=running 且 MainPID≠0 持续 1.5s）才算成功。
+#    为什么：端口被占时 hysteria 起来立刻 FATAL 退出，`systemctl enable --now` 之后第一次采样
+#    读到的仍是 active —— 只看一次 is-active 会把"起来就死"报成成功（2026-12-05 RN 实测）。
+#    失败照样给内核 FATAL 原文（journalctl -u <unit> -n 20）+ final_state，code=START_FAILED/RESTART_FAILED。
+# 返回: data{ok,code,action,name,unit,file,changed,previous_state,final_state,enabled,kernel_error,log_tail[]}
+#   final_state=active/inactive/failed；enabled 用来区分「已停止」(enabled) 与「未启用」(disabled)
+
 # 删除节点（幂等；先备份到 /tmp/hy2-node-del-bak 再删；default 节点拒绝）
 bash kctl.sh server node delete --name n1 --json     # remove 是 delete 的别名
 
@@ -90,6 +102,13 @@ bash kctl.sh server config validate --name n1 --json
 
 # 中继 / 分流（只读，非 root 可跑；不回显密码，只给 auth_set / has_password 这类布尔）
 bash kctl.sh server relay list --json                  # relay.conf / relay-server.conf / client-relay.yaml / 单元状态
+# 中继连不上先测一下"本机到服务端通不通"（在本机发探测包，不写文件、不改路由）
+bash kctl.sh server relay probe --host 1.2.3.4 --port 443 --json
+bash kctl.sh server relay probe --host 1.2.3.4 --port 443 --proto udp --json
+#   TCP: 真建连接 → reachable:true (evidence=tcp_connect_ok)；超时/被拒/解析失败 → ok:false code=UNREACHABLE exit 1
+#   UDP: **只能说"去程包已发出"**（evidence=udp_sent_only, reachable:null），
+#        唯一负证据是对端 ICMP port unreachable (evidence=udp_icmp_unreachable, exit 1)。
+#        别把 UDP 的 ok:true 当成"对端可达"—— UDP 不主动回包。
 bash kctl.sh server shunt show --name n1 --json         # 该节点 acl(inline/rules/file) + outbounds 结构
 
 # 分流写入（需要 root；全部复用面板 shunt_*_core，与菜单是同一份实现）
@@ -105,8 +124,27 @@ bash kctl.sh server shunt apply --name n1 [--backup BAK] --json   # 校验+内�
 bash kctl.sh server shunt clear --name n1 --yes-i-mean-it --json   # 清空 acl+outbounds（缺护栏参数 exit 2）
 ```
 
-写命令（create / delete / validate / shunt 写）**需要 root**，非 root 返回 `exit 6`；客户端与
-服务启停仍为 `UNSUPPORTED`。`capabilities` 里会给出 `entrypoints`、每条能力的
+写命令（create / delete / start / stop / restart / validate / shunt 写）**需要 root**，非 root 返回 `exit 6`；
+客户端命令（`kctl client *`）与**整机**服务启停（`kctl service start|stop|restart`）仍是 `UNSUPPORTED` ——
+服务控制只在**节点**粒度暴露（`server node start|stop|restart --name N`），因为这些操作只对
+`/etc/hysteria/<名>.yaml` + 对应单元这一对东西有意义，不会把整机其它节点一起停掉。
+
+### 中继客户端配置：必须抄全 obfs / ECH / 端口跳跃（v2.1.7 修的真伤）
+
+面板的「生成客户端中继配置」（`relay_gen_config`，菜单 客户端→9→4）以前只写
+`server / auth / tls.sni / tls.insecure`，**漏了 obfs、ECH 和端口跳跃区间**。后果是决定性的：
+服务端开了 salamander 时客户端根本解不出包，真机表现就是
+`FATAL failed to initialize client {"error": "connect error: timeout: no recent network activity"}`
+（同一台机器、同一份节点，只把生成的配置换成带 obfs 的就 `connected to server` —— RN 真机实测）。
+
+现在中继配置从**目标节点自己的 yaml** 抄全三样：
+`obfs{type,salamander.password}`、`ech.keyPath` → pem 里的 `ECH CONFIGS`（写成客户端 `tls.ech`）、
+`listen` 的 `起-止` 区间（写成 `server: host:起-止` + `transport.udp.hopInterval`）。
+目标节点怎么认：`relay-server.conf` 的 `RS_NODE`（面板"从本机节点导入"会写）→ 认证密码匹配 →
+本机地址+端口匹配；认不到（连的是外部服务端）就只写 server/auth/tls，不瞎抄。
+
+另外 `relay_start` **不再无条件重生成**：内容与模板不一致（手工改过 / 旧模板）时，
+先备份到 `/tmp/hy2-relay-bak/` 再提示，**不静默覆盖**（`--no-overwrite`），要按模板重写走菜单 4（会问 y/N）。`capabilities` 里会给出 `entrypoints`、每条能力的
 `supported` 与 `isolated:false`（HY2 没有来源概念）。分流写命令（`server.shunt.outbound.add` /
 `rule.add` / `rule.delete` / `apply` / `clear`）在 `capabilities` 中如实标 `supported:true`；
 **写前一律备份到 `/tmp/hy2-shunt-bak/<节点>-<时间戳>.yaml`，备份失败就拒绝写**；口令只回
