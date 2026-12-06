@@ -90,6 +90,16 @@
 #                                      [--user U] [--pass P] [--json]
 #   kctl.sh server shunt rule add --name N --match domain|keyword|ip|regexp \
 #                                      --value EXPR --outbound T [--json]     (重复=幂等)
+#   kctl.sh server shunt rule add --name N --match user --value <用户名> --outbound T
+#       -> **按用户分流**: 同一个节点、不同用户走不同出口 (写 acl.rules 的 `auth.id == "用户名"`)。
+#          需要内核 >= 2.14.0: 2.12.3 上 acl.rules 会被**静默忽略**(配置能起、规则不生效) →
+#          该版本一律 UNSUPPORTED/exit 3 (data 里给 required_kernel/kernel_version)。
+#          老节点若还是 acl.inline, 面板会把它整体迁进 acl.rules 的 legacy 块 (内核不允许两者并存);
+#          acl.file / acl.rulesFile 引外部文件的节点拒绝写 (CONFLICT/5)。写完不重启(再跑 apply)。
+#   kctl.sh server auth users list [--name N | --all] [--json]
+#       -> 只读: 列出节点 auth.userpass 里的**用户名**(不显示口令), 供 PCC 做按用户分流的下拉候选;
+#          唯一实现是面板 node_auth_summary(), kctl 不另写解析。
+#   kctl.sh server nodes 的每个节点都带 auth{type,user_count,users[]} (users 只有名字)
 #   kctl.sh server shunt rule delete --name N (--index I | --value EXPR) [--json]
 #   kctl.sh server shunt apply --name N [--backup BAK] [--json]
 #                                       -> 校验+预检通过才重启; 轮询 is-active 确认 active,
@@ -338,6 +348,17 @@ cmds = {
                 "data 与 allow 对称: verified.port_open 表示**我们的规则是否还在放行**(成功撤销 = false), "
                 "verified.still_allowed_by_others 说明端口是否还被别人的规则开着",
     },
+    "server.auth.users.list": {
+        "supported": True, "since": 10, "isolated": False, "isolation": iso,
+        "options": ["--name", "--all"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"all": "不给 --name 时列全部节点"},
+        "note": "只读: 列出每个节点 auth.userpass 里的**用户名**(绝不回显口令), "
+                "给 PCC「按用户分流」做候选名单, 也给运维核对谁在用这个节点。"
+                "唯一实现是面板 node_auth_summary()(机器入口 __auth_users), kctl 不另写 YAML 解析。"
+                "server nodes 里每个节点的 auth{type,user_count,users[]} 与之同源同口径。"
+                "data: {count,user_total,mode,nodes:[{name,file,auth{type,user_count,users[]}}]}",
+    },
     "server.node.delete": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "idempotent": True,
@@ -530,9 +551,17 @@ cmds = {
         "supported": True, "since": 4, "isolated": False, "isolation": iso,
         "options": ["--name", "--match", "--value", "--outbound"],
         "root_required": True, "restarts_service": False, "idempotent": True,
-        "note": "复用面板 shunt_rule_add_core；写 legacy inline 语法 出口(匹配器:值)；"
+        "match_types": ["domain", "keyword", "ip", "regexp", "user"],
+        "note": "复用面板 shunt_rule_add_core；默认写 legacy inline 语法 出口(匹配器:值)；"
                 "--outbound 必须在节点 outbounds 里或为内建 direct/reject，否则 exit 4；"
-                "同一规则重复添加 → added:false + exit 0",
+                "同一规则重复添加 → added:false + exit 0。"
+                "**--match user**（本次新增）= 按用户分流：--value 是 auth.userpass 里的用户名，"
+                "写进 acl.rules 的 `auth.id == \"用户名\"`（同一节点、不同用户不同出口）。"
+                "需要内核 >= 2.14.0：旧版(实测 2.12.3)会把 acl.rules **静默忽略**（配置能起、规则不生效），"
+                "所以旧内核一律 UNSUPPORTED/exit 3，data 给 {required_kernel,kernel_version}。"
+                "老节点若是 acl.inline 会整体迁进 acl.rules 的 legacy 块（内核不允许两者并存，"
+                "实测报 invalid config: acl: only one of ...）；acl.file/acl.rulesFile 节点拒绝写(5)。"
+                "写完不重启（再跑 server shunt apply）。data.acl_syntax 回报实际用的是 inline 还是 rules。",
     },
     "server.shunt.rule.delete": {
         "supported": True, "since": 4, "isolated": False, "isolation": iso,
@@ -4241,6 +4270,84 @@ _kctl_cmd_config_validate() {
   _kctl_emit "$_HY2_PAYLOAD" "ok"     # data.ok = 配置是否合法; 命令本身成功即 exit 0
 }
 
+# ------------------------------------------------------------------ auth (只读)
+# 列出节点 auth.userpass 里的用户名 —— **只列名, 绝不回显口令**。
+# 唯一实现是面板 node_auth_summary()（机器入口 __auth_users）: kctl 不另写一份 YAML 解析,
+# "按用户分流"的候选名单与 server nodes 的 auth.users[] 因此永远同源同口径。
+# 用途: ① PCC 做「按用户分流」时给下拉候选; ② 运维核对"到底有哪些用户能用这个出口"。
+_kctl_cmd_server_auth_users() {
+  # 用法: server auth users list [--name N | --all]
+  local name="" want_all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --all)  want_all=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$name" ]]; then
+    _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  fi
+  _kctl_require_installed || return $?
+  local etc; etc="$(_kctl_etc_dir)"
+  local -a names=()
+  if [[ -n "$name" ]]; then
+    names=("$name")
+  else
+    local f b
+    for f in "$etc"/*.yaml; do
+      [[ -f "$f" ]] || continue
+      b="$(basename -- "$f" .yaml)"
+      [[ "$b" == "config" ]] && b="default"
+      names+=("$b")
+    done
+    if [[ ${#names[@]} -eq 0 ]]; then
+      _json_fail NOT_FOUND "没有任何节点配置: ${etc}/*.yaml" "null" 4; return 4
+    fi
+  fi
+  local rows="" n auth file code msg erc
+  for n in "${names[@]}"; do
+    _hy2_machine_call __auth_users --name "$n"
+    if [[ $? -eq 7 ]]; then
+      _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+    fi
+    code="$(_hy2_payload_field code)"
+    if [[ -n "$code" ]]; then
+      msg="$(_hy2_payload_field message)"
+      if [[ -n "$name" ]]; then      # 点名要的那个节点不存在 → 直接失败, 不静默跳过
+        erc=1
+        case "$code" in NOT_FOUND) erc=4 ;; INVALID_ARGUMENT) erc=2 ;; esac
+        _json_fail "$code" "${msg:-节点不存在: $n}" "null" "$erc"; return "$erc"
+      fi
+      continue
+    fi
+    auth="$(_hy2_payload_field auth)"
+    [[ -n "$auth" && "$auth" != "null" ]] || auth='{"type":"","user_count":0,"users":[]}'
+    file="$(_hy2_payload_field file)"
+    rows+="${n}"$'\t'"${file}"$'\t'"${auth}"$'\n'
+  done
+  _kctl_emit "$(printf '%s' "$rows" | python3 -c '
+import json, sys
+nodes = []
+for line in sys.stdin.read().splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    if len(parts) < 3:
+        continue
+    name, path, raw = parts[0], parts[1], parts[2]
+    try:
+        a = json.loads(raw)
+    except Exception:
+        a = {"type": "", "user_count": 0, "users": []}
+    nodes.append({"name": name, "file": path or None, "auth": a})
+total = sum(int((n["auth"] or {}).get("user_count") or 0) for n in nodes)
+print(json.dumps({"count": len(nodes), "user_total": total,
+                  "mode": ("all" if not len(sys.argv) > 1 else sys.argv[1]),
+                  "nodes": nodes}, ensure_ascii=False))
+' "$([[ -n "$name" ]] && echo single || echo all)")" "ok"
+}
+
 # ------------------------------------------------------------------ shunt 写命令
 # 分流写命令一律转交面板机器入口 (hy2-panel-b.sh __shunt_*)：
 #   配置生成 / 备份 / 校验 / 重启都只有面板那一份实现（shunt_*_core），
@@ -4486,6 +4593,18 @@ _kctl_server() {
   case "$sub" in
     nodes)  _kctl_cmd_server_nodes ;;
     certs)  _kctl_cmd_server_certs ;;
+    auth)   # 只读: 节点 auth.userpass 的用户名 (server auth users list)
+      local aop="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$aop" in
+        users)
+          local aop2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$aop2" in
+            list|"") _kctl_cmd_server_auth_users "$@" ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server auth users $aop2 (仅 list)" "null" 2 ;;
+          esac ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server auth users list" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server auth $aop (仅 users list)" "null" 2 ;;
+      esac ;;
     ports)  # 只读: 连续空闲端口探测 (供 PCC 填个数自动挑)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -4572,7 +4691,7 @@ _kctl_server() {
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
     "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
   esac
 }
 
