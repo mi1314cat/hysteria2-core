@@ -59,6 +59,7 @@
 | 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + `server firewall`、`--hop-count`/`--listen-host`/`--ech-mode`、`server nodes` 带 ECH configList / **`hop{}`** / IPv6 QUIC 风险 + **本次新增 `server ports free`（只读连续空闲端口探测）** | `kctl.sh` 全文 |
 | 3.22 | 节点启停 + 中继连通性 | ✅ 已实现（本次） | `kctl server node start\|stop\|restart`（轮询确认真的 active，失败带内核 FATAL）与 `kctl server relay probe`（本机测可达性，UDP 诚实标注） | `kctl.sh` / `hy2-panel-b.sh node_ctl_core` |
 | 3.21 | 端口跳跃 × 防火墙 | ✅ 已核实（本次） | 内核**只放行到首端口**这件事不用你做；宿主防火墙也只需首端口，但**云安全组要整段** → 见 §3.2.1 | `hy2-panel-b.sh:1662`(旧注释) + 真机 nft 表 `hysteria_<hash>` |
+| 3.23 | **端口放行 / 撤销放行（写）** | ✅ 已实现（本次，真机 RN 验证） | `kctl server firewall allow\|deny --port P` 真的替你写 ufw/nft/iptables 规则（带 `pcc-auto-<port>` 标记，只删自己的）→ 见 §3.23 | `kctl.sh` `_kctl_cmd_server_firewall_op` + RN 实测 `ufw status` 前后差异 |
 | 3.22 | 多 IPv6 的 QUIC 源地址问题 | ✅ 已核实（本次，真机复现 + 排除） | 裸 UDP 服务会"回包源地址 ≠ 你连的地址"，HY2 不会（quic-go 用 IPV6_PKTINFO 保住源地址）→ 见 §3.1.1 | `kctl.sh` `server nodes` 的 `ipv6.quic_risk` |
 
 ---
@@ -670,9 +671,11 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh status [--json]` | 读 | 否 | 服务状态 + 节点列表（含 `listen`/`sni`/`state`） |
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
-  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`、`ech{...config_list...}`、**`hop{enabled,range,first_port,range_length}`**（从 `listen` 的"起-止"解析）与 `ipv6{...quic_risk...}` |
+  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`、`ech{...config_list...}`、**`hop{enabled,range,first_port,range_length}`**（从 `listen` 的"起-止"解析）、`ipv6{...quic_risk...}` 与 🆕 **`firewall{first_port_open,hop_range_open,backend,auto_rules[]}`**（与 `server firewall` 同一份探测实现） |
   | `kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp\|tcp\|both]` | 读 | **否** | 🆕 连续空闲端口探测（复用面板 `pick_free_hop_range`，唯一实现）：`data{range,start,end,count,scanned_ms,skipped[],methods[],proto,base}`；找不到→`CONFLICT`/5；`--count 0/101`→2。给 PCC「填个数自动挑」/「自动挑一个端口」用 |
-  | `kctl.sh server firewall [--json]` | 读 | 否 | 🆕 防火墙探测：`backend`(ufw/nftables/iptables/none/multiple)、`installed`/`active`/`units`/`signals`、`ports_open[]`、每节点 `first_port_open`/`hop_range_open`、`notes[]`；认 `nftables-ufw-panel.service` |
+  | `kctl.sh server firewall [--json]` | 读 | 否 | 防火墙探测：`backend`(ufw/nftables/iptables/none/multiple)、`installed`/`active`/`units`/`signals`、`ports_open[]`、每节点 `first_port_open`/`hop_range_open`、🆕 `auto_rules[]`（`pcc-auto-<port>` 标记的规则）、`notes[]`；认 `nftables-ufw-panel.service` |
+  | `kctl.sh server firewall allow --port P [--proto udp\|tcp\|both] [--comment X]` | **写** | **是** | 🆕 **唯一会改主机防火墙的命令**：ufw → `ufw allow <port>/<proto> comment pcc-auto-<port>`；nftables → 只动**独立表** `inet pcc_auto`；iptables → `-I INPUT` 带 `-m comment`；`multiple` → 每个生效后端各做一次并逐后端报告；`none` → `NO_FIREWALL`/7。只收**单个端口**（区间 → 2 并提示只传首端口）；幂等；写完**必须复查**（复查不到 `NOT_VERIFIED`/5）；改前快照到 `/tmp/pcc-fw-backup/<UTC>-allow<port>/` |
+  | `kctl.sh server firewall deny --port P [--proto udp\|tcp\|both]` | **写** | **是** | 🆕 `allow` 的对称撤销：**只删带 `pcc-auto-<port>` 标记的规则**（ufw 按编号删 v4+v6 / nft 只删独立表里的 / iptables 逐条 `-D`），用户手加的规则一条不动；幂等（本来没有 → 0）；`verified.port_open=false` 表示我们的规则已不在 |
   | `kctl.sh server certs [--json]` | 读 | 否 | 🆕 证书清单：`copy`/`link`、源路径、`stale`、服务用户是否可读、被哪些节点引用；**只读，不复制、不改权限** |
   | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` \| **`--hop-count N [--hop-base A-B]`**、**`--ech-mode off\|own\|public`** `--ech-domain D` `--ech-public-name P`（旧 `--ech on\|off` 兼容）、**`--listen-host ::\|0.0.0.0\|IP`**、`--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |
   | `kctl.sh server node delete/remove` | **写** | **是** | 删节点；幂等；先备份到 `/tmp/hy2-node-del-bak`；`default` 拒绝 |
@@ -698,6 +701,31 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   - `server shunt show --name`：输出 `mode`（`direct`/`acl`/`outbounds`/`acl+outbounds`）、`acl.rules[]`（inline）/`acl.rule_objects[]`（新语法）/`acl.file`/`acl.rules_file`、`outbounds.items[]`（`name/type/addr/url`）+ `default`（第一项）。
   - **两者都不回显密钥**：`relay` 只给 `auth_set`，`shunt` 只给 `has_username`/`has_password`，`http` 出站的 `url` 会把 `user:pass@` 脱敏成 `***@`。
 - **风险**：① 写命令要 root，非 root 返回 exit 6；② `node create` 用 `--cert/--key` 时按 `--cert-mode auto` 决定**复制还是直引**（续期目录 → 符号链接；其它 → 副本，副本会附"续期后变旧"警告），实现在 `cert_install_core`（`hy2-panel-b.sh:1018-1187`）；证书原件不动，仅 link 模式会为 hysteria 用户补读权限（setfacl/属组，写进返回的 `cert_note`）；③ kctl 的 `--bandwidth` 只写服务端方向，客户端方向由导出时的对偶规则决定；④ `--hop` 时 `--port` 必须等于区间起点（或省略），因为内核把起点当主监听端口。
+
+### 3.23 端口放行 / 撤销放行：`server firewall allow|deny`（🚧 写命令，本次新增）
+
+> 用户原话："你做的这个启动放行我很喜欢，但是它没有自动去开放端口。有什么好的方法吗？"
+> 所以 §3.2.1 从"只显示判定"升级成"能真的替你放行"，但每一条都有回收凭据。
+
+- **一句话**：`kctl.sh server firewall allow --port 39871 --proto udp` 会**先探测后端**（判定与只读的 `server firewall` 是同一份实现），再按后端写规则；`deny` 只删**它自己加的**（带 `pcc-auto-<port>` 标记），你的规则一条都不动。
+- **各后端动什么（绝不越界）**：
+
+  | 后端 | allow 实际执行的命令 | 回收标记 | 备注 |
+  |---|---|---|---|
+  | `ufw` | `ufw allow <port>/<proto> comment 'pcc-auto-<port> [--comment]'` | ufw 规则注释 | ufw 的规则本来就在 iptables 上，所以**不会再往 iptables 插一条**（否则撤不干净） |
+  | `nftables` | 建/改**独立表** `inet pcc_auto` + `input` 基链，只加 `udp dport <port> accept` | nft rule 的 `comment` | **不改别人的表/链**；表空了就整表删 |
+  | `iptables` | `iptables -I INPUT 1 -p <proto> --dport <port> -m comment --comment 'pcc-auto-<port>' -j ACCEPT` | `-m comment` | 不持久化，重启后要重新放行 |
+  | `multiple` | 上面**每个生效后端各做一次**，逐后端报 `applied`/`skipped`/`failed` | — | 用户机器实测就是 `multiple`（ufw active + nft 命中 `ct state`） |
+  | `none` | 不写，返回 `NO_FIREWALL` / exit 7 | — | "没检测到防火墙，可能本来就不拦" |
+
+- **只放行单个端口**：`--port 39871-39880` → `INVALID_ARGUMENT`/exit 2，提示"只传首端口即可"。原因就是 §3.2.1 的结论：**宿主侧只需首端口**（内核在 PREROUTING 就把区间里其它端口 REDIRECT 到首端口），**云安全组才要整段**，而云安全组在主机之外。
+- **幂等**：重复 allow 同端口 → `changed:false` + `skipped:["already_present"]`，不新增第二条规则；端口本来就被**你自己**的规则放行 → `skipped:["already_allowed_by_others"]` 且**不加我们的标记**，所以 `deny` 也不会删它。
+- **写完必须复查**（命令返回码不算数）：`ufw status` / `nft list table inet pcc_auto` / `iptables -S INPUT` 再看一遍，看不到规则就是 `NOT_VERIFIED`/exit 5；某后端失败但别的成功 → `PARTIAL_APPLY`/exit 5；全失败 → `APPLY_FAILED`/exit 1；非 root → exit 6。
+- **改前先备份规则集**：`/tmp/pcc-fw-backup/<UTC>-<action><port>/` 存 `nft.ruleset` + `ufw.status` + `iptables.save` + `meta.json`（含恢复提示；`nft -f nft.ruleset` 是**整份覆盖**，只在确认要回到快照时用）。
+- **返回结构**：`{backend, backends_active, applied[{backend,proto,rule,changed}], skipped[…], failed[{backend,proto,error}], verified{port_open,by_backend,still_allowed_by_others,nft_note}, backup, rollback_hint, notes[], cloud_security_group:true}`。
+- **⚠️ 它改不到什么（这条必须说清楚）**：**云安全组 / NAT 网关在主机之外**，kctl/PCC 一根手指头都伸不过去 —— 那层只能你去云控制台放行（跳跃要整段 UDP）。所以 `data.cloud_security_group` 恒为 `true`，`notes[]` 里也每次都写一遍。
+- **⚠️ nft 的独立表打不开端口**：nftables 里 `accept` **不是终态**，别的表若有 `policy drop`，独立表里的 accept 救不了。所以 `multiple` 时真正生效的是 ufw/iptables 那侧；`verified.nft_shadow` 会把"别的表里有 policy drop / drop 规则"如实报出来（只在独立表里放行 ≠ 端口开了）。
+- **真机证据（RN，2026-12-06）**：`allow 39871/udp` 后 `ufw status` 只多了两行（v4+v6，都带 `# pcc-auto-39871`），其余 323 行**逐字节不变**；重复 allow 零差异；`deny` 后 `ufw status` 与改动前**逐字节一致**，`nft list tables` 里 `pcc_auto` 消失，`hysteria_*` 表与 59860 的 `catSafety-legacy` 规则**全部未动**。
 
 ---
 
@@ -857,6 +885,7 @@ VERIFY -->
 | **分流**：某网站走指定代理 / 禁 CN IP | `1 → 5 → 2/3/4` | `server shunt show`（看） |
 | 换伪装域名（default） | `1 → 1 → 7` | — |
 | 端口被墙，开端口跳跃 | 建节点时选 `y`（无独立菜单） | ❌ |
+| 首端口没放行 → 让机器自己放行/撤销 | — | `server firewall allow\|deny --port P`（改前备份规则集，只删自己加的） |
 | 本机当客户端出网 | `2 → 1 → 1`（导入链接） | ❌ |
 | 查隧道到底通不通 | `2 → 5 → 1`（健康检查） | `status` |
 | 换客户端内核 | `2 → 7 → 1` | — |

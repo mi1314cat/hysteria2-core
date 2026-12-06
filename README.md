@@ -47,9 +47,20 @@ bash kctl.sh server nodes --json
 # 证书清单（只读；copy/link、源路径、副本是否已落后于源、hysteria 用户是否可读）
 bash kctl.sh server certs --json
 
-# 防火墙探测（只读；backend/installed/active/units/signals/ports_open/每节点 hop_range_open）
+# 防火墙探测（只读；backend/installed/active/units/signals/ports_open/每节点 hop_range_open/auto_rules）
 # 认 ufw、nftables、iptables 三套；也认自定义单元 nftables-ufw-panel.service（RemainAfterExit → active(exited) 算已加载）
 bash kctl.sh server firewall --json
+
+# 端口放行 / 撤销（**会写主机防火墙**；只放行单个端口，区间请传首端口）
+#   ufw → ufw allow <port>/<proto> comment pcc-auto-<port>（幂等；已存在则 skipped）
+#   nftables → 只动独立表 inet pcc_auto（绝不改别人的表/链）
+#   iptables → -I INPUT ... -m comment --comment pcc-auto-<port>（便于回收）
+#   multiple → 每个生效后端各做一次并逐后端报告；none → NO_FIREWALL/exit 7
+#   allow 后必须复查（ufw status / nft list / iptables -S），复查不到 → NOT_VERIFIED/exit 5
+#   deny 只删带 pcc-auto-<port> 标记的规则，你自己手加的规则一条都不动
+#   ⚠️ 云安全组在主机之外，这条命令改不到，必须去云控制台放行（跳跃要整段 UDP）
+bash kctl.sh server firewall allow --port 39871 --proto udp --comment "rnhy2-1 首端口"
+bash kctl.sh server firewall deny  --port 39871 --proto udp
 
 # 连续空闲端口探测（只读；非 root 可跑；给 PCC「填个数自动挑区间 / 自动挑一个端口」用）
 # 复用面板 pick_free_hop_range（唯一实现），kctl 不另写探测逻辑；找的是"连续 N 个都空闲"

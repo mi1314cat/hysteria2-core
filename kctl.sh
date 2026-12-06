@@ -29,7 +29,19 @@
 #   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale,
 #                                                  ech{...config_list...}, hop{...}, ipv6{quic_risk...})
 #   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
-#   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes)
+#   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes
+#                                                  /auto_rules[])
+#   kctl.sh server firewall allow --port P [--proto udp|tcp|both] [--comment X] [--json]
+#   kctl.sh server firewall deny  --port P [--proto udp|tcp|both] [--json]
+#       -> **唯一会改主机防火墙的两条命令**(server 写能力)。先探测后端再动手, 逐后端报告:
+#          ufw → ufw allow/delete <port>/<proto> comment pcc-auto-<port> (带标记, 幂等)
+#          nftables → 只建/改**独立表 inet pcc_auto**, 绝不碰别人的表/链
+#          iptables → -I INPUT ... -m comment --comment pcc-auto-<port> (便于回收)
+#          multiple → 每个生效后端各做一次; none → NO_FIREWALL/exit 7
+#          只放行**单个端口**(区间 → exit 2, "只传首端口即可"); allow 后必须复查规则真的在
+#          (复查不到 NOT_VERIFIED/exit 5); deny 只删 pcc-auto 标记的规则, 不动用户自己的规则
+#          改前把规则集快照到 /tmp/pcc-fw-backup/<UTC>-<action><port>/
+#          退出码: 0 OK / 2 参数(含区间) / 5 部分成功或复查未通过 / 6 非 root / 7 没后端 / 1 全失败
 #   kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp|tcp|both] [--json]
 #                                               -> 只读探测连续 N 个空闲端口 (供 PCC "填个数自动挑")；
 #                                                  复用面板 pick_free_hop_range (唯一实现)；
@@ -210,7 +222,9 @@ cmds = {
                              "ECH CONFIGS 块取, 不用翻内核启动日志)；"
                              "hop{enabled,range,first_port,range_length}(从 listen 的 起-止 解析出端口跳跃)；"
                              "ipv6{addr_v6_effective,kernel_src_v6,src_v6_match,quic_risk,quic_risk_note,fix_hint}"
-                             "(多 IPv6 机器上回包源地址与节点地址不一致 → QUIC 握手超时, 只读诊断不改路由)"},
+                             "(多 IPv6 机器上回包源地址与节点地址不一致 → QUIC 握手超时, 只读诊断不改路由); "
+                             "firewall{first_port_open,hop_range_open,backend,auto_rules[]}"
+                             "(每节点自带防火墙判定 + pcc-auto 标记的规则, 与 server firewall 同一份探测实现)"},
     "server.ports.free": {
         "supported": True, "since": 6, "isolated": False, "isolation": iso,
         "options": ["--count", "--min", "--max", "--proto"],
@@ -269,9 +283,44 @@ cmds = {
         "options": [], "readonly": True, "root_required": False,
         "note": "只读探测本机防火墙: backend(ufw|nftables|iptables|none|multiple)、installed/active/units、"
                 "ports_open(ufw/iptables/nft 三处解析出的放行条目)、每个节点的 first_port_open 与 "
-                "hop_range_open、notes。能识别用户机器的自定义单元 nftables-ufw-panel.service"
-                "(RemainAfterExit → active(exited) 表示规则已加载, 不是没开)。"
+                "hop_range_open、auto_rules(pcc-auto-<port> 标记的规则)、notes。能识别用户机器的自定义单元 "
+                "nftables-ufw-panel.service (RemainAfterExit → active(exited) 表示规则已加载, 不是没开)。"
                 "不写规则、不改任何配置"},
+    # ---- 写: 端口放行 / 撤销放行 (唯一会改主机防火墙的两条命令) ----
+    "server.firewall.allow": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--port", "--proto", "--comment"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "defaults": {"proto": "udp", "comment": "(空)"},
+        "note": "**唯一会改主机防火墙的命令**。先探测后端(判定与 server firewall 同一份实现), 再按后端写: "
+                "ufw → `ufw allow <port>/<proto> comment pcc-auto-<port>`; nftables → 只建/改**独立表** "
+                "inet pcc_auto(绝不碰别人的表/链); iptables → `-I INPUT -p <proto> --dport <port> "
+                "-m comment --comment pcc-auto-<port> -j ACCEPT`; multiple → 每个生效后端各做一次并逐后端报告; "
+                "none → NO_FIREWALL/exit 7(没主机防火墙, 本来就不拦)。"
+                "只接受**单个端口**(区间 39871-39880 → exit 2 并提示只传首端口: 跳跃区间宿主侧只需首端口, "
+                "内核 PREROUTING 就 REDIRECT; 云安全组要整段)。"
+                "幂等: 重复 allow 同端口 → changed:false + skipped(already_present); "
+                "**写完必须复查**(ufw status / nft list / iptables -S), 复查不到 → NOT_VERIFIED/exit 5; "
+                "部分后端失败 → PARTIAL_APPLY/exit 5; 全失败 → APPLY_FAILED/exit 1; 非 root → exit 6。"
+                "改之前把 nft ruleset / ufw status numbered / iptables-save 快照到 "
+                "/tmp/pcc-fw-backup/<UTC>-allow<port>/。"
+                "data: backend/backends_active/applied[]/skipped[]/failed[]/"
+                "verified{port_open,by_backend} /backup/rollback_hint/notes[]/cloud_security_group:true",
+    },
+    "server.firewall.deny": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--port", "--proto"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "defaults": {"proto": "udp"},
+        "note": "allow 的对称撤销: **只删带 pcc-auto-<port> 标记的规则**, 用户手加的规则一条都不动"
+                "(用户机器上还有 catSafety-auto 等别的自动化注释, 那些也不是我们的)。"
+                "ufw 按 status numbered 的编号删(只删带标记的那几行, v4+v6 都删); "
+                "nft 只删独立表 inet pcc_auto 里带标记的规则(表空了就整表删); "
+                "iptables 用 -S 拿到的原始规则逐条 -D(只删带 comment 标记的)。"
+                "幂等: 本来就没有 → changed:false + skipped(not_present) + exit 0。"
+                "data 与 allow 对称: verified.port_open 表示**我们的规则是否还在放行**(成功撤销 = false), "
+                "verified.still_allowed_by_others 说明端口是否还被别人的规则开着",
+    },
     "server.node.delete": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name"], "idempotent": True,
@@ -842,8 +891,11 @@ PY
 }
 
 _kctl_cmd_server_nodes() {
-  local etc facts; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
-  _kctl_emit "$(python3 - "$etc" "$facts" <<'PY'
+  local etc facts fw; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
+  # 每节点的 firewall{}（first_port_open / hop_range_open / backend / auto_rules）：
+  # 判定只算一次，复用 server firewall 的同一份探测实现（不抄第二份后端识别）。
+  fw="$(_kctl_fw_probe_json "$etc")"
+  _kctl_emit "$(python3 - "$etc" "$facts" "$fw" <<'PY'
 import glob, json, os, re, subprocess, sys
 
 etc, facts_raw = sys.argv[1], sys.argv[2]
@@ -851,6 +903,13 @@ try:
     facts = json.loads(facts_raw)
 except Exception:
     facts = {"certs": [], "nodes": {}}
+try:
+    fw_probe = json.loads(sys.argv[3] if len(sys.argv) > 3 else "{}") or {}
+except Exception:
+    fw_probe = {}
+fw_backend = (fw_probe.get("backend") or "")
+fw_by_node = {n.get("name"): n for n in (fw_probe.get("nodes") or []) if isinstance(n, dict)}
+fw_auto_all = fw_probe.get("auto_rules") or []
 
 def run(cmd, timeout=5):
     try:
@@ -1036,6 +1095,9 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
                 ech_info["parse_ok"] = False
         else:
             ech_info["note"] = "ech 已配置但没能从 pem 里取到 ECH CONFIGS 块"
+    # ---- 防火墙: 每个节点自带一份判定 + 由 pcc-auto 标记的规则（PCC 据此画「放行端口」/「撤销放行」）
+    #   没读到就是 null / 空列表，**不猜**（"没放行"和"没读到"在排障里是两件事）。
+    _fw = fw_by_node.get(name) or {}
     entry = {
         "ech": ech_info,
         "name": name,
@@ -1059,6 +1121,20 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "cert_source_missing": bool(cf.get("cert_source_missing")),
         "cert_readable_by_service": cf.get("cert_readable_by_service"),
         "cert_key_readable_by_service": cf.get("cert_key_readable_by_service"),
+        # firewall{first_port_open, hop_range_open, backend, auto_rules[]}:
+        #   first_port_open  = 首端口是否已被宿主防火墙放行（跳跃时宿主只需首端口）
+        #   hop_range_open   = 整段是否都放行（宿主不必，但云安全组要）
+        #   backend          = 本机生效的防火墙后端（ufw|nftables|iptables|multiple|none）
+        #   auto_rules       = 本节点区间内带 pcc-auto- 标记的规则（生成本该字段时是 []）
+        "firewall": {
+            "first_port_open": (None if _fw.get("first_port_open") is None
+                                else bool(_fw.get("first_port_open"))),
+            "hop_range_open": (None if _fw.get("hop_range_open") is None
+                               else bool(_fw.get("hop_range_open"))),
+            "backend": fw_backend,
+            "auto_rules": _fw.get("auto_rules") or [],
+            "available": bool(fw_backend),
+        },
     }
     # ---- IPv6 / QUIC 源地址诊断 (只读; 绝不改路由) ----
     # 背景: 机器上有多个全局 IPv6 时, hysteria 监听 [::]/:: 只决定"收"; 回包的源地址由内核按路由挑。
@@ -1342,9 +1418,11 @@ PY
 #   启用的单元: systemctl is-enabled ufw / nftables (enabled|static|indirect)
 # ★ 一定要识别用户机器上的自定义单元 nftables-ufw-panel.service:
 #   RemainAfterExit=yes → active(exited) 表示规则已加载, 不是"防火墙没开"
-_kctl_cmd_server_firewall() {
-  local etc; etc="$(_kctl_etc_dir)"
-  _kctl_emit "$(python3 - "$etc" <<'PY'
+#
+# ★ 结构化探测是**唯一实现**（_kctl_fw_probe_json）：`server firewall`（只读命令）与
+#   `server nodes`（每节点 firewall{}）都吃同一份判定 —— 两处各抄一遍后端识别必然漂移。
+_kctl_fw_probe_json() {  # $1=etc → 打印 JSON
+  python3 - "$1" <<'PY'
 import json, os, re, subprocess, sys
 
 etc = sys.argv[1]
@@ -1477,6 +1555,48 @@ def covered(port, proto):
     return None
 
 
+# ---- pcc-auto 标记规则: `kctl server firewall allow` 自己加的, `deny` 只删这些 ----
+#   标记写死成 pcc-auto-<port> 两个后端都认: ufw 的规则注释 / iptables 的 -m comment /
+#   nft 独立表 inet pcc_auto 里的 rule comment。deny 只按这个标记删 → 不碰用户手加的规则。
+#   ★ 用户机器上还有别的自动化写下的注释 (实测有 catSafety-auto), 那些**不是我们的**, 不能删。
+nft_pcc_auto = run(["nft", "list", "table", "inet", "pcc_auto"])
+pcc_auto_table_present = bool(nft_pcc_auto.strip()) and "No such file" not in nft_pcc_auto \
+    and "not found" not in nft_pcc_auto.lower()
+auto_rules = []
+for line in ufw_status.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    # `443/tcp (v6)   ALLOW IN   Anywhere (v6)  # ...`：ufw 的一条规则在 status 里是 v4+v6 两行，
+    # 两行都列出来（auto_rules 是"我们的规则清单"，少一行会让人以为 v6 没放行）
+    m = re.match(r"^\s*(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+    if not m:
+        continue
+    spec = m.group(1)
+    p_port, p_proto = spec, ""
+    if "/" in spec:
+        p_port, p_proto = spec.split("/", 1)
+    auto_rules.append({"backend": "ufw", "action": m.group(2),
+                       "port": int(p_port) if re.match(r"^\d+$", p_port) else 0,
+                       "proto": p_proto or "both", "v6": "(v6)" in line,
+                       "raw": line.strip()})
+for line in iptables_S.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    m = re.search(r"--dport\s+(\d+)", line)
+    proto = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+    auto_rules.append({"backend": "iptables", "action": "ACCEPT" if "ACCEPT" in line else "OTHER",
+                       "port": int(m.group(1)) if m else 0, "proto": proto, "raw": line.strip()})
+for line in nft_pcc_auto.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    m = re.search(r"(?:udp|tcp)?\s*dport\s+(\d+)", line)
+    proto = "tcp" if re.search(r"\btcp\b", line) else ("udp" if re.search(r"\budp\b", line) else "any")
+    auto_rules.append({"backend": "nftables", "action": "accept" if "accept" in line else "other",
+                       "port": int(m.group(1)) if m else 0, "proto": proto, "raw": line.strip()})
+
+def auto_for(start, end):
+    return [r for r in auto_rules if r["port"] and start <= r["port"] <= end]
+
 # ---- 每个节点的端口/区间放行情况 ----
 nodes = []
 for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
@@ -1505,6 +1625,8 @@ for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
         "first_port_open": bool(first),
         "hop_range_open": bool(full) if end != start else bool(first),
         "missing_sample": missing,
+        # 这个节点区间内由 pcc-auto 标记的规则（kctl 自己加的，可被 deny 回收）
+        "auto_rules": auto_for(start, end),
     })
 
 notes = []
@@ -1539,12 +1661,559 @@ print(json.dumps({
     "ports_open": opened[:80],
     "ports_open_count": len(opened),
     "nodes": nodes,
+    # pcc-auto 标记的规则（allow 自己加的、deny 只删这些）+ 独立表是否已存在
+    "auto_rules": auto_rules,
+    "auto_rules_count": len(auto_rules),
+    "pcc_auto_table_present": pcc_auto_table_present,
+    "marker_prefix": "pcc-auto-",
     "hop_range_open": all(n["hop_range_open"] for n in nodes if n["hop"]) if any(n["hop"] for n in nodes) else None,
     "notes": notes,
     "scope": "只读: 不写 ufw/nft/iptables 规则, 不改任何配置",
 }, ensure_ascii=False))
 PY
-)" "ok"
+}
+
+_kctl_cmd_server_firewall() {
+  local etc; etc="$(_kctl_etc_dir)"
+  _kctl_emit "$(_kctl_fw_probe_json "$etc")" "ok"
+}
+
+# ------------------------------------------------------------------ firewall allow / deny (写)
+# 用户原话: "你做的这个启动放行我很喜欢, 但是它没有自动去开放端口。有什么好的方法吗?"
+# 所以这一节补的是**唯一会因为我们的命令行而改主机防火墙**的地方。安全约束写死：
+#   * 先探测后端（复用 _kctl_fw_probe_json，唯一判定），不猜；
+#   * ufw 生效 → `ufw allow <port>/<proto> comment 'pcc-auto-<port>'`（幂等：已有则 skipped）；
+#   * nftables 生效 → 只建/改**独立表 inet pcc_auto**，绝不碰别人的表/链；
+#   * iptables 生效 → `-I INPUT -p <proto> --dport <port> -m comment --comment pcc-auto-<port>`；
+#   * multiple → 在**每个生效后端**上各做一次，逐后端报告 applied/skipped/failed；
+#   * none → NO_FIREWALL（exit 7）：没主机防火墙，本来就不拦，不假装改了；
+#   * 只放行**单个端口**：区间语法（39871-39880 / 39871:39880）→ exit 2 + "只传首端口即可"
+#     （实测结论：跳跃区间在宿主侧只需首端口，内核 PREROUTING 就 REDIRECT；云安全组要整段）；
+#   * allow 之后**必须复查**（ufw status / nft list / iptables -S），复查不到 = NOT_VERIFIED；
+#   * deny 只删带 `pcc-auto-` 标记的规则 —— 用户手加的规则一条都不动
+#     （用户机器上还有 `catSafety-auto` 等别的自动化写的注释，那些也不是我们的）。
+# 退出码: 0 OK / 2 参数(含区间) / 5 部分成功或复查未通过 / 6 非 root / 7 没后端 / 1 全失败
+# 改防火墙前**先落一份规则集快照**（只读导出，不改任何东西）：
+#   ${PCC_FW_BACKUP_DIR:-/tmp/pcc-fw-backup}/<UTC>-<action><port>/
+#     nft.ruleset / ufw.status / iptables.save / meta.json(含恢复提示)
+# deny 也备份：撤销同样是一次改动，撤错了要能回到撤之前。
+_kctl_fw_backup_ruleset() {  # $1=port $2=action → 打印备份目录（失败打印空）
+  local port="$1" action="$2" base dir ts
+  base="${PCC_FW_BACKUP_DIR:-/tmp/pcc-fw-backup}"
+  ts="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo 0)"
+  dir="$base/$ts-${action}${port}"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  { nft list ruleset 2>/dev/null || true; } > "$dir/nft.ruleset" 2>/dev/null || true
+  { ufw status numbered 2>/dev/null || true; } > "$dir/ufw.status" 2>/dev/null || true
+  { iptables-save 2>/dev/null || true; } > "$dir/iptables.save" 2>/dev/null || true
+  printf '{\n  "action": "%s",\n  "port": %s,\n  "at": "%s",\n  "restore_hint": "ufw: ufw --force delete <编号> 或 ufw delete allow %s/udp; nft: nft -f %s/nft.ruleset 会**整份覆盖**规则集，只在你确认要回到快照时用; iptables: iptables-restore < %s/iptables.save"\n}\n' \
+    "$action" "$port" "$ts" "$port" "$dir" "$dir" > "$dir/meta.json" 2>/dev/null || true
+  printf '%s' "$dir"
+  return 0
+}
+
+_kctl_cmd_server_firewall_op() {  # $1=allow|deny，其余为参数
+  local action="$1"; shift || true
+  local port="" proto="udp" comment=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --proto)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      --comment) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--comment 缺少取值" "null" 2; return 2; }; comment="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server firewall $action 只认 --port/--proto/--comment)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$port" ]] || { _json_fail INVALID_ARGUMENT "缺少 --port P（只放行单个端口；端口跳跃只传首端口）" "null" 2; return 2; }
+  if [[ "$port" =~ ^[0-9]+[:\-][0-9]+$ ]]; then
+    _json_fail INVALID_ARGUMENT \
+      "只接受单个端口，收到区间 '$port'：宿主侧只需放行跳跃区间的**首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口），传首端口即可。云安全组要整段，但它在主机之外，PCC/kctl 改不到，只能去云控制台放行" \
+      "null" 2
+    return 2
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口非法: '$port'（1-65535 的整数）" "null" 2; return 2; }
+  port=$((10#$port))
+  (( port >= 1 && port <= 65535 )) || { _json_fail INVALID_ARGUMENT "端口越界: $port（1-65535）" "null" 2; return 2; }
+  case "$proto" in
+    udp|tcp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 只允许 udp|tcp|both（当前 '$proto'）" "null" 2; return 2 ;;
+  esac
+  if [[ -n "$comment" ]]; then
+    if [[ "$comment" == *$'\n'* || "$comment" == *$'\r'* ]]; then
+      _json_fail INVALID_ARGUMENT "--comment 里不能有换行" "null" 2; return 2
+    fi
+    case "$comment" in
+      *[\"\'\#\;\{\}]*)
+        _json_fail INVALID_ARGUMENT "--comment 里不能有引号 / # / ; / {} （会被 ufw/nft/iptables 当语法）: '$comment'" "null" 2
+        return 2 ;;
+    esac
+    (( ${#comment} <= 120 )) || { _json_fail INVALID_ARGUMENT "--comment 太长（≤120 字符）" "null" 2; return 2; }
+  fi
+
+  # ★ 先判权限再探测：非 root 时 `ufw status` / `nft list` 读不全，会误报成"没有防火墙"，
+  #   那就会把"要 root"说成"没后端"。所以 6 排在 7 前面。
+  if [[ "$(id -u)" != "0" ]]; then
+    _json_fail PERMISSION "改防火墙要 root（ufw / nft / iptables 都要）" \
+      "$(printf '{"port":%d,"proto":"%s","action":"%s"}' "$port" "$proto" "$action")" 6
+    return 6
+  fi
+  local etc probe backend
+  etc="$(_kctl_etc_dir)"
+  probe="$(_kctl_fw_probe_json "$etc")"
+  # 改防火墙前先落一份规则集快照（见 _kctl_fw_backup_ruleset）；失败也继续，但会写进 notes
+  local fw_backup=""
+  fw_backup="$(_kctl_fw_backup_ruleset "$port" "$action" 2>/dev/null || true)"
+  backend="$(printf '%s' "$probe" | python3 -c 'import json,sys
+try:
+    print((json.load(sys.stdin) or {}).get("backend") or "none")
+except Exception:
+    print("none")' 2>/dev/null || true)"
+  [[ -n "$backend" ]] || backend="none"
+  if [[ "$backend" == "none" ]]; then
+    _json_fail NO_FIREWALL \
+      "没检测到生效的防火墙后端（ufw / nftables / iptables 都没有在跑）：本机可能本来就不拦端口，或者拦截发生在云安全组 / NAT 网关那一层 —— 那一层 PCC 改不到，只能去云控制台放行" \
+      "$(printf '{"backend":"none","port":%d,"proto":"%s","action":"%s"}' "$port" "$proto" "$action")" 7
+    return 7
+  fi
+  local out
+  out="$(python3 - "$probe" "$action" "$port" "$proto" "$comment" "$fw_backup" <<'PY'
+import json, re, shlex, subprocess, sys
+
+probe = json.loads(sys.argv[1] or "{}")
+action = sys.argv[2]
+port = int(sys.argv[3])
+proto_arg = sys.argv[4]
+user_comment = sys.argv[5] if len(sys.argv) > 5 else ""
+backup_dir = sys.argv[6] if len(sys.argv) > 6 else ""
+marker = "pcc-auto-%d" % port
+# 标记永远在最前面：deny 靠它认领规则；用户给的 --comment 只作为人类可读的尾巴
+comment = marker + ((" " + user_comment) if user_comment else "")
+protos = ["udp", "tcp"] if proto_arg == "both" else [proto_arg]
+backend = (probe.get("backend") or "none")
+backends = [b for b in (probe.get("backends_active") or []) if b in ("ufw", "nftables", "iptables")]
+# ★ ufw 生效时不再往 iptables 里插：ufw 的规则本来就落在 iptables 上，
+#   两套都写 = 撤的时候容易只撤一半，而且 ufw reload 会把直接插入的理解成"外来的"
+if "ufw" in backends and "iptables" in backends:
+    backends = [b for b in backends if b != "iptables"]
+if not backends:
+    backends = [backend] if backend in ("ufw", "nftables", "iptables") else []
+
+
+def run(cmd, timeout=25):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except Exception as e:                     # noqa: BLE001 - 命令缺失/超时都算这一后端的失败
+        return 1, "", "%s: %s" % (type(e).__name__, e)
+
+
+def nft_write(script):
+    try:
+        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True,
+                           text=True, timeout=25)
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except Exception as e:                     # noqa: BLE001
+        return 1, "", "%s: %s" % (type(e).__name__, e)
+
+
+# ------------------------------------------------------------------ ufw
+# 行格式: `443/tcp                    ALLOW IN    Anywhere                   # catSafety-web`
+#         `443/tcp (v6)               ALLOW IN    Anywhere (v6)              # catSafety-web`
+#         `[ 1] 80/tcp                ALLOW IN    Anywhere                   # catSafety-web`
+UFW_ROW = re.compile(r"^\s*(?:\[\s*(\d+)\]\s+)?(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b(.*)$")
+
+
+def ufw_status():
+    return run(["ufw", "status"])[1]
+
+
+def ufw_numbered():
+    return run(["ufw", "status", "numbered"])[1]
+
+
+def ufw_matches(proto):
+    """→ (ours: 带 pcc-auto 标记的规则行, others: 用户自己放行的规则行)"""
+    ours, others = [], []
+    for line in ufw_status().splitlines():
+        m = UFW_ROW.match(line)
+        if not m:
+            continue
+        spec, act = m.group(2), m.group(3)
+        if act != "ALLOW":
+            continue
+        p, pr = (spec.split("/", 1) + [""])[:2] if "/" in spec else (spec, "")
+        if not re.match(r"^\d+$", p) or int(p) != port:
+            continue
+        if pr and pr not in (proto, "any"):
+            continue
+        (ours if marker in line else others).append(line.strip())
+    return ours, others
+
+
+# ------------------------------------------------------------------ nftables（独立表 inet pcc_auto）
+NFT_TABLE = "inet pcc_auto"
+NFT_CHAIN = "input"
+
+
+def nft_show(handles=True):
+    cmd = ["nft"] + (["-a"] if handles else []) + ["list", "table", "inet", "pcc_auto"]
+    return run(cmd)
+
+
+def nft_live():
+    """独立表里现有的规则（只解析我们那张表，绝不 list ruleset 再按文本删别人的东西）"""
+    rc, out, err = nft_show(True)
+    if rc != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        if "dport" not in line:
+            continue
+        m = re.search(r"dport\s+(\d+)(?:\s*-\s*(\d+))?", line)
+        if not m:
+            continue
+        h = re.search(r"#\s*handle\s+(\d+)", line)
+        rows.append({"raw": line.strip(), "port": int(m.group(1)),
+                     "end": int(m.group(2) or m.group(1)),
+                     "proto": ("tcp" if re.search(r"\btcp\b", line) else
+                               ("udp" if re.search(r"\budp\b", line) else "any")),
+                     "marker": marker in line,
+                     "handle": int(h.group(1)) if h else 0})
+    return rows
+
+
+def nft_shadow():
+    """nft 的 accept **不是终态**：别的表里若有 policy drop / drop 规则，独立表里的 accept 救不了。
+    这里只做取证（读 ruleset），不做任何修改；读不到就返回 None（不冒充结论）。"""
+    rc, out, err = run(["nft", "list", "ruleset"], timeout=25)
+    if rc != 0:
+        return None
+    hard = [ln.strip() for ln in out.splitlines()
+            if re.search(r"dport\s+%d\b" % port, ln) and re.search(r"\b(drop|reject)\b", ln)]
+    return {"policy_drop_present": bool(re.search(r"policy\s+drop", out)),
+            "dport_drop_rules": hard[:5]}
+
+
+# ------------------------------------------------------------------ iptables
+def ipt_list():
+    return run(["iptables", "-S", "INPUT"])[1]
+
+
+def ipt_matches(proto):
+    ours, others = [], []
+    for line in ipt_list().splitlines():
+        if not line.startswith("-A INPUT"):
+            continue
+        m = re.search(r"--dport\s+(\d+)", line)
+        if not m or int(m.group(1)) != port:
+            continue
+        lp = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+        if lp not in (proto, "any"):
+            continue
+        (ours if marker in line else others).append(line.strip())
+    return ours, others
+
+
+# ------------------------------------------------------------------ allow
+def allow(backend_name, proto):
+    if backend_name == "ufw":
+        ours, others = ufw_matches(proto)
+        if ours:
+            return {"backend": "ufw", "proto": proto, "rule": ours[0],
+                    "changed": False, "skipped": "already_present"}
+        if others:
+            return {"backend": "ufw", "proto": proto, "rule": others[0],
+                    "changed": False, "skipped": "already_allowed_by_others"}
+        spec = "%d/%s" % (port, proto)
+        rc, out, err = run(["ufw", "allow", spec, "comment", comment])
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "ufw allow 返回 %d" % rc)
+        return {"backend": "ufw", "proto": proto,
+                "rule": "ufw allow %s comment '%s'" % (spec, comment), "changed": True}
+
+    if backend_name == "nftables":
+        rc, out, _ = nft_show(False)
+        table_present = rc == 0
+        script = ""
+        if not table_present:
+            script += "add table inet pcc_auto\n"
+        if not table_present or "chain input" not in out:
+            script += ("add chain inet pcc_auto input { type filter hook input priority 10 ; "
+                       "policy accept ; }\n")
+        if script:
+            rc, out, err = nft_write(script)
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "nft 建表/建链返回 %d" % rc)
+        same = [r for r in nft_live() if r["port"] == port and r["proto"] in (proto, "any")]
+        ours = [r for r in same if r["marker"]]
+        if ours:
+            return {"backend": "nftables", "proto": proto, "rule": ours[0]["raw"],
+                    "changed": False, "skipped": "already_present"}
+        if same:
+            return {"backend": "nftables", "proto": proto, "rule": same[0]["raw"],
+                    "changed": False, "skipped": "already_present_in_pcc_auto"}
+        rc, out, err = nft_write('add rule inet pcc_auto input %s dport %d accept comment "%s"\n'
+                                 % (proto, port, comment))
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "nft add rule 返回 %d" % rc)
+        return {"backend": "nftables", "proto": proto,
+                "rule": 'nft add rule inet pcc_auto input %s dport %d accept comment "%s"'
+                        % (proto, port, comment), "changed": True}
+
+    if backend_name == "iptables":
+        ours, others = ipt_matches(proto)
+        if ours:
+            return {"backend": "iptables", "proto": proto, "rule": ours[0],
+                    "changed": False, "skipped": "already_present"}
+        if others:
+            return {"backend": "iptables", "proto": proto, "rule": others[0],
+                    "changed": False, "skipped": "already_allowed_by_others"}
+        cmd = ["iptables", "-I", "INPUT", "1", "-p", proto, "--dport", str(port),
+               "-m", "comment", "--comment", comment, "-j", "ACCEPT"]
+        rc, out, err = run(cmd)
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "iptables -I 返回 %d" % rc)
+        return {"backend": "iptables", "proto": proto, "rule": " ".join(cmd), "changed": True}
+
+    raise RuntimeError("未知后端: %s" % backend_name)
+
+
+# ------------------------------------------------------------------ deny（只删带标记的）
+def deny(backend_name, proto):
+    if backend_name == "ufw":
+        ours, _ = ufw_matches(proto)
+        if not ours:
+            return {"backend": "ufw", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        # 按编号删（从大到小，删一条后面编号会挪）：只删带 pcc-auto 标记的那几行
+        victims = []
+        for line in ufw_numbered().splitlines():
+            m = re.match(r"^\s*\[\s*(\d+)\]\s+(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+            if not m or m.group(3) != "ALLOW" or marker not in line:
+                continue
+            spec = m.group(2)
+            p, pr = (spec.split("/", 1) + [""])[:2] if "/" in spec else (spec, "")
+            if not re.match(r"^\d+$", p) or int(p) != port:
+                continue
+            if pr and pr not in (proto, "any"):
+                continue
+            victims.append((int(m.group(1)), line.strip()))
+        if not victims:
+            return {"backend": "ufw", "proto": proto, "rule": ours[0], "changed": False,
+                    "skipped": "not_present"}
+        for idx, _raw in sorted(victims, reverse=True):
+            rc, out, err = run(["ufw", "--force", "delete", str(idx)])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "ufw delete %d 返回 %d" % (idx, rc))
+        return {"backend": "ufw", "proto": proto,
+                "rule": "ufw --force delete %s (规则: %s)"
+                        % (",".join(str(i) for i, _ in sorted(victims, reverse=True)), ours[0]),
+                "changed": True}
+
+    if backend_name == "nftables":
+        targets = [r for r in nft_live()
+                   if r["port"] == port and r["proto"] in (proto, "any") and r["marker"]]
+        if not targets:
+            return {"backend": "nftables", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        handles = []
+        for r in targets:
+            if not r["handle"]:
+                continue
+            rc, out, err = nft_write("delete rule inet pcc_auto input handle %d\n" % r["handle"])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "nft delete rule 返回 %d" % rc)
+            handles.append(r["handle"])
+        # 我们自己的表空了就整表删掉（这张表是 kctl 建的，不留给谁）
+        if not nft_live():
+            nft_write("delete table inet pcc_auto\n")
+        return {"backend": "nftables", "proto": proto,
+                "rule": "nft delete rule inet pcc_auto input handle %s"
+                        % ",".join(str(h) for h in handles),
+                "changed": True}
+
+    if backend_name == "iptables":
+        ours, _ = ipt_matches(proto)
+        if not ours:
+            return {"backend": "iptables", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        removed = []
+        for raw in ours:
+            toks = shlex.split(raw)             # -S 会给带空格的 comment 加引号，别用 split()
+            if toks[:2] != ["-A", "INPUT"]:
+                continue
+            rc, out, err = run(["iptables", "-D", "INPUT"] + toks[2:])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "iptables -D 返回 %d" % rc)
+            removed.append(raw)
+        return {"backend": "iptables", "proto": proto,
+                "rule": "iptables -D INPUT ... (规则: %s)" % (removed[0] if removed else ""),
+                "changed": bool(removed)}
+
+    raise RuntimeError("未知后端: %s" % backend_name)
+
+
+# ------------------------------------------------------------------ 复查（命令返回码不算数）
+def verify(backend_name, proto):
+    """→ {"present": 该端口此刻是否被 ACCEPT 规则放行(任何人的规则都算),
+          "owned": 其中是否有 pcc-auto 标记的规则}"""
+    if backend_name == "ufw":
+        ours, others = ufw_matches(proto)
+        return {"present": bool(ours or others), "owned": bool(ours)}
+    if backend_name == "iptables":
+        ours, others = ipt_matches(proto)
+        return {"present": bool(ours or others), "owned": bool(ours)}
+    if backend_name == "nftables":
+        rows = [r for r in nft_live() if r["port"] == port and r["proto"] in (proto, "any")]
+        ours = [r for r in rows if r["marker"]]
+        return {"present": bool(rows), "owned": bool(ours)}
+    return {"present": False, "owned": False}
+
+
+# ------------------------------------------------------------------ 执行
+applied, skipped, failed = [], [], []
+for b in backends:
+    for p in protos:
+        try:
+            item = allow(b, p) if action == "allow" else deny(b, p)
+        except Exception as e:                 # noqa: BLE001 - 单后端失败不影响别的后端
+            failed.append({"backend": b, "proto": p, "error": str(e)})
+            continue
+        if item.get("skipped"):
+            skipped.append(item)
+        else:
+            applied.append(item)
+
+ver = {"by_backend": {}}
+for b in backends:
+    ver["by_backend"][b] = {p: verify(b, p) for p in protos}
+
+owned = any(v["owned"] for b in ver["by_backend"].values() for v in b.values())
+present = any(v["present"] for b in ver["by_backend"].values() for v in b.values())
+shadow = None
+nft_blocked = False
+if "nftables" in backends:
+    shadow = nft_shadow()
+    nft_blocked = bool(shadow and (shadow["policy_drop_present"] or shadow["dport_drop_rules"]))
+    ver["nft_note"] = ("nft 的 accept 不是终态：独立表 inet pcc_auto 里的 accept 不能覆盖别的表里的 "
+                       "policy drop / drop 规则（nftables 语义如此），所以这一条只算『显式记录』")
+    ver["nft_shadow"] = shadow
+    ver["nft_blocked"] = nft_blocked
+
+# 每个后端现在是否**真的**放行着这个端口（nft 独立表被别的表 drop 盖住时不算）
+effective = {}
+for b, pv in ver["by_backend"].items():
+    hit = any(v["present"] for v in pv.values())
+    effective[b] = hit and not (b == "nftables" and nft_blocked)
+
+# allow: port_open = 有生效的放行规则（你手加的也算 —— 目标达成）；deny: port_open = 我们的规则还在
+ver["port_open"] = bool(any(effective.values())) if action == "allow" else bool(owned)
+ver["owned"] = bool(owned)
+ver["effective_backends"] = [b for b, hit in effective.items() if hit]
+ver["still_allowed_by_others"] = bool(present and not owned)
+
+notes = []
+notes.append("云安全组 / NAT 网关在主机之外：这次只改了**本机**防火墙，云控制台那层必须你自己放行"
+             "（端口跳跃要放行整段 UDP，宿主侧只需首端口）")
+notes.append("标记 pcc-auto-%d 是回收凭据：`server firewall deny --port %d` 只删带这个标记的规则，"
+             "不会动你手加的规则" % (port, port))
+if "ufw" in backends and "iptables" in backends:
+    notes.append("ufw 生效时没有额外写 iptables：ufw 的规则本身就落在 iptables 上，写两套会撤不干净")
+if "iptables" in backends:
+    notes.append("iptables 规则**不持久化**：重启后需要重新放行（或用 iptables-persistent 自己存一份）")
+if "nftables" in backends:
+    notes.append("nftables 规则写在独立表 inet pcc_auto（不改别人的表/链），但该表不会自动持久化；"
+                 "另外它覆盖不了别的表里的 drop")
+if shadow and (shadow["policy_drop_present"] or shadow["dport_drop_rules"]):
+    notes.append("检测到别的表里有 policy drop / drop 规则：独立表里的 accept 打不开端口，"
+                 "真正生效的是 ufw/iptables 那一侧；要纯 nft 生效只能在你自己那张 filter 表里放行")
+if backup_dir:
+    notes.append("改之前的规则集快照：%s（nft.ruleset / ufw.status / iptables.save，恢复提示在 meta.json）"
+                 % backup_dir)
+else:
+    notes.append("规则集快照没写成（/tmp 不可写?）：这次改动没有留底，撤销请按 rollback_hint 手工做")
+if action == "allow" and any(s.get("skipped") == "already_allowed_by_others" for s in skipped):
+    notes.append("这个端口本来就被你手加的规则放行了：没有重复添加，也没有加 pcc-auto 标记 —— "
+                 "deny 不会删除它")
+
+ok = not failed and (ver["port_open"] if action == "allow" else not ver["port_open"])
+if not failed and not ok:
+    code, rc = "NOT_VERIFIED", 5
+    if action == "allow" and nft_blocked and ver["by_backend"].get("nftables"):
+        msg = ("规则写进了独立表 inet pcc_auto，但别的表里有 policy drop / drop 规则 —— "
+               "nftables 的 accept 不是终态，独立表的 accept 打不开端口；"
+               "只能在你自己那张 filter 表里放行，或改用 ufw/iptables")
+    else:
+        msg = ("规则写进去了但复查没看到：%s" % ("该端口仍没有 ACCEPT 规则" if action == "allow"
+                                              else "pcc-auto 规则仍然存在"))
+elif failed and applied:
+    code, rc = "PARTIAL_APPLY", 5
+    msg = ("部分后端成功：%s 成功；%s 失败（见 failed）"
+           % ("/".join(sorted({a["backend"] for a in applied})) or "无",
+              "/".join(sorted({f["backend"] for f in failed}))))
+elif failed and not applied:
+    code, rc = "APPLY_FAILED", 1
+    msg = "失败：%s（内核原文见 failed）" % "/".join(sorted({f["backend"] for f in failed}))
+else:
+    code, rc = "OK", 0
+    if action == "allow":
+        parts = ["%s %s" % (b, "已放行并复查到规则" if any(v["owned"] for v in pv.values())
+                            else ("本来就已放行（你手加的规则）" if b not in ver["effective_backends"]
+                                  else "本来就已放行")) for b, pv in ver["by_backend"].items()]
+        msg = "端口 %d/%s：%s" % (port, proto_arg, "；".join(parts))
+        if nft_blocked and "nftables" in ver["by_backend"]:
+            msg += "（注意：nft 独立表那条只算记录，别的表里有 drop，真正生效的是 %s）" % (
+                "/".join(ver["effective_backends"]) or "无")
+        if any(s.get("skipped") == "already_present" for s in skipped):
+            msg += "（幂等：重复放行没有新增规则）"
+    else:
+        msg = "端口 %d/%s：pcc-auto 规则已撤销并复查不到（用户手加的规则未动）" % (port, proto_arg)
+
+data = {
+    "action": action,
+    "port": port,
+    "proto": proto_arg,
+    "protos": protos,
+    "comment": comment,
+    "marker": marker,
+    "backend": backend,
+    "backends_active": backends,
+    "applied": applied,
+    "skipped": skipped,
+    "failed": failed,
+    "verified": ver,
+    "changed": bool([a for a in applied if a.get("changed")]),
+    "backup": backup_dir,
+    "rollback_hint": ("kctl.sh server firewall deny --port %d --proto %s"
+                      % (port, proto_arg) if action == "allow"
+                      else "kctl.sh server firewall allow --port %d --proto %s" % (port, proto_arg)),
+    "notes": notes,
+    "scope": ("只改本机防火墙：ufw 规则带 pcc-auto-<port> 注释 / nft 只动独立表 inet pcc_auto / "
+              "iptables 只插带 comment 的 ACCEPT；不改任何别人的表、链、规则，不改 /etc/hysteria"),
+    "cloud_security_group": True,
+}
+# 4 行协议（与 server ports free 同一套收口）: rc / code / message / data(纯 JSON)
+print(rc)
+print(code)
+print(msg)
+print(json.dumps(data, ensure_ascii=False))
+PY
+)"
+
+  local prc code msg data
+  prc=$(printf '%s\n' "$out" | sed -n '1p')
+  code=$(printf '%s\n' "$out" | sed -n '2p')
+  msg=$(printf '%s\n' "$out" | sed -n '3p')
+  data=$(printf '%s\n' "$out" | sed -n '4p')
+  if ! [[ "$prc" =~ ^[0-9]+$ ]]; then
+    _json_fail INTERNAL "防火墙 ${action} 没有产出可用结果（python3 未安装?）: ${out:-无输出}" "null" 1
+    return 1
+  fi
+  if [[ "$prc" == "0" ]]; then
+    _kctl_emit "$data" "${msg:-ok}"
+    return 0
+  fi
+  _json_fail "${code:-INTERNAL}" "${msg:-防火墙操作失败}" "${data:-null}" "$prc"
+  return "$prc"
 }
 
 # ------------------------------------------------------------------ relay probe (只读)
@@ -2653,7 +3322,14 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server ports {free}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server ports $op (仅 free 只读)" "null" 2 ;;
       esac ;;
-    firewall) _kctl_cmd_server_firewall ;;
+    firewall)  # 无子命令 = 只读探测; allow|deny = 唯一会改主机防火墙的两个写命令
+      local fwop="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$fwop" in
+        allow) _kctl_cmd_server_firewall_op allow "$@" ;;
+        deny)  _kctl_cmd_server_firewall_op deny "$@" ;;
+        "")    _kctl_cmd_server_firewall ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server firewall $fwop (只读探测 / allow --port P / deny --port P)" "null" 2 ;;
+      esac ;;
     node)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -2705,7 +3381,7 @@ _kctl_server() {
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
     "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall|ports free|node|config|relay|shunt)" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall[ allow|deny]|ports free|node|config|relay|shunt)" "null" 2 ;;
   esac
 }
 
@@ -2770,6 +3446,7 @@ main() {
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
       echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay probe|shunt ...} ..." >&2
+      echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
       echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2
       echo "      kctl.sh server relay probe --host H --port P [--proto tcp|udp]   # 本机测目标可达性" >&2
       echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
