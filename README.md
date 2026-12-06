@@ -51,12 +51,22 @@ bash kctl.sh server certs --json
 # 认 ufw、nftables、iptables 三套；也认自定义单元 nftables-ufw-panel.service（RemainAfterExit → active(exited) 算已加载）
 bash kctl.sh server firewall --json
 
+# 连续空闲端口探测（只读；非 root 可跑；给 PCC「填个数自动挑区间 / 自动挑一个端口」用）
+# 复用面板 pick_free_hop_range（唯一实现），kctl 不另写探测逻辑；找的是"连续 N 个都空闲"
+# 默认 --min 10000（用户要的五位数以上）--max 65000 --proto both（同端口号的 TCP 占用也算冲突）
+bash kctl.sh server ports free --count 10 [--min 10000] [--max 65000] [--proto udp|tcp|both] --json
+# {"data":{"range":"10001-10010","start":10001,"end":10010,"count":10,"scanned_ms":19,
+#   "skipped":[{"start":10000,"range":"10000-10009","blocked":[{"port":10000,"why":"..."}]}],
+#   "methods":["ss -lun/-ltn","TCP+UDP bind (0.0.0.0 & [::])","/etc/hysteria/*.yaml listen 区间"]}}
+# 找不到连续窗口 → CONFLICT/exit 5 + 建议（提高 --min / 减小 --count / 换 --min --max）
+
 # 新增节点（写入 /etc/hysteria/<name>.yaml；复用面板 create_server_config，创建后不启停服务）
 bash kctl.sh server node create --name n1 --port 24443 --domain bing.com \
      [--obfs <密码>] [--bandwidth 100mbps:200mbps]
 # 端口跳跃 / ECH / 拥塞控制 / 监听地址（全部有校验，非法 exit 2 且不写文件）
 bash kctl.sh server node create --name n2 --hop 30000-31000 --domain bing.com
-# ⭐ 只填个数：在 --hop-base(默认 30000-31000) 里只读探测，找连续 N 个全空闲端口（TCP+UDP 双栈 bind）
+# ⭐ 只填个数：在 --hop-base(默认 10000-65000，即默认在 10000 以上/五位数找) 里只读探测，
+#    找连续 N 个全空闲端口（v4/v6 双栈、TCP+UDP 都要能 bind）
 #    返回 data.hop_pick{range,skipped,scanned_ms}；找不到 → CONFLICT/exit 5 并给建议；与 --hop 互斥
 bash kctl.sh server node create --name n2b --hop-count 10 --domain bing.com [--hop-base 30000-31000]
 bash kctl.sh server node create --name n3 --port 24445 --domain bing.com --ech-mode own --ech-domain cloudflare.com

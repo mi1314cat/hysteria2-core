@@ -27,17 +27,24 @@
 #   kctl.sh service status [--json]
 #   kctl.sh service start|stop|restart          -> UNSUPPORTED
 #   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale,
-#                                                  ech{...config_list...}, ipv6{quic_risk...})
+#                                                  ech{...config_list...}, hop{...}, ipv6{quic_risk...})
 #   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
 #   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes)
+#   kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp|tcp|both] [--json]
+#                                               -> 只读探测连续 N 个空闲端口 (供 PCC "填个数自动挑")；
+#                                                  复用面板 pick_free_hop_range (唯一实现)；
+#                                                  data{range,start,end,count,scanned_ms,skipped[],methods[]};
+#                                                  找不到 → CONFLICT/exit 5 + 建议(换 min/减小 count)；
+#                                                  非 root 可跑 (只 bind 探测, 不常驻、不写文件)
 #   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down]
 #                               [--hop 起-止 | --hop-count N [--hop-base 起-止]] [--listen-host ::|0.0.0.0|IP]
 #                               [--ech on|off | --ech-mode off|own|public] [--ech-domain D] [--ech-public-name P]
 #                               [--congestion bbr|reno] [--bbr-profile standard|aggressive|conservative]
 #                               [--cert-mode copy|link|auto] [--json]
-#     --hop-count N (1-100): 只填个数, 面板自动在 --hop-base(默认 30000-31000)里找连续 N 个空闲端口;
-#                            与 --hop 互斥(exit 2); 找不到 → CONFLICT/exit 5 + 建议(换基准/减小 N);
-#                            给了 --port 时只试"从该端口起连续 N 个", 被占 → exit 5 建议换端口
+#     --hop-count N (1-100): 只填个数, 面板自动在 --hop-base(默认 10000-65000, 即"五位数以上")里
+#                            找连续 N 个空闲端口; 与 --hop 互斥(exit 2); 找不到 → CONFLICT/exit 5
+#                            + 建议(换基准/减小 N); 给了 --port 时只试"从该端口起连续 N 个",
+#                            被占 → exit 5 建议换端口
 #     --ech-mode public: 需 --ech-domain, 校验该域名 HTTPS 记录的 ech= 就是本节点 configList;
 #                        域名没发布 ECH → exit 2; 发布的是别人的密钥(如 Cloudflare) → exit 5
 #   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
@@ -194,8 +201,23 @@ cmds = {
                              "cert_stale(副本是否已落后于源证书)、cert_readable_by_service；"
                              "ech{enabled,key_path,config_list,public_name,parse_ok}(configList 直接从 pem 的 "
                              "ECH CONFIGS 块取, 不用翻内核启动日志)；"
+                             "hop{enabled,range,first_port,range_length}(从 listen 的 起-止 解析出端口跳跃)；"
                              "ipv6{addr_v6_effective,kernel_src_v6,src_v6_match,quic_risk,quic_risk_note,fix_hint}"
                              "(多 IPv6 机器上回包源地址与节点地址不一致 → QUIC 握手超时, 只读诊断不改路由)"},
+    "server.ports.free": {
+        "supported": True, "since": 6, "isolated": False, "isolation": iso,
+        "options": ["--count", "--min", "--max", "--proto"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"count": "必填(1-100)", "min": "10000", "max": "65000", "proto": "both"},
+        "note": "只读探测连续 N 个空闲端口, 给 PCC『填个数自动挑区间 / 自动挑一个端口』用。"
+                "复用面板 pick_free_hop_range(唯一实现: ss 口径 + 别的节点 listen 整段 + "
+                "候选端口 TCP/UDP bind), kctl 不另写探测逻辑。"
+                "默认 --min 10000(用户要的五位数以上) --max 65000 --proto both"
+                "(hysteria 走 UDP, 但同端口号的 TCP 监听也算冲突, 所以默认两边都探); "
+                "返回 data{range:'30000-30009',start,end,count,scanned_ms,skipped[],methods[],proto,base}; "
+                "找不到连续窗口 → CONFLICT/exit 5 + 建议(提高 --min / 减小 --count / 换 --min --max); "
+                "count 不在 1-100 或 min/max/proto 非法 → INVALID_ARGUMENT/exit 2; "
+                "只 bind 探测、不常驻、不写文件、不碰防火墙 → 非 root 也能跑"},
     "server.node.create": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name", "--domain", "--cert", "--key", "--port",
@@ -205,14 +227,16 @@ cmds = {
                     "--congestion", "--bbr-profile", "--cert-mode"],
         "defaults": {"cert_mode": "auto", "ech": "off", "ech_mode": "off",
                      "congestion": "未设置(内核默认)", "bbr_profile": "未设置(内核按 standard)",
-                     "hop": "未开启(单端口)", "hop_base": "30000-31000"},
+                     "hop": "未开启(单端口)", "hop_base": "10000-65000"},
         "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务。"
                 "--hop 起始-结束: 1024≤起≤止≤65535 且跨度≤10000, 起点即主监听端口"
                 "(--port 可省略, 给了就必须等于起点); "
                 "--hop-count N (1-100) ⚠与 --hop 互斥(同时给 exit 2): 只填个数, 由面板"
-                "pick_free_hop_range 在 --hop-base(默认 30000-31000)里只读探测(ss + TCP/UDP 双栈 bind)"
+                "pick_free_hop_range 在 --hop-base(默认 10000-65000, 即默认在 10000 以上/五位数找)"
+                "里只读探测(ss + TCP/UDP 双栈 bind)"
                 "找连续 N 个全空闲端口, 起点仍是主监听端口; 给了 --port 就只试『从该端口起连续 N 个』,"
                 "被占 → CONFLICT/exit 5 并给建议; 结果 data.hop_pick 带 range/skipped/scanned_ms; "
+                "只想先看看会选中哪一段(还不建节点)用 server.ports.free; "
                 "--listen-host ::|0.0.0.0|IP: 监听地址(空 = 双栈 \":端口\"; 实测 v2.12.3 接受 listen: \"[::]:32112\"); "
                 "--ech-mode off|own|public: own = hysteria ech 生成自有密钥对(自动登记 configList);"
                 "public = 额外校验 --ech-domain 的 HTTPS 记录里的 ech= 就是本节点这把"
@@ -905,6 +929,19 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
             cert = s.split(":", 1)[1].strip().strip('"').strip("'")
     if not sni:
         sni = cert_domain(cert)
+    # ---- 端口跳跃(hop): listen 形如 ":30000-30009" / "[::]:30000-30009" / "0.0.0.0:30000-30009" ----
+    #   单端口 ":32112" → enabled=false, range_length=1 (first_port 仍给出来, PCC 据此判端口冲突)
+    _lp = re.search(r":(\d+)(?:-(\d+))?$", listen)
+    if _lp:
+        _first = int(_lp.group(1))
+        _last = int(_lp.group(2)) if _lp.group(2) else _first
+        _ranged = bool(_lp.group(2))
+        hop = {"enabled": _ranged,
+               "range": ("%d-%d" % (_first, _last)) if _ranged else "",
+               "first_port": _first,
+               "range_length": (_last - _first + 1) if _ranged else 1}
+    else:
+        hop = {"enabled": False, "range": "", "first_port": 0, "range_length": 0}
     unit = "hysteria-server.service" if name == "default" else "hysteria-server@%s.service" % name
     state = run(["systemctl", "is-active", unit]) or "unknown"
     if state not in ("active", "inactive", "failed", "activating", "deactivating"):
@@ -952,6 +989,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         "name": name,
         "file": path,
         "listen": listen,
+        # 端口跳跃: enabled/range/first_port/range_length (从 listen 的 起-止 解析, 只读)
+        "hop": hop,
         "sni": sni,
         "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
         "state": state,
@@ -1125,6 +1164,116 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
 )" "ok"
+}
+
+# ------------------------------------------------------------------ ports free (只读)
+# 给 PCC「填个数自动挑跳跃区间 / 自动挑一个空闲端口」用的**只读**命令。
+#   * 探测逻辑**不在这里重复实现**：全部交给面板 pick_free_hop_range（唯一实现），
+#     本函数只做参数校验 + 把面板 payload 收成 PCC 约定的 data 形状；
+#   * 不写文件、不常驻 bind、不碰防火墙 → 非 root 也能跑；
+#   * 找不到连续窗口 → CONFLICT/exit 5 并带建议（提高 --min / 减小 --count / 换 --min --max）。
+_kctl_cmd_server_ports_free() {
+  local count="" minp="10000" maxp="65000" proto="both"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --count) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--count 缺少取值" "null" 2; return 2; }; count="$2"; shift 2 ;;
+      --min)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--min 缺少取值" "null" 2; return 2; }; minp="$2"; shift 2 ;;
+      --max)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--max 缺少取值" "null" 2; return 2; }; maxp="$2"; shift 2 ;;
+      --proto) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server ports free 只认 --count/--min/--max/--proto)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$count" ]] || { _json_fail INVALID_ARGUMENT "缺少 --count N (要找几个连续空闲端口, 1-100)" "null" 2; return 2; }
+  [[ "$count" =~ ^[0-9]+$ ]] && (( count >= 1 && count <= 100 )) || {
+    _json_fail INVALID_ARGUMENT "--count 应为 1-100 的整数 (当前 '$count')" "null" 2; return 2; }
+  case "$proto" in
+    udp|tcp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 只允许 udp|tcp|both (当前 '$proto')" "null" 2; return 2 ;;
+  esac
+  for _p in "$minp" "$maxp"; do
+    [[ "$_p" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口必须是整数: '$_p'" "null" 2; return 2; }
+  done
+  (( minp >= 1024 )) || { _json_fail INVALID_ARGUMENT "--min 要 ≥1024 (低于它是系统保留端口): $minp" "null" 2; return 2; }
+  (( maxp <= 65535 )) || { _json_fail INVALID_ARGUMENT "--max 要 ≤65535: $maxp" "null" 2; return 2; }
+  (( minp <= maxp )) || { _json_fail INVALID_ARGUMENT "--min ($minp) 不能大于 --max ($maxp)" "null" 2; return 2; }
+  (( maxp - minp + 1 >= count )) || {
+    _json_fail INVALID_ARGUMENT "区间 $minp-$maxp 只有 $((maxp - minp + 1)) 个端口, 装不下 $count 个: 调小 --count 或放宽 --min/--max" "null" 2
+    return 2; }
+
+  _kctl_require_installed || return $?
+  # 唯一实现: 面板 pick_free_hop_range (ss 口径 + 别的节点 listen 整段 + TCP/UDP bind)
+  _hy2_machine_call __pick_hop_range --count "$count" --base "$minp-$maxp" --proto "$proto"
+  local prc=$?
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  local shaped prc2
+  # 面板 payload 收成 PCC 约定的 data 形状; python 先吐退出码, 再吐 code/message/data。
+  # (用 argv 传 payload: 这里同时用了 heredoc 当程序, stdin 已被占用)
+  shaped=$(python3 - "${_HY2_PAYLOAD:-}" "$proto" "$minp" "$maxp" "$count" <<'PY'
+import json, sys
+raw, proto, minp, maxp, count = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+try:
+    d = json.loads(raw or "null")
+except Exception:
+    d = None
+if not isinstance(d, dict):
+    d = {}
+# 失败时面板把明细放在 payload 里 (message 单独给), 这里合并回来
+if isinstance(d.get("payload"), dict):
+    merged = dict(d["payload"])
+    merged.setdefault("code", d.get("code"))
+    merged.setdefault("message", d.get("message"))
+    d = merged
+ok = bool(d.get("ok")) and str(d.get("code") or "").upper() not in ("CONFLICT", "INVALID_ARGUMENT", "INTERNAL")
+data = {
+    "range": d.get("range") or "",
+    "start": d.get("start"),
+    "end": d.get("end"),
+    "count": d.get("count", count),
+    "scanned_ms": d.get("scanned_ms"),
+    "skipped": d.get("skipped") or [],
+    "skipped_count": d.get("skipped_count", 0),
+    "methods": d.get("methods") or [],
+    "proto": d.get("proto") or proto,
+    "base": d.get("base") or [minp, maxp],
+    "candidates_scanned": d.get("candidates_scanned"),
+    "candidates_truncated": d.get("candidates_truncated"),
+    "probed_ports": d.get("probed_ports"),
+    "other_node_ranges": d.get("other_node_ranges") or [],
+}
+if d.get("suggestion"):
+    data["suggestion"] = d["suggestion"]
+if ok:
+    print(0)
+    print(json.dumps(data, ensure_ascii=False))
+else:
+    code = str(d.get("code") or "CONFLICT")
+    if code not in ("CONFLICT", "INVALID_ARGUMENT"):
+        code = "CONFLICT"
+    print(2 if code == "INVALID_ARGUMENT" else 5)
+    print(code)
+    print(d.get("message") or "在 %d-%d 里找不到连续 %d 个全空闲的端口" % (minp, maxp, count))
+    print(json.dumps(data, ensure_ascii=False))
+PY
+)
+  prc2=$(printf '%s\n' "$shaped" | sed -n '1p')
+  if [[ "$prc2" == "0" ]]; then
+    _kctl_emit "$(printf '%s\n' "$shaped" | sed -n '2p')" "ok"
+    return 0
+  fi
+  local ecode emsg edata
+  ecode=$(printf '%s\n' "$shaped" | sed -n '2p')
+  emsg=$(printf '%s\n' "$shaped" | sed -n '3p')
+  edata=$(printf '%s\n' "$shaped" | sed -n '4p')
+  if ! [[ "$prc2" =~ ^[0-9]+$ ]]; then
+    prc2=5; ecode="CONFLICT"; edata="null"
+    emsg="端口区间探测没有返回可用结果（面板输出无法解析）: ${_HY2_ERRLOG:-无}"
+  fi
+  [[ -n "$ecode" && "$ecode" != "null" ]] || ecode="CONFLICT"
+  [[ -n "$edata" && "$edata" != "null" ]] || edata="null"
+  _json_fail "$ecode" "${emsg:-在 $minp-$maxp 里找不到连续 $count 个全空闲的端口: 提高 --min / 减小 --count / 换 --min --max}" "$edata" "$prc2"
+  return "$prc2"
 }
 
 # ------------------------------------------------------------------ firewall (只读)
@@ -1823,8 +1972,8 @@ _kctl_cmd_node_create() {
     _kctl_require_root || return $?
     _kctl_require_installed || return $?
     # 自动找区间: 只读探测, 唯一实现在面板 pick_free_hop_range (ss + TCP/UDP 双栈 bind)
-    local -a _pargs=(__pick_hop_range --count "$hop_count")
-    [[ -n "$hop_base" ]] && _pargs+=(--base "$hop_base")
+    # 默认基准 = 10000-65000: 与用户「五位数以上」一致, 不再从 30000 起(那是面板交互的旧默认)
+    local -a _pargs=(__pick_hop_range --count "$hop_count" --base "${hop_base:-10000-65000}")
     [[ -n "$port" ]] && _pargs+=(--start "$port")
     _hy2_machine_call "${_pargs[@]}"
     local prc=$?
@@ -2293,6 +2442,13 @@ _kctl_server() {
   case "$sub" in
     nodes)  _kctl_cmd_server_nodes ;;
     certs)  _kctl_cmd_server_certs ;;
+    ports)  # 只读: 连续空闲端口探测 (供 PCC 填个数自动挑)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        free) _kctl_cmd_server_ports_free "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server ports {free}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server ports $op (仅 free 只读)" "null" 2 ;;
+      esac ;;
     firewall) _kctl_cmd_server_firewall ;;
     node)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -2340,8 +2496,8 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall|node|config|relay|shunt)" "null" 2 ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (nodes|certs|firewall|ports free|node|config|relay|shunt)" "null" 2 ;;
   esac
 }
 
@@ -2405,7 +2561,8 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
-      echo "      kctl.sh server {nodes|certs|firewall|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|config validate|relay list|shunt ...} ..." >&2
+      echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2

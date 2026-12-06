@@ -38,9 +38,9 @@
 | # | 能力 | 状态 | 一句话解释 | 代码证据 |
 |---|---|---|---|---|
 | 3.1 | 监听端口 | ✅ 已实现 | 服务端 `listen: ":端口"`（双栈），新装随机挑一个没被占的；`--listen-host` 可改绑 `[::]`/`0.0.0.0`/具体地址 | `hy2-panel-b.sh:195, 1640-1652` |
-| 3.2 | 端口跳跃（port hopping） | ✅ 已实现（**本次新增 `--hop-count N` 自动找空闲区间**） | 一次开 N 个 UDP 端口，客户端在区间里来回跳，抗封锁；不用再自己填起止 | `hy2-panel-b.sh:900-1040(校验/探测), 1193(交互), 1640-1652(listen)` |
+| 3.2 | 端口跳跃（port hopping） | ✅ 已实现（**`--hop-count N` 自动找空闲区间；本次补 `kctl server ports free` 只读探测、默认 base 改 10000 以上、修 v4 占用漏判**） | 一次开 N 个 UDP 端口，客户端在区间里来回跳，抗封锁；不用再自己填起止 | `hy2-panel-b.sh:900-1100(校验/探测), 1245(交互), 1650-1662(listen)` + `kctl.sh server ports free` |
 | 3.3 | `obfs` / salamander | ✅ 已实现 | 给流量套一层，让包看起来不像 HY2（只是混淆、不加密） | `hy2-panel-b.sh:998, 1387-1391, 1452, 1706` |
-| 3.4 | `ECH`（加密 SNI） | ✅ 已实现（**本次新增三模式 `--ech-mode off\|own\|public`**） | 把内层 SNI 加密，middlebox 只看到外层幌子域名；**没有默认值**，密钥必须自己生成；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:1105-1191, 1277, 1663, 1883-1888` |
+| 3.4 | `ECH`（加密 SNI） | ✅ 已实现（三模式 `--ech-mode off\|own\|public`；本次核实**一条命令即可生成、`--public-name` 必填**，PCC 默认 `own` 的依据） | 把内层 SNI 加密，middlebox 只看到外层幌子域名；内核/面板默认 `off`，但 own 可由内核现生成；需内核 ≥2.12.3、仅官方客户端 | `hy2-panel-b.sh:1105-1191, 1277, 1663, 1883-1888`, `hysteria ech --help` |
 | 3.5 | SNI 派生 | ✅ 已实现 | 客户端 SNI 自动取证书里的域名；取不到才用伪装域名 | `hy2-panel-b.sh:254, 1439-1441, 1582-1586` |
 | 3.6 | `pinSHA256` / `insecure` | ✅ 已实现 | 自签证书时锁死证书指纹，防中间人；真证书则正常校验证书链 | `hy2-panel-b.sh:1632, 1701, 2486, 1444` |
 | 3.7 | 带宽 `up/down` 与 Brutal | ✅ 已实现 | 填了带宽就走 Brutal（按设定速率硬发），不填就走 BBR | `hy2-panel-b.sh:1091-1131, 1132-1163, 1190-1218, 1164-1185` |
@@ -56,7 +56,7 @@
 | 3.17 | 多节点 `hysteria-server@<名>` | ✅ 已实现 | 一台机器开多个入口，各一份配置一张证书 | `hy2-panel-b.sh:2360-2529, 1992-1937` |
 | 3.18 | 客户端面板 | ✅ 已实现 | 导入链接/切节点/改本地端口/健康检查/换内核 | `hy2-panel-b.sh:3699-3881` |
 | 3.19 | 日志注入与清理 | ✅ 已实现 | 把服务端日志落到文件并按天裁剪（`log.sh`/`unlog.sh`） | `log.sh:1-227, unlog.sh:1-177` |
-| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + **本次新增 `server firewall`、`--hop-count`/`--listen-host`/`--ech-mode`、`server nodes` 带 ECH configList 与 IPv6 QUIC 风险** | `kctl.sh` 全文 |
+| 3.20 | kctl（PCC 调用入口） | ✅ 已实现 | 版本/状态/能力/节点增删校验 + 中继/分流只读 + `server firewall`、`--hop-count`/`--listen-host`/`--ech-mode`、`server nodes` 带 ECH configList / **`hop{}`** / IPv6 QUIC 风险 + **本次新增 `server ports free`（只读连续空闲端口探测）** | `kctl.sh` 全文 |
 | 3.21 | 端口跳跃 × 防火墙 | ✅ 已核实（本次） | 内核**只放行到首端口**这件事不用你做；宿主防火墙也只需首端口，但**云安全组要整段** → 见 §3.2.1 | `hy2-panel-b.sh:1662`(旧注释) + 真机 nft 表 `hysteria_<hash>` |
 | 3.22 | 多 IPv6 的 QUIC 源地址问题 | ✅ 已核实（本次，真机复现 + 排除） | 裸 UDP 服务会"回包源地址 ≠ 你连的地址"，HY2 不会（quic-go 用 IPV6_PKTINFO 保住源地址）→ 见 §3.1.1 | `kctl.sh` `server nodes` 的 `ipv6.quic_risk` |
 
@@ -143,17 +143,20 @@ ip -6 route replace default via <GW> dev <DEV> src <你要固定的那个 v6>
   - **起始端口就是主监听端口**（`hy2-panel-b.sh:1640-1652` 里 `listen` 用它拼），别人首要连的是它；
   - 默认建议 `30000-31000`；跨度 >10000 只警告（交互菜单）/ 直接拒绝（kctl `--hop`，exit 2）。
 - **⭐ 只填个数：`--hop-count N`（本次新增，用户原话"我填 10，它自己找一万到一万零十那种"）**：
-  - 交互菜单里现在**直接输一个数字**就是"要几个端口"：`跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 30000-31000 里自动找连续 10 个空闲端口)`；
-  - kctl：`kctl.sh server node create --hop-count 10 [--hop-base 30000-31000] [--port P]`；
-  - 探测唯一实现是面板的 `pick_free_hop_range`（`hy2-panel-b.sh:931`），**只读**，不 bind 常驻、不写文件、不碰防火墙。判定口径与面板既有实现一致：
-    ① `ss -lun/-ltn` 已监听端口（`generate_port` 的口径）；
+  - 交互菜单里现在**直接输一个数字**就是"要几个端口"：`跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 10000 以上自动找连续 10 个空闲端口)`；
+  - kctl：`kctl.sh server node create --hop-count 10 [--hop-base 10000-65000] [--port P]`；
+  - **基准默认 `10000-65000`（本次改，与用户"五位数以上"一致）**；想锁定旧区间仍可 `--hop-base 30000-31000`；
+  - **⭐ 只看不建：`kctl.sh server ports free --count 10 [--min 10000] [--max 65000] [--proto udp|tcp|both]`（本次新增，只读、非 root 可跑）**——PCC「填个数 → 自动挑选」按钮就是调它；**复用同一个 `pick_free_hop_range`，kctl 不另写探测逻辑**；
+  - 探测唯一实现是面板的 `pick_free_hop_range`，**只读**，不 bind 常驻、不写文件、不碰防火墙。判定口径与面板既有实现一致：
+    ① `ss -lun/-ltn` 已监听端口（`generate_port` 的口径，`--proto` 只取对应半边）；
     ② 别的节点 yaml 里的 `listen` **整个区间**（内核会把整段 REDIRECT 走，不只是首端口）；
-    ③ 对每个候选端口做 **TCP+UDP 双栈 bind**（`0.0.0.0`/`[::]`，与 `_shunt_preflight_candidate` 里 `port_free` 同思路，收敛成一次双栈探测）；
-  - 基准区间默认 `30000-31000`（与交互默认一致），`--hop-base` 可换；扫描有时间预算（默认 3s，`HY2_HOP_SCAN_BUDGET` 可调）和候选上限；
-  - **返回**：`data.hop_pick = {range, base, mode(scan|forced), scanned_ms, candidates_scanned, skipped[{start,range,blocked[{port,why}]}], skipped_count, probed_ports, other_node_ranges[], methods[]}`；
-  - **失败**：`CONFLICT` / exit 5 + 建议文本（`换基准区间 --hop-base 起始-结束` 或 `减小 N`）；给了 `--port` 时只试"从该端口起连续 N 个"，被占就 exit 5 并建议换端口；
+    ③ 对每个候选端口做 **TCP/UDP bind**（`0.0.0.0` + `[::]`，与 `_shunt_preflight_candidate` 里 `port_free` 同思路）。**本次修了一个真 bug**：原实现"`bind(::, v6only=0)` 成功就算空闲"在 Linux 上漏判——实测当别的进程占着 `0.0.0.0:p` 时，`bind(::)` **仍然成功**；现在 v4/v6 两族**都**要 bind 成功才算空闲（否则"手动填端口各种冲突"会重现）；
+  - 基准区间只是**扫描窗口**，不再套用最终 hop range 的"跨度 ≤10000"上限（否则 `10000-65000` 这种窗口直接被拒）；选出来的区间仍按 strict 规则校验；
+  - 扫描有时间预算（默认 3s，`HY2_HOP_SCAN_BUDGET` 可调）和候选上限 500；
+  - **返回**：kctl `server ports free` → `data = {range:"10000-10009", start, end, count, scanned_ms, skipped[], skipped_count, methods[], proto, base, candidates_scanned, probed_ports, other_node_ranges[]}`；建节点的 `--hop-count` → `data.hop_pick`（同一份 payload）；
+  - **失败**：`CONFLICT` / exit 5 + 建议文本（`换基准区间 --hop-base 起始-结束` / `提高 --min` / `减小 N`）；给了 `--port` 时只试"从该端口起连续 N 个"，被占就 exit 5 并建议换端口；`--count 0/101`、`--proto` 非 `udp|tcp|both`、`--min<1024`、`--min>--max` 一律 `INVALID_ARGUMENT`/exit 2；
   - **互斥**：`--hop` 与 `--hop-count` 同时给 → exit 2；`--hop-base` 只能配 `--hop-count`。
-  - 真机证据（RN，`/tmp/hy2-v6/hopcount-result.txt`）：`--hop-count 10` → 选中 `30000-30009`（`scanned_ms≈40`, `skipped_count=0`）；`--port 32150 --hop-count 5` 且 32151 被别人占 → `CONFLICT`/exit 5，`skipped[0].blocked=[{port:32151, why:"ss 里已有监听"}]`。
+  - 真机证据（RN）：旧证据 `/tmp/hy2-v6/hopcount-result.txt`（`--hop-count 10` → `30000-30009`）；本次新证据见 `/tmp/fix-ports/`（默认 base 换成 `10000-65000` 后 `server ports free --count 10 --min 10000` 真跑、占用某端口后被跳过、`--count 0/101` → exit 2）。
 - **三道防呆**（都在 `ask_port_hopping` 里，`hy2-panel-b.sh:1193`）：① 与 `ss` 里已监听的 UDP 端口冲突 → 拒绝；② `iptables -t nat -S PREROUTING` 里已有该段 dport 规则 → 拒绝；③ **本次补上 nft 检测**——内核在 nft 可用时**根本不写 iptables**，而是自建 `table ip|ip6 hysteria_<hash>`（真机证据见 §3.2.1），旧代码只查 iptables 会漏判；④ 没有 `nft`/`iptables` 时警告"内核配不了转发"。
 - **菜单**：`4 系统与内核 → 3 整机初始化/重装`（会问）或 `1 服务端 → 1 多节点管理 → 2 新增节点`（会问）。**没有独立开关菜单**，建节点时顺手选。
 - **kctl**：✅ `--hop 30000-31000`（自己填）或 `--hop-count N`（只填个数，自动找）、`--hop-base`。校验在 kctl 与面板 `hop_validate_range` 两处（同一套规则）。真机实测：v2.12.3 接受 `listen: ":35100-35110"` 与自动挑出的 `:32200-32205`，均打印 `server up and running`。
@@ -245,7 +248,9 @@ RN 实测：`backend=multiple`，`signals.ufw=['ufw status = Status: active','ip
 ### 3.4 `ECH`（Encrypted Client Hello，加密 SNI）
 
 - **是什么**：正常 TLS 握手时，你访问的域名（SNI）是明文，middlebox 能看到并据此封锁。ECH 把**内层** ClientHello（含真实 SNI）加密，外面只露出一个"外层幌子域名"（`public-name`）。注意它只保护**握手里的 SNI**；开了 obfs 的话整条连接已经不像 QUIC，ECH 带来的额外收益很小（官方文档原话）。
-- **⭐ 有没有默认值？没有。** 真机 `hysteria ech --help` / 官方文档都写明：**必须自己生成一对密钥**（服务端私钥 + 客户端 configList）。面板里的"默认"只是 `--ech-mode off`（不写 `ech:` 块）。**不存在"填个 Cloudflare 就能用"的默认 ECH。**
+- **⭐ 有没有默认值？内核/面板这一层没有**（`--ech-mode` 默认 `off`，不写 `ech:` 块；**不存在"填个 Cloudflare 就能用"的默认 ECH**）。真机 `hysteria ech --help` / 官方文档都写明：**必须自己生成一对密钥**（服务端私钥 + 客户端 configList）。
+  - **但"生成"是一条命令的事**——`hysteria ech --public-name <幌子域名> -o <pem>` 会现生成密钥并打印客户端要的 configList，**不需要先有 pem**；唯一必填的是幌子域名（`--public-name`，required，例如 `bing.com`）。
+  - 所以 **PCC 建节点表单把 ECH 默认值定成 `own` + 预填幌子域名**（幌子取当前伪装域名/既有节点 SNI），并在建完后把 `server nodes` 从 pem 解析出的 configList 显示出来、一键复制。这**没有改变内核语义**（`--ech-mode own` 不变），只是让"默认值"从一个坑变成能直接用的东西。
 
 #### 3.4.1 三种模式怎么选（`--ech-mode off|own|public`，本次新增）
 
@@ -282,6 +287,10 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 #### 3.4.3 参数、文件、以及 kctl 怎么用
 
 - **服务端配置**：只有 `ech: {keyPath: <pem>}` 一行（`hy2-panel-b.sh:1663`）。pem 里有**两块**：`BEGIN ECH KEYS`（私钥，别外传）+ `BEGIN ECH CONFIGS`（= 客户端要的 configList）。`root:hysteria 0640`。
+- **⭐ "没有 pem 时能不能自动生成？"——能，一条命令，但必须显式给 `--public-name`（真机核对 v2.12.3）**：
+  - `hysteria ech --help` 原话：*"The public name is the plaintext outer SNI visible on the network; **it must be supplied explicitly**."*，`--public-name string` 标注 **required**；所以**不存在"不填任何参数自动生成"**，但也不需要你先准备 pem——`--public-name`（幌子域名，例如 `bing.com`）**随便给一个可解析的域名即可**；
+  - 实测（RN，v2.12.3）：`hysteria ech --public-name bing.com -o /tmp/x.pem` → 生成 `ECH KEYS` + `ECH CONFIGS` 两块，并直接打印客户端要的 `tls.ech: <base64>`（与 pem 的 `ECH CONFIGS` 逐字节一致）。所以 **PCC 只要预填一个幌子域名（默认取当前伪装域名/既有节点 SNI），就能"一键开 own ECH"** —— 面板侧 `--ech-mode own --ech-public-name bing.com` 走的正是这条路，不需要用户先去别处生成 pem；
+  - 这就是 PCC 把 ECH 默认值定成 **`own` + 预填幌子域名** 的依据（不是平白改默认）：密钥由内核现生成、configList 由 `server nodes` 从 pem 取回并给用户复制。
 - **configList 从哪取？（回答"server nodes / certs 能不能取到"）**
   - 内核启动会打印：`INFO ECH enabled, set the following config list on clients (tls.ech) {"configList": "AEH+DQA9..."}`（真机 journal 实测，与 pem 的 `ECH CONFIGS` 逐字节一致）；
   - **但不用翻日志**：`kctl server nodes` 现在直接从 pem 的 `ECH CONFIGS` 块解析 → `nodes[].ech = {enabled, key_path, config_list, public_name, parse_ok, config_list_detail{version,config_id,kem_id}}`（`public_name` 是从 configList 里解出来的外层幌子，真机解出 `www.microsoft.com` / `cloudflare.com`）;`kctl server certs` 也会把 `ech*.pem` 列成 `kind=ech`（含服务用户可读性、被哪个节点引用）。
@@ -651,7 +660,8 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh status [--json]` | 读 | 否 | 服务状态 + 节点列表（含 `listen`/`sni`/`state`） |
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
-  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`，🆕 `ech{...config_list...}` 与 `ipv6{...quic_risk...}` |
+  | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`、`ech{...config_list...}`、**`hop{enabled,range,first_port,range_length}`**（从 `listen` 的"起-止"解析）与 `ipv6{...quic_risk...}` |
+  | `kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp\|tcp\|both]` | 读 | **否** | 🆕 连续空闲端口探测（复用面板 `pick_free_hop_range`，唯一实现）：`data{range,start,end,count,scanned_ms,skipped[],methods[],proto,base}`；找不到→`CONFLICT`/5；`--count 0/101`→2。给 PCC「填个数自动挑」/「自动挑一个端口」用 |
   | `kctl.sh server firewall [--json]` | 读 | 否 | 🆕 防火墙探测：`backend`(ufw/nftables/iptables/none/multiple)、`installed`/`active`/`units`/`signals`、`ports_open[]`、每节点 `first_port_open`/`hop_range_open`、`notes[]`；认 `nftables-ufw-panel.service` |
   | `kctl.sh server certs [--json]` | 读 | 否 | 🆕 证书清单：`copy`/`link`、源路径、`stale`、服务用户是否可读、被哪些节点引用；**只读，不复制、不改权限** |
   | `kctl.sh server node create` | **写** | **是** | 建节点；`--name --port` + (`--domain` \| `--cert/--key`)，可选 `--obfs` `--bandwidth up:down`，🆕 `--hop 起-止` \| **`--hop-count N [--hop-base A-B]`**、**`--ech-mode off\|own\|public`** `--ech-domain D` `--ech-public-name P`（旧 `--ech on\|off` 兼容）、**`--listen-host ::\|0.0.0.0\|IP`**、`--congestion bbr\|reno` `--bbr-profile standard\|aggressive\|conservative` `--cert-mode copy\|link\|auto`；建完**不启动** |

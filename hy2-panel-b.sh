@@ -943,25 +943,35 @@ hop_validate_range() {
 }
 
 # ================================
-# 空闲端口区间探测 (只读) —— "--hop-count N / 填个数自动找区间" 的唯一实现
-#   调用: pick_free_hop_range <count> [基准区间] [强制起点]
-#     成功: 0; 结果 JSON 写 HOP_PICK_JSON, 供上层取 range/skipped/scanned_ms
+# 空闲端口区间探测 (只读) —— "--hop-count N / 填个数自动找区间 / kctl server ports free"
+# 的**唯一实现** (kctl 不另写探测逻辑, 只经 __pick_hop_range 机器入口调这里)
+#   调用: pick_free_hop_range <count> [基准区间] [强制起点] [udp|tcp|both]
+#     成功: 0; 结果 JSON 写 HOP_PICK_JSON, 供上层取 range/skipped/methods/scanned_ms
 #     参数/基准非法: 2 (HOP_PICK_ERR);  找不到连续空闲窗口: 5 (CONFLICT, HOP_PICK_ERR 带建议)
 #   口径与面板既有实现一致:
 #     · 已占用来源 1: generate_port 用的 `ss -lun/-ltn` 口径 (只看首端口, 因为内核对区间只 bind 起点)
 #     · 已占用来源 2: 别的节点 yaml 里 `listen:` 的整个区间 (内核 nft REDIRECT 会把整段都收走)
-#     · 探测方式: 对每个候选端口做 TCP+UDP 双栈 bind (0.0.0.0 / [::]), 与
-#       _shunt_preflight_candidate 里的 port_free 同一思路, 但收敛为"双栈一次探"
+#     · 探测方式: 对每个候选端口做 TCP/UDP bind (0.0.0.0 / [::]), 与
+#       _shunt_preflight_candidate 里的 port_free 同一思路, 但收敛为"双栈一次探";
+#       第 4 参 proto: both(默认, 保守) | udp | tcp —— hysteria 是 UDP, 但同端口号
+#       可能被别的程序的 TCP 监听占着, 所以默认两边都探, `kctl server ports free` 可收窄
 #   只读: 不 bind 常驻、不写文件、不碰防火墙; TOCTOU 由内核启动时二次校验兜底
 # ================================
 pick_free_hop_range() {
-    local count="${1:-}" base="${2:-30000-31000}" forced="${3:-}" base_start base_end
+    local count="${1:-}" base="${2:-30000-31000}" forced="${3:-}" proto="${4:-both}" base_start base_end
     HOP_PICK_JSON=""; HOP_PICK_ERR=""
+    case "$proto" in
+        udp|tcp|both) ;;
+        *) HOP_PICK_ERR="探测协议只允许 udp|tcp|both (当前 '$proto')"; return 2 ;;
+    esac
     [[ -n "$count" ]] || { HOP_PICK_ERR="缺少跳跃端口个数"; return 2; }
     if ! [[ "$count" =~ ^[0-9]+$ ]] || (( count < 1 || count > 100 )); then
         HOP_PICK_ERR="跳跃端口个数应为 1-100 的整数 (当前 '$count')"; return 2
     fi
-    if ! hop_validate_range "$base" strict; then
+    # 基准区间只是**扫描窗口**, 不是最终的跳跃区间: 所以这里用 warn 而不是 strict
+    # (strict 的"跨度 ≤10000"是针对最终 hop range 的防火墙规则数; 扫描窗口
+    #  10000-65000 这种大窗口是正常的, 选出来的区间仍会被 hop_validate_range strict 收口)
+    if ! hop_validate_range "$base" warn; then
         HOP_PICK_ERR="基准区间非法: $HOP_ERR"; return 2
     fi
     base_start="$HOP_START"; base_end="$HOP_END"
@@ -978,12 +988,22 @@ pick_free_hop_range() {
         return 2
     fi
     local json rc
-    json=$(python3 - "$count" "$base_start" "$base_end" "$forced" "$HY2_ETC" <<'PY'
+    json=$(python3 - "$count" "$base_start" "$base_end" "$forced" "$HY2_ETC" "$proto" <<'PY'
 import errno, json, os, re, socket, subprocess, sys, time
 
 t0 = time.time()
 count = int(sys.argv[1]); bstart = int(sys.argv[2]); bend = int(sys.argv[3])
 forced = int(sys.argv[4] or 0); etc = sys.argv[5]
+proto = (sys.argv[6] or "both").lower()
+if proto not in ("udp", "tcp", "both"):
+    proto = "both"
+# 要探的 socket 类型 / ss 口径 / 人读标签 (proto 只影响"探哪半边", 不影响结果形状)
+SOCK_TYPES = {"udp": (socket.SOCK_DGRAM,), "tcp": (socket.SOCK_STREAM,),
+              "both": (socket.SOCK_STREAM, socket.SOCK_DGRAM)}[proto]
+SS_ARGS = {"udp": (["ss", "-H", "-lun"],), "tcp": (["ss", "-H", "-ltn"],),
+           "both": (["ss", "-H", "-lun"], ["ss", "-H", "-ltn"])}[proto]
+SS_LABEL = {"udp": "ss -lun", "tcp": "ss -ltn", "both": "ss -lun/-ltn"}[proto]
+BIND_LABEL = {"udp": "UDP", "tcp": "TCP", "both": "TCP+UDP"}[proto]
 BUDGET = float(os.environ.get("HY2_HOP_SCAN_BUDGET", "3"))   # 扫描时间预算(秒)
 MAX_CAND = 500
 
@@ -1000,7 +1020,7 @@ def reason_of(p):
 # ---- 已占用: ss 口径 (与 generate_port 一致) + 其它节点 listen 区间 ----
 reason = {}
 ss_out = ""
-for args in (["ss", "-H", "-lun"], ["ss", "-H", "-ltn"]):
+for args in SS_ARGS:
     try:
         ss_out += subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
     except Exception:
@@ -1038,14 +1058,18 @@ cache = {}
 
 
 def bindable(p):
-    """TCP+UDP 都要能 bind 才算空闲; 优先双栈 :: (v6only=0) 一次覆盖 v4/v6"""
+    """本 proto 下能 bind 才算空闲; 优先双栈 :: (v6only=0) 一次覆盖 v4/v6"""
     if p in cache:
         return cache[p]
     ok = True
     probed_any = False
-    for fam, addr, dual in ((socket.AF_INET6, "::", True), (socket.AF_INET, "0.0.0.0", False)):
+    # ★ 必须**两个族都探**: 实测(Linux 6.x) 在 0.0.0.0:p 已被别的进程占用时,
+    #   bind(::, v6only=0) 仍然成功 —— 所以"v6 双栈 bind 成功就算空闲"是错的,
+    #   会漏掉纯 IPv4 的占用者(用户报的"手动填端口各种冲突"就是这一类)。
+    #   原先这里 v6 成功就 break, 现已改成 v4/v6 都探, 任一失败即视为被占。
+    for fam, addr, dual in ((socket.AF_INET, "0.0.0.0", False), (socket.AF_INET6, "::", True)):
         fam_usable = True
-        for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        for typ in SOCK_TYPES:
             s = socket.socket(fam, typ)
             try:
                 if dual:
@@ -1058,18 +1082,17 @@ def bindable(p):
                 ok = False
             finally:
                 s.close()
-        if ok and fam_usable:
+        if fam_usable:
             probed_any = True
-            break
-    cache[p] = ok
-    return ok
+    cache[p] = ok and probed_any
+    return cache[p]
 
 
 def window_blocked(start):
     blocked = []
     for p in range(start, start + count):
         if not bindable(p):
-            blocked.append({"port": p, "why": reason_of(p) or "TCP/UDP bind 失败 (有程序在监听)"})
+            blocked.append({"port": p, "why": reason_of(p) or ("%s bind 失败 (有程序在监听)" % BIND_LABEL)})
     return blocked
 
 
@@ -1092,12 +1115,13 @@ for start in cands:
             "end": start + count - 1, "count": count,
             "base": [bstart, bend], "forced_start": forced or None,
             "mode": "forced" if forced else "scan",
+            "proto": proto,
             "scanned_ms": int((time.time() - t0) * 1000),
             "candidates_scanned": n_cand, "candidates_truncated": truncated,
             "skipped": skipped[:20], "skipped_count": len(skipped),
             "probed_ports": len(cache),
             "other_node_ranges": [{"node": n, "listen": "%d-%d" % (s, e)} for n, s, e in node_ranges],
-            "methods": ["ss -lun/-ltn", "TCP+UDP bind (0.0.0.0 & [::])", "/etc/hysteria/*.yaml listen 区间"],
+            "methods": [SS_LABEL, "%s bind (0.0.0.0 & [::])" % BIND_LABEL, "/etc/hysteria/*.yaml listen 区间"],
         }, 0)
     skipped.append({"start": start, "range": "%d-%d" % (start, start + count - 1),
                     "blocked_count": len(blocked), "blocked": blocked[:5]})
@@ -1107,10 +1131,12 @@ hint = ("；换基准区间 (--hop-base 起始-结束, 如 %d-%d) 或减小 N" %
        ("；固定起点 %d 起连续 %d 个端口里有被占用的: 换一个 --port, 或去掉 --port 让面板自动找" % (forced, count))
 out({
     "ok": False, "code": "CONFLICT",
-    "message": "在基准区间 %d-%d 里找不到连续 %d 个全空闲的端口%s" % (bstart, bend, count, hint),
+    "message": "在基准区间 %d-%d 里找不到连续 %d 个全空闲的端口 (%s)%s" % (bstart, bend, count, BIND_LABEL, hint),
     "count": count, "base": [bstart, bend], "forced_start": forced or None,
+    "proto": proto,
     "scanned_ms": int((time.time() - t0) * 1000), "candidates_scanned": n_cand,
     "skipped": skipped[:20], "skipped_count": len(skipped), "probed_ports": len(cache),
+    "methods": [SS_LABEL, "%s bind (0.0.0.0 & [::])" % BIND_LABEL, "/etc/hysteria/*.yaml listen 区间"],
     "suggestion": hint.lstrip("；"),
 }, 5)
 PY
@@ -1228,14 +1254,15 @@ ask_port_hopping() {
 
     used_ports=$(ss -ulHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un)
     while true; do
-        printf "跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 30000-31000 里自动找连续 10 个空闲端口): " >&2
+        printf "跳跃范围 (默认: 30000-31000; 也可只填个数如 10 = 在 10000 以上自动找连续 10 个空闲端口): " >&2
         read -r range
         range=$(clean_input2 "$range")
         [[ -z "$range" ]] && range="30000-31000"
 
         # —— 只填数字 = 选个数, 自动找空闲连续区间 (pick_free_hop_range 唯一实现) ——
         if [[ "$range" =~ ^[0-9]+$ ]]; then
-            if pick_free_hop_range "$range" "30000-31000"; then
+            # 只填个数时默认在 10000 以上找 (五位数以上; 低位端口更容易撞系统/别的服务)
+            if pick_free_hop_range "$range" "10000-65000"; then
                 # pick_free_hop_range 内部已写好 HOP_RANGE/HOP_START/HOP_END
                 range="$HOP_RANGE"
                 local pick_ms skipped_n
@@ -5599,23 +5626,26 @@ hy2_machine_err() {  # $1=code $2=message $3=exit  [$4=errors JSON 数组]
 }
 
 hy2_machine_pick_hop_range() {
-    # kctl `--hop-count N` 的唯一实现入口: 只读探测, 不写任何文件、不改防火墙
+    # kctl `--hop-count N` / `kctl server ports free` 的唯一实现入口:
+    # 只读探测, 不写任何文件、不改防火墙、不 bind 常驻
     #   --count N        连续空闲端口个数 (1-100)
     #   --base 起-止     基准区间 (默认 30000-31000, 与面板交互默认一致)
     #   --start P        强制起点 (= 已指定 --port 时, 只试这一个窗口)
-    local count="" base="30000-31000" start=""
+    #   --proto P        探测协议 udp|tcp|both (默认 both: 同端口号被 TCP 占也算冲突)
+    local count="" base="30000-31000" start="" proto="both"
     while (($#)); do
         case "$1" in
-            --count|--base|--start)
+            --count|--base|--start|--proto)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
                 case "$1" in
                     --count) count="$2" ;; --base) base="$2" ;; --start) start="$2" ;;
+                    --proto) proto="$2" ;;
                 esac
                 shift 2 ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
         esac
     done
-    pick_free_hop_range "$count" "$base" "$start"
+    pick_free_hop_range "$count" "$base" "$start" "$proto"
     local rc=$?
     if (( rc != 0 )); then
         local code="INVALID_ARGUMENT"
