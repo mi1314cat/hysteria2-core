@@ -152,6 +152,8 @@ bash kctl.sh server shunt rule add --name n1 --match domain|keyword|ip|regexp \
 #   写 acl.rules 的 `auth.id == "<用户名>"`；老 inline 节点会自动把老规则迁进 rules 的 legacy 块
 #   （内核只允许 acl.file/inline/rules/rulesFile 四选一）。内核 <2.14.0 → UNSUPPORTED/exit 3：
 #   实测 2.12.3 会把 acl.rules **静默忽略**（配置照常启动，但一条规则都不生效），所以硬闸拒绝写。
+#   **RN 现役内核已升到 2.14.0**（2026-12-07，备份 /usr/local/bin/hysteria-2.12.3.bak）→ RN 上这条路
+#   已真能生效；旧节点/新机器仍按 `hysteria version` 判，<2.14.0 照样拒绝写。
 #   面板入口：1 服务端 → 5 分流管理 → 7 按用户分流出站
 bash kctl.sh server shunt rule add --name n1 --match user --value alice --outbound socks01 --json
 #   --value 是 auth.userpass 里的用户名（区分大小写）；重复添加幂等 added:false；

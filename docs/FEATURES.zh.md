@@ -889,7 +889,8 @@ kctl.sh server relay server set --addr <host:port> [--auth <pwd>] [--sni <s>] \
 - **是什么**：同一个节点、同一份 yaml、同一个目标地址，**按客户端认证的用户名**决定走哪个出站。
   例如 alice 走公司出口的 socks5、bob 直连、carol 直接封掉 —— 三个人连的是**同一个节点**。
   （用户说的"HY2 最新玩法：按用户分流，同一个节点可以走不同出口"就是这个。）
-- **内核要求：hysteria ≥ 2.14.0**（硬闸，不是建议）。
+- **内核要求：hysteria ≥ 2.14.0**（硬闸，不是建议；**RN 现役内核已于 2026-12-07 从 2.12.3 升到 2.14.0**，
+  升级前 2.12.3 的验证结论保留在下表里，别再当成"RN 现状"读）。
   - 上游 <https://v2.hysteria.network/docs/advanced/ACL/> 原文：
     "Starting with version 2.14.0, ACL rules are written as expressions that can look at the
     destination, the protocol, the client's address and the client's authentication ID."
@@ -899,13 +900,29 @@ kctl.sh server relay server set --addr <host:port> [--auth <pwd>] [--sni <s>] \
 
     | 内核 | 写法 | 结果 |
     |---|---|---|
-    | v2.12.3（RN 现役） | `acl.rules` + `auth.id == "alice"` | 配置**照常启动**（`server up and running`），但规则被**静默忽略** → 谁都不匹配 → 默认出站接管 → alice/bob 全走 socks5 |
+    | v2.12.3（RN 升级前，2026-12-07 之前） | `acl.rules` + `auth.id == "alice"` | 配置**照常启动**（`server up and running`），但规则被**静默忽略** → 谁都不匹配 → 默认出站接管 → alice/bob 全走 socks5 |
     | v2.12.3 | legacy `viasocks(user:alice)` | 同样照常启动，`user:alice` **永不匹配** → 两者都落到 `direct(all)` |
     | v2.14.0 | `acl.rules` + `auth.id == "alice"` | alice → socks5 出站（假 socks5 收到 `CONNECT`），bob → `direct`，**出口确实不同** |
 
     也就是说 <2.14.0 上这件事**不报错、不生效**（比报错更危险）→ 所以写入前先查内核版本，
     不满足直接 `UNSUPPORTED`/exit 3，并回 `{required_kernel, kernel_version}`（`user_acl_version_ok()`）。
     证据：`/tmp/hy2-sync/exp/2123-functional.txt`、`2140-probe.txt`、`e2e-generated.txt`。
+  - **RN 内核升级记录（2026-12-07）**：`v2.12.3` → `v2.14.0`（commit `c2b181e0`，linux/amd64，
+    sha256 `fc25edff…`，旧版备份 `/usr/local/bin/hysteria-2.12.3.bak` = `8c7a68a9…`）。
+    3 个现役节点 `hnode1401` / `hnode2113` / `rnhy2-1` 逐个重启，**单节点断流 2.4–2.6s**，全部
+    `server up and running` + 真实客户端 `connected to server` 并拿到出口 IP；`kctl server doctor`
+    报 `core: 2.14.0`、0 error。升级后用**同一份** `acl.rules`（`--match user` 由 kctl 写入）实测：
+    alice（`auth.id == "alice"` → `v6` 出站）出口 `2001:db8::1…`，bob（→ `v4` 出站）出口
+    `198.51.100.10`；同一配置在旧内核 2.12.3 上 alice 仍走 v4（规则被静默忽略）——证明这块能力
+    **在 RN 上已真正生效**，不再被版本硬闸挡。证据：`/tmp/hy2-upgrade/`（RN，含 `15-acl-2user-2140.txt`、
+    `16-acl-oldkernel-ignored.txt`、`11-post-state.txt`）。
+  - **升级兼容性（2.12.3 → 2.14.0 实测，无破坏性配置变更）**：RN 上 4 份节点 yaml（`hnode1401`/
+    `hnode2113`/`rnhy2-1`/`hnode1224` + 占位 `config.yaml`）**一字未改**照常启动——`listen` 端口跳跃
+    （`":59860-59875"`）、`ech.keyPath`、`obfs.salamander`、`quic` 窗口参数、`masquerade.proxy` 全部原样生效；
+    没有 `acl` 的节点不需要改任何配置（2.14 只新增 `acl.rules`/`acl.rulesFile`，legacy `acl.file`/`acl.inline`
+    仍兼容，且可用 `hysteria acl translate` 转换）。旧客户端（2.12.3）连新服务端（2.14.0）实测
+    `connected to server`（`"ech": false` 那段老日志 bug 仍在，不代表没加密）。新版本还带 UDP 转发性能优化
+    （上游称小包上传 +30%）与 `hysteria acl test` / `acl translate` 两个排障命令。
 - **怎么配（面板）**：`1 服务端 → 5 分流管理 → 7 按用户分流出站`
   1. 先在这个节点上把出站建好（同一菜单 `2 加 socks5 出站` / `3 加 http 出站`）；
   2. 选 `7`：它会先列出该节点 `auth.userpass` 里的用户名（**只列名字，不显示口令**）；
