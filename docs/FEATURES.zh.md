@@ -60,6 +60,7 @@
 | 3.22 | 节点启停 + 中继连通性 | ✅ 已实现（本次） | `kctl server node start\|stop\|restart`（轮询确认真的 active，失败带内核 FATAL）与 `kctl server relay probe`（本机测可达性，UDP 诚实标注） | `kctl.sh` / `hy2-panel-b.sh node_ctl_core` |
 | 3.21 | 端口跳跃 × 防火墙 | ✅ 已核实（本次） | 内核**只放行到首端口**这件事不用你做；宿主防火墙也只需首端口，但**云安全组要整段** → 见 §3.2.1 | `hy2-panel-b.sh:1662`(旧注释) + 真机 nft 表 `hysteria_<hash>` |
 | 3.23 | **端口放行 / 撤销放行（写）** | ✅ 已实现（本次，真机 RN 验证） | `kctl server firewall allow\|deny --port P` 真的替你写 ufw/nft/iptables 规则（带 `pcc-auto-<port>` 标记，只删自己的）→ 见 §3.23 | `kctl.sh` `_kctl_cmd_server_firewall_op` + RN 实测 `ufw status` 前后差异 |
+| 3.29 | **内核升级（写，带自动回退）** | ✅ 已实现（本次，真机 RN 演练） | `kctl server upgrade --to latest\|版本` 一条命令做完「备份→校验 sha256→配置预检→原子替换→重启→验证」，失败自动回退旧版本并复核 → 见 §3.29 | `kctl.sh:_kctl_upgrade_run()` + RN 三次演练记录 |
 | 3.22 | 多 IPv6 的 QUIC 源地址问题 | ✅ 已核实（本次，真机复现 + 排除） | 裸 UDP 服务会"回包源地址 ≠ 你连的地址"，HY2 不会（quic-go 用 IPV6_PKTINFO 保住源地址）→ 见 §3.1.1 | `kctl.sh` `server nodes` 的 `ipv6.quic_risk` |
 
 ---
@@ -1072,6 +1073,46 @@ kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物�
 **PENDING 的含义**：`kctl ...` 声明如果在 `kctl.sh` 里还找不到对应分支，脚本会打印 `PENDING`（既不算通过、也不算失败），
 因为它可能是一条"文档先写、代码下一次提交补"的命令；交付时必须把 PENDING 计数如实列出来。
 
+### 3.29 内核升级：备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退（✅ 本次新增，真机 RN 演练）
+
+> 用户原话："我更新内核之后，它会自己去重启，尝试能否重启成功。成功就成功；**如果重启失败，应该有个回退，
+> 返回原本的内核版本**。可以做到吗？"
+
+- **一句话**：`kctl.sh server upgrade --to latest --json`（或 `--to 2.14.0`）把「升级内核」变成一件**有退路**的事：
+  下载 → 校验 sha256 → 用新二进制预检每份节点 yaml → 备份旧二进制 → 原子替换 → daemon-reload →
+  逐个重启升级前是 active 的单元 → 每个都验证 → 任一步失败**自动换回旧二进制并复核**。
+- **为什么不在面板里做**：面板 `4.系统与内核 → 1.内核安装/升级`（`hy2-panel-b.sh:update_hysteria()`）只有
+  `bash <(curl get.hy2.sh)` + 无脑重启，**不备份、不校验、不回退**。那条菜单保留（人用的），
+  「有退路的那条」是 kctl（PCC 与脚本用）。
+- **终态五态**（`data.code`，PC 端按它分三种颜色显示）：
+
+  | code | 含义 | 生产是否被动过 | 退出码 |
+  |---|---|---|---|
+  | `OK` | 升级成功：全部受影响单元 active + 首端口在听 | 是（新版本） | 0 |
+  | `NOOP` | 目标产物与当前二进制 sha256 相同（同版本重装）→ **不下载、不替换、不重启** | 否 | 0 |
+  | `PREFLIGHT_FAILED` | 下载/校验/预检/备份阶段失败 | **否**（一根汗毛都没动） | 5 |
+  | `ROLLED_BACK` | 替换后重启或验证失败 → 已自动回退，且单元复核回到升级前 | 是（但已回到原状） | 1 |
+  | `ROLLBACK_FAILED` | 回退也没通过复核 → 要人工（`data.manual_commands` 可直接粘贴） | 是（需要人） | 1 |
+
+- **验证判据不是 `systemctl restart` 的返回码**：进程可能起来就 FATAL 退出。所以每个单元都要求
+  `is-active` + `MainPID≠0` 稳定 **1.5s**，再查节点 yaml 的首端口是否真的在 `/proc/net/udp{6}` 里监听；
+  不通过就回退。停着的实例（例：RN 上的 `rnhy2no`）**不重启也不启动**——升级不改用户意图，只记录状态。
+- **sha256 是硬门槛**：与上游 release 的 asset `digest` 比对；没有 digest 就取 `hashes.txt`；
+  两者都没有 → **拒绝安装**（不"大概相等"）。`--from-file` 装本地产物（离线/内网镜像）时没有上游 digest
+  可比对，如实标 `verify.mode=local-file`，给了 `--sha256` 就按它校验。
+- **回退留痕**：备份在 `/tmp/hy2-kernel-backup/<UTC>-<旧版本>/`（旧二进制 + `restore.sh`，脚本里写着
+  要重启哪些单元），`data.binary_backup` 把它透出给 PCC 显示。`data.units[]` 给每个单元的
+  `state_before/state_after/restarted/restart_ms/verify_ok/port_listening`。
+- **真机演练（RN，hysteria 2.14.0）**：`--dry-run` 只读预演 → 故意让下载产物 sha256 不一致（中止，生产未动）→
+  故意换一个"能跑但解析必失败"的二进制（预检拒，生产未动）→ 故意换一个"能过预检但起不来"的二进制
+  （重启失败 → 自动回退，复核通过）→ 同版本 `--to 2.14.0` 幂等（`NOOP`，不重启）→
+  同版本 `--reinstall` 走完整条成功路径。演练前后 `/etc/hysteria` 逐文件 sha256 一致。
+- **绝不自动升级**：只有显式 `kctl server upgrade` 才会动 `/usr/local/bin/hysteria`。
+  演练/镜像用的挂钩（生产不用设）：`HY2_UPGRADE_ASSET_URL`（覆盖下载地址，指向错误产物即可验证"校验失败会中止"）、
+  `HY2_UPGRADE_API`、`HY2_UPGRADE_BAK_DIR`、`HY2_UPGRADE_PROGRESS`。
+
+---
+
 <!-- VERIFY
 menu show_menu 1 server_menu
 menu show_menu 2 client_dashboard
@@ -1177,6 +1218,7 @@ kctl server shunt apply
 kctl server shunt clear
 kctl server auth users list
 kctl server node export
+kctl server upgrade
 kctl server relay server show
 kctl server relay server set
 VERIFY -->
@@ -1196,6 +1238,7 @@ VERIFY -->
 | **中转**：本地端口 → 服务器内网 | `2 → 9 → 5 → 2 → 6`（或 PCC「中继与分流」三段向导） | `server relay mapping add` → `server relay apply`（看：`relay list` / `relay mapping list`） |
 | **分流**：某网站走指定代理 / 禁 CN IP | `1 → 5 → 2/3/4` | `server shunt show`（看） |
 | **按用户分流**：同一节点不同用户不同出口（内核 ≥2.14.0） | `1 → 5 → 7` | `server shunt rule add --match user` + `server auth users list`（见 §3.27） |
+| **升级内核**（带校验与自动回退，失败回旧版本） | `4 → 1`（无回退，仅交互） | `server upgrade --to latest`；只看不做 `--dry-run`（见 §3.29） |
 | **体检**：这台机器哪里不对、为什么、怎么修 | —（PCC 顶部「体检」按钮） | `server doctor [--name N]`（只读聚合 14 项） |
 | **防火墙**：放行/撤销端口、找空闲端口 | `1 → 6`（防火墙与端口） | `server firewall allow\|deny` / `server ports free` |
 | **证书清单**（copy/link、是否落后、被谁引用） | `1 → 1 → 8` | `server certs` |

@@ -181,6 +181,18 @@ bash kctl.sh server node export --name n1 --format all --host 1.2.3.4 --reveal -
 bash kctl.sh server relay server show --json                  # 认证只回 auth_set，不回显明文
 bash kctl.sh server relay server set --from-node n1 --json    # 抄本机节点的 127.0.0.1:首端口 + auth + 证书 SAN
 bash kctl.sh server relay server set --addr 1.2.3.4:443 --auth 'pwd' --sni example.com --json
+
+# 内核升级（**有退路**的那条路：备份 → 校验 → 预检 → 替换 → 重启 → 验证 → 失败自动回退）
+bash kctl.sh server upgrade --dry-run --json            # 只读预演：当前版本 / 目标版本 / 可升级 / 会重启哪些单元 / 断流预估
+bash kctl.sh server upgrade --to latest --json          # 升到最新：下载 → sha256 校验 → 每份节点 yaml 预检 → 原子替换
+                                                        # → 逐个重启 active 单元 → 每个验证(is-active 稳 1.5s + 端口在听)
+                                                        # 任一步失败: 换回备份二进制 + 重启全部受影响单元 + 复核
+bash kctl.sh server upgrade --to 2.14.0 --reinstall --json   # 同版本强制重装（不加 --reinstall 且产物 sha256 相同 → NOOP，不重启）
+bash kctl.sh server upgrade --to 2.12.3 --allow-downgrade --json   # 降级必须显式
+bash kctl.sh server upgrade --from-file /root/hysteria-linux-amd64 --sha256 <hex> --json   # 离线/内网镜像
+#   终态五态 data.code: OK / NOOP / PREFLIGHT_FAILED(生产未动) / ROLLED_BACK(已回退并复核) / ROLLBACK_FAILED(要人工)
+#   备份: /tmp/hy2-kernel-backup/<UTC>-<旧版本>/{hysteria-<旧版本>, restore.sh}
+#   ★ 绝不自动升级；面板 4→1 那条交互菜单仍在（人用），它不备份不回退
 ```
 
 写命令（create / delete / start / stop / restart / validate / shunt 写 / relay mapping|apply）**需要 root**，非 root 返回 `exit 6`；

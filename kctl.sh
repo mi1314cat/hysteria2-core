@@ -108,6 +108,24 @@
 #     - . @ : 空格 / + 与中文, 写进去内核会 FATAL invalid syntax、节点起不来 → 非法名
 #     一律 INVALID_ARGUMENT/exit 2 且不写文件。
 #   kctl.sh server shunt clear --name N --yes-i-mean-it [--json]
+#   kctl.sh server upgrade [--to <latest|版本>] [--allow-downgrade] [--reinstall]
+#                          [--from-file F [--sha256 HEX]] [--dry-run] [--progress-file F] [--json]
+#       -> ★ 内核版本升级的**唯一**机器入口（面板菜单 4→1 仍是给人用的交互入口，两者不冲突）。
+#          状态机: 解析目标版本 → 下载 → 校验 sha256(与上游 release digest 比对) →
+#          配置预检(每个节点 yaml 都用新二进制真解析一次, 失败即中止不换) →
+#          备份旧二进制 + 记录全部单元状态 + 写 restore.sh → 原子替换 → daemon-reload →
+#          逐个重启**升级前是 active** 的单元 → 每个都验证(is-active 稳定 1.5s + UDP 端口在听) →
+#          成功 / 任一步失败自动回退旧二进制并复核回到升级前状态。
+#          终态五态 data.code: OK / NOOP(同产物, 不下载不重启) / PREFLIGHT_FAILED(生产未动) /
+#          ROLLED_BACK(已回退且复核通过) / ROLLBACK_FAILED(要人工, data.manual_commands 可粘贴)。
+#          返回 data: from_version/to_version/binary_sha256_before/after/binary_backup/backup_dir/
+#          units[{name,state_before,state_after,restarted,restart_ms,verify_ok,port,port_listening}]/
+#          per_node[{name,file,preflight,config_ok,listen_port,log_tail}]/rolled_back/
+#          rollback_verified/kernel_error/log_tail/errors/estimate/verify/manual_commands/elapsed_ms。
+#          --dry-run 只读: 报当前版本/目标版本/可升级/会重启哪些单元/断流预估, 不下载不替换不重启。
+#          --from-file 装本地产物(离线/内网镜像; 无上游 digest 可比对, verify.mode=local-file)。
+#          非 root → 6(dry-run 例外, 只读); 版本不存在 → 4; 降级不给 --allow-downgrade → 5;
+#          上游没 digest 也没 hashes.txt → 拒绝安装(5, 不装作校验过)。
 #   kctl.sh client *                            -> UNSUPPORTED
 #
 # 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
@@ -410,6 +428,38 @@ cmds = {
                 "obfs{},tls{sni,insecure,pin_sha256,ech{enabled,public_name,config_list,gate{}}},"
                 "formats{hysteria,mihomo,sing-box,xray,share_url}{supported,config,share_url,reason},"
                 "warnings[],share_url,contains_credentials,masked}",
+    },
+    "server.upgrade": {
+        "supported": True, "since": 13, "isolated": False, "isolation": iso,
+        "options": ["--to", "--allow-downgrade", "--reinstall", "--from-file",
+                    "--sha256", "--dry-run", "--progress-file"],
+        "readonly": False, "root_required": True, "restarts_service": True,
+        "idempotent": True, "auto_upgrade": False, "rollback": True,
+        "defaults": {"to": "latest(显式调用才升级, 绝不自动)", "dry_run": "关",
+                     "reinstall": "关(目标产物 sha256 == 当前二进制 → NOOP, 不重启)",
+                     "allow_downgrade": "关(降级需显式)", "from_file": "不给(走上游 release)"},
+        "note": "★ 内核版本升级的唯一机器入口。状态机: 解析目标版本 → 下载 → 校验 sha256"
+                "(与上游 release 的 asset digest 比对; 没有 digest 就用 hashes.txt; 两者都没有 → **拒绝安装**, "
+                "不'大概相等') → 配置预检(每个节点 yaml 都用**新二进制**在空闲端口真解析一次, "
+                "出现 'server up and running' 才算过; 任一节点 FATAL/invalid config → 中止且**不换二进制**) → "
+                "备份旧二进制 + 记录全部单元状态 + 生成 restore.sh → 同目录 install+rename 原子替换 → "
+                "systemctl daemon-reload → 逐个重启**升级前是 active** 的单元(停着的保持停着, 不改用户意图) → "
+                "每个单元验证: is-active + MainPID≠0 **稳定 1.5s** 且 UDP 首端口在 /proc/net/udp 里监听 → "
+                "成功; 任一步失败 → 自动把备份换回 + 重启全部受影响单元 + 复核(单元状态回到升级前 && 端口在听)。"
+                "终态五态 data.code: OK / NOOP(目标产物与当前二进制 sha256 相同: 不下载、不替换、不重启) / "
+                "PREFLIGHT_FAILED(下载/校验/预检/备份阶段失败, 生产未动) / ROLLED_BACK(已自动回退且复核通过) / "
+                "ROLLBACK_FAILED(回退也失败, data.manual_commands 给可直接粘贴的手工命令)。"
+                "data: from_version/to_version/target_tag/asset/binary_path/binary_sha256_before/"
+                "binary_sha256_after/binary_backup/backup_dir/units[]/per_node[]/rolled_back/"
+                "rollback_verified/rollback_sha256/kernel_error/errors[]/log_tail[]/estimate{}/"
+                "verify{mode,expected_sha256,upstream_digest,...}/manual_commands[]/elapsed_ms/changed。"
+                "--dry-run: 只读预演(不下载/不替换/不重启), 报 from/to/upgradable/会重启哪些单元/断流预估, "
+                "非 root 也能跑。--from-file 装本地产物(离线/内网镜像), 没有上游 digest 可比对 → "
+                "verify.mode=local-file 如实标注(给了 --sha256 就按它校验)。"
+                "--progress-file: 进度 JSONL(stage/pct/detail), PCC 靠它显示进度, 不传则一行都不写。"
+                "退出码: 0 OK|NOOP / 2 参数 / 3 不支持(架构/无 systemd) / 4 版本不存在 / "
+                "5 冲突(降级被拒/预检拒/校验失败/并发升级) / 6 非 root / 7 缺依赖(含取不到上游) / "
+                "8 超时 / 1 ROLLED_BACK|ROLLBACK_FAILED。**绝不自动升级**: 只有显式调用才会动二进制。",
     },
     # ---- 写: 节点启停 (systemd 单元; 状态机在面板 node_ctl_core, 唯一实现) ----
     "server.node.start": {
@@ -6142,6 +6192,7 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server config {validate}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server config $op (validate)" "null" 2 ;;
       esac ;;
+    upgrade) _kctl_cmd_server_upgrade "$@" ;;
     relay)   # 中继: list/probe 只读; mapping add|remove|list 与 apply 是写命令(转交面板)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -6198,6 +6249,1431 @@ _kctl_server() {
   esac
 }
 
+
+# ================================================================== 内核升级 (server upgrade)
+# ------------------------------------------------------------------ 设计说明
+# `kctl server upgrade` = 内核版本升级的**一份可复用状态机**：
+#     备份 → 下载 → 校验 sha256 → 配置预检 → 原子替换 → daemon-reload →
+#     逐个重启 active 单元 → 每个都验证（is-active 稳定 1.5s + 端口在听）→
+#     成功 / 任一步失败则**自动回退到旧二进制并复核回到升级前状态**
+#
+# 为什么在 kctl 里实现，而不是转交面板：
+#   面板的「4.系统与内核 → 1.内核安装/升级」(hy2-panel-b.sh:update_hysteria()) 只有
+#   `bash <(curl get.hy2.sh)` + 无脑重启，**不备份、不校验、不回退** —— 新内核把节点
+#   弄挂了只能手工救。2026-12-07 在 RN 上手工做过一次 2.12.3→2.14.0（45s、单节点
+#   断流 ~2.5s、靠一份手写回滚脚本兜底），这套流程就是那次经验的固化。
+#   面板那条交互菜单**保留不动**（human 入口；它不会自动升级，也不会假装能回退）。
+#
+# 终态五态（data.code —— PCC 按它分三种颜色显示，不在前端重新推断）：
+#   OK               升级成功：全部受影响单元 active + 首端口在听
+#   NOOP             目标产物与当前二进制 sha256 相同（同版本重装）→ 不下载、不替换、不重启
+#   PREFLIGHT_FAILED 下载 / 校验 / 预检 / 备份 阶段失败 → **生产一根汗毛都没动**
+#   ROLLED_BACK      替换后重启或验证失败 → 已自动回退旧二进制，且单元复核回到升级前状态
+#   ROLLBACK_FAILED  回退也失败 → 必须人工；data.manual_commands 给可直接粘贴的命令
+#
+# 退出码：0 OK|NOOP / 2 参数 / 3 不支持(架构、无 systemd) / 4 版本不存在 /
+#         5 冲突(降级被拒、预检拒、校验失败、并发升级) / 6 非 root / 7 缺依赖(含取不到上游) /
+#         8 超时 / 1 ROLLED_BACK|ROLLBACK_FAILED|内部
+# ★ 绝不自动升级：只有显式 `kctl server upgrade` 才会动 /usr/local/bin/hysteria。
+# ★ 校验 sha256 是硬门槛：上游既没 asset digest 也没有 hashes.txt → 拒绝安装（不"大概相等"）。
+#   本地文件（--from-file）没有上游 digest 可比对，如实标注 verify.mode=local-file。
+#
+# 演练/镜像挂钩（生产不需要设置，全部只影响升级命令本身）：
+#   HY2_UPGRADE_ASSET_URL   覆盖下载地址（演练用：指向错误产物即可验证"校验失败会中止"）
+#   HY2_UPGRADE_API         上游 API 基址（默认 api.github.com/repos/apernet/hysteria）
+#   HY2_UPGRADE_BAK_DIR     备份目录（默认 /tmp/hy2-kernel-backup）
+#   HY2_UPGRADE_PROGRESS    进度 JSONL 落点（同 --progress-file；PCC 靠它显示进度）
+
+# 上游产物按 uname -m 命名：hysteria-linux-<arch>（不是 tar.gz，是裸二进制）
+_kctl_upgrade_arch() {
+  case "$(uname -m 2>/dev/null || true)" in
+    x86_64|amd64)        printf 'amd64' ;;
+    aarch64|arm64)       printf 'arm64' ;;
+    armv7l|armv7|arm)    printf 'arm' ;;
+    armv6l)              printf 'armv5' ;;
+    i386|i486|i586|i686) printf '386' ;;
+    riscv64)             printf 'riscv64' ;;
+    loongarch64|loong64) printf 'loong64' ;;
+    s390x)               printf 's390x' ;;
+    mipsle)              printf 'mipsle' ;;
+    mips64le|mips64)     printf 'mips64le' ;;
+    *)                   printf '' ;;
+  esac
+}
+
+_kctl_upgrade_now_ms() {  # 毫秒时间戳（date 的 %N 不可用时退化为秒*1000）
+  local n
+  n="$(date +%s%N 2>/dev/null || true)"
+  [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s000' "$(date +%s)"; return 0; }
+  printf '%s' "$((n / 1000000))"
+}
+
+_kctl_upgrade_stamp() { date -u +%Y%m%dT%H%M%SZ 2>/dev/null || date +%Y%m%d%H%M%S; }
+
+_kctl_upgrade_sha() {  # $1=文件 → sha256 小写；失败返回空
+  [[ -f "$1" ]] || return 0
+  sha256sum "$1" 2>/dev/null | awk '{print tolower($1)}'
+}
+
+_kctl_upgrade_ver_of_bin() {  # $1=二进制 → 2.14.0 / 空
+  [[ -n "$1" && -f "$1" ]] || return 0
+  "$1" version 2>/dev/null | sed -n 's/^Version:[[:space:]]*//p' | head -n1 \
+    | sed 's/^v//' | tr -d '\r'
+}
+
+# 进度事件（JSONL）。PCC 每 300ms 读一次显示"现在做到哪一步"；不传 --progress-file
+# 时整个函数是空操作（不产生任何文件）。
+_kctl_upgrade_progress() {  # $1=stage $2=pct $3=detail
+  [[ -n "${_UP_PROGRESS:-}" ]] || return 0
+  python3 - "$_UP_PROGRESS" "$1" "${2:-0}" "${3:-}" <<'PY' 2>/dev/null || true
+import json, sys, time
+path, stage, pct, detail = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+line = json.dumps({"ts": round(time.time(), 3), "stage": stage,
+                   "pct": int(pct), "detail": detail}, ensure_ascii=False)
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(line + "\n")
+PY
+}
+
+_kctl_upgrade_add_error() {  # $1=一行错误 → 进 errors.json（多种失败都往里堆）
+  [[ -n "${_UP_WORK:-}" ]] || return 0
+  printf '%s\n' "$1" >>"$_UP_WORK/errors.txt" 2>/dev/null || true
+}
+
+# ---- 受影响单元清单：hysteria-server.service(default) + hysteria-server@<name>.service ----
+#   `--all` 才能看到 inactive/dead 的实例（RN 上 rnhy2no 就是停着的）：
+#   停着的**不重启**，但状态要记录 —— 回退后要能核对它仍然是停着的（升级不改用户意图）。
+_kctl_upgrade_units_list() {
+  local u
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    for u in "$HY2_ROOT"/etc/systemd/system/hysteria-server*.service; do
+      [[ -f "$u" ]] && basename "$u" .service
+    done 2>/dev/null | sort -u
+    return 0
+  fi
+  {
+    systemctl list-units 'hysteria-server.service' --all --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1}'
+    systemctl list-units 'hysteria-server@*.service' --all --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1}'
+    # list-units 只列"已加载"的：磁盘上可能存在还没被加载的实例单元
+    ls /etc/systemd/system/hysteria-server@*.service 2>/dev/null | xargs -r -n1 basename 2>/dev/null
+  } | sed 's/\.service$//' | grep -aE '^hysteria-server(@[a-z0-9][a-z0-9_-]*)?$' | sort -u
+}
+
+_kctl_upgrade_unit_state() {  # $1=unit(不带 .service) → active/inactive/failed/unknown
+  [[ -n "${HY2_ROOT:-}" ]] && { printf 'unknown'; return 0; }
+  local s
+  s="$(systemctl is-active "$1.service" 2>/dev/null | head -n1 | tr -d '\r\n')"
+  [[ -n "$s" ]] || s="unknown"
+  printf '%s' "$s"
+}
+
+_kctl_upgrade_unit_pid() {
+  [[ -n "${HY2_ROOT:-}" ]] && { printf '0'; return 0; }
+  systemctl show -p MainPID --value "$1.service" 2>/dev/null | head -n1 | tr -d '\r\n'
+}
+
+# 单元 → 节点名（default 单元 = config.yaml = 节点名 "default"，与面板 node_file 口径一致）
+_kctl_upgrade_unit_node() {
+  local u="$1"
+  if [[ "$u" == "hysteria-server" ]]; then printf 'default'; return 0; fi
+  printf '%s' "${u#hysteria-server@}"
+}
+
+# UDP 端口是否真的在监听（hysteria 只开 UDP/QUIC）。
+# 用 /proc/net/udp{6} 而不是 ss：ss 在精简系统上可能没有，/proc 一定在。
+# 返回 0 在听 / 1 没在听 / 2 判不了（两者都读不到）。
+_kctl_upgrade_port_listening() {  # $1=port
+  python3 - "$1" <<'PY' 2>/dev/null
+import sys
+port = int(sys.argv[1])
+found = False
+seen = False
+for path in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        continue
+    seen = True
+    for line in lines[1:]:
+        f = line.split()
+        if len(f) < 4 or ":" not in f[1]:
+            continue
+        try:
+            p = int(f[1].rsplit(":", 1)[1], 16)
+        except ValueError:
+            continue
+        if p == port:
+            found = True
+            break
+if not seen:
+    raise SystemExit(2)
+raise SystemExit(0 if found else 1)
+PY
+}
+
+# 轮询 systemctl is-active，直到 active+MainPID≠0 **稳定 stable_ms 毫秒**。
+# 为什么不能只看 systemctl restart 的返回码：进程可能起来就 FATAL 退出
+# （shunt apply / node start 踩过同一个坑），必须"看到它稳住了"。
+_kctl_upgrade_wait_active() {  # $1=unit $2=stable_ms $3=timeout_s
+  local unit="$1" stable="${2:-1500}" tmo="${3:-25}"
+  local deadline stable_since="" now pid st
+  deadline=$(( $(_kctl_upgrade_now_ms) + tmo * 1000 ))
+  while :; do
+    st="$(_kctl_upgrade_unit_state "$unit")"
+    pid="$(_kctl_upgrade_unit_pid "$unit")"
+    if [[ "$st" == "active" && -n "$pid" && "$pid" != "0" ]]; then
+      [[ -n "$stable_since" ]] || stable_since="$(_kctl_upgrade_now_ms)"
+      now="$(_kctl_upgrade_now_ms)"
+      (( now - stable_since >= stable )) && return 0
+    else
+      stable_since=""
+      # failed / inactive(dead) 是终态：再等也不会自己变 active（单元没有 Restart=），
+      # 立刻判失败，别让用户对着一个已经崩掉的单元空等 25s 超时。
+      [[ "$st" == "failed" ]] && return 1
+    fi
+    now="$(_kctl_upgrade_now_ms)"
+    (( now >= deadline )) && return 1
+    sleep 0.2
+  done
+}
+
+_kctl_upgrade_kernel_log() {  # $1=unit → journalctl 原文尾部（去颜色）
+  [[ -n "${HY2_ROOT:-}" ]] && return 0
+  journalctl -u "$1.service" -n 25 --no-pager -o cat 2>/dev/null \
+    | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' 2>/dev/null | tail -n 20
+}
+
+# 预检候选：把 listen 换成一段空闲高位端口（只看"新二进制能不能解析这份 yaml"，
+# 不碰生产端口、不碰生产文件）。端口跳跃保持区间长度整体平移。
+#   与面板 shunt 预检同一思路，但不共用实现：预检必须跑在**尚未安装的**新二进制上
+#   （面板只认 HY2_HYSTERIA_BIN，那条路只给"当前已装的二进制"用），kctl 手里就有产物路径。
+_kctl_upgrade_preflight_candidate() {  # $1=源 yaml $2=输出候选 → 打印候选端口
+  python3 - "$1" "$2" <<'PY'
+import random, re, socket, sys
+
+src, out = sys.argv[1], sys.argv[2]
+try:
+    text = open(src, encoding="utf-8").read()
+except Exception as e:
+    sys.exit("读取节点配置失败: %s" % e)
+
+
+def port_free(p):
+    for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, typ)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+def free_high_port(span=0):
+    hi = 60999 - span
+    if hi > 30000:
+        for _ in range(200):
+            p = random.randint(30000, hi)
+            if port_free(p):
+                return p
+    for _ in range(50):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+        finally:
+            s.close()
+    raise SystemExit("找不到空闲端口")
+
+
+m = re.search(r'^([ \t]*)listen:[ \t]*(.*)$', text, flags=re.M)
+if not m:
+    raise SystemExit("配置里没有 listen 行")
+raw = m.group(2).split("#", 1)[0].strip()
+quote = ""
+if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+    quote, raw = raw[0], raw[1:-1]
+part = raw.rsplit(":", 1)[-1]
+rng = re.match(r'^(\d+)(?:-(\d+))?$', part)
+if not rng:
+    raise SystemExit("listen 端口形态无法解析: %r" % m.group(2))
+start = int(rng.group(1))
+end = int(rng.group(2) or rng.group(1))
+newport = free_high_port(end - start)
+ports = str(newport) if end == start else "%d-%d" % (newport, newport + (end - start))
+text = text[:m.start(2)] + "%s:%s%s" % (quote, ports, quote) + text[m.end(2):]
+open(out, "w", encoding="utf-8").write(text)
+print(ports)
+PY
+}
+
+# 用**新二进制**解析一份节点 yaml：0 通过 / 1 拒绝 / 2 跳过(判不了)
+#   判据与面板 _shunt_preflight_run 一致：出现 "server up and running" = 解析通过；
+#   FATAL / invalid config = 拒绝；环境级失败（容器缺 nftables/Netlink）或超时 = 跳过。
+_kctl_upgrade_preflight_one() {  # $1=新二进制 $2=yaml $3=工作目录
+  local bin="$1" yaml="$2" dir="$3" cand logf pid limit waited=0 verdict=""
+  _UP_PF_LOG=""; _UP_PF_WHY=""; _UP_PF_PORT=""
+  cand="$dir/candidate.yaml"
+  if ! _UP_PF_PORT="$(_kctl_upgrade_preflight_candidate "$yaml" "$cand" 2>"$dir/candidate.err")"; then
+    _UP_PF_WHY="无法生成预检候选: $(tail -n1 "$dir/candidate.err" 2>/dev/null)"
+    return 2
+  fi
+  logf="$dir/preflight.log"
+  : >"$logf"
+  "$bin" server --disable-update-check -c "$cand" >"$logf" 2>&1 &
+  pid=$!
+  limit=80                                  # 80 × 0.1s = 8s
+  while (( waited < limit )); do
+    if grep -aq "server up and running" "$logf"; then verdict="ok"; break; fi
+    if grep -aq "invalid config\|FATAL" "$logf"; then verdict="failed"; break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then verdict="gone"; break; fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  kill -TERM "$pid" 2>/dev/null
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && (( waited < 20 )); do sleep 0.1; waited=$((waited + 1)); done
+  kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  _UP_PF_LOG="$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$logf" 2>/dev/null | tail -n 14)"
+  # 进程可能在第一次 grep 之前就退出（输出还没落盘）→ 用落盘后的日志再判一次，
+  # 免得把"真 FATAL"误判成"判不了"（which 会把一次确定的拒绝说成 skipped）
+  if [[ "$verdict" != "ok" ]]; then
+    if grep -aq "server up and running" <<<"$_UP_PF_LOG"; then
+      verdict="ok"
+    elif grep -aq "invalid config\|FATAL" <<<"$_UP_PF_LOG"; then
+      verdict="failed"
+    fi
+  fi
+  case "$verdict" in
+    ok) return 0 ;;
+    failed)
+      if grep -aq "address already in use\|bind: " <<<"$_UP_PF_LOG"; then
+        _UP_PF_WHY="预检端口被抢占（判不了，重试无意义）"; return 2
+      fi
+      if grep -aq "nft \[\|Netlink\|operation not permitted\|permission denied" <<<"$_UP_PF_LOG"; then
+        _UP_PF_WHY="新内核因本机环境限制而启动失败（非配置语法问题），判不了"; return 2
+      fi
+      return 1 ;;
+    *)
+      _UP_PF_WHY="8s 内既没看到 'server up and running' 也没看到 FATAL（二进制跑不起来？），判不了"
+      return 2 ;;
+  esac
+}
+
+# ------------------------------------------------------------------ 目标版本解析
+# 结果写全局：_UP_VER/_UP_TAG/_UP_ASSET/_UP_URL/_UP_DIGEST/_UP_SIZE/
+#            _UP_HASHES_URL/_UP_PUBLISHED
+# 返回 0 成功 / 3 架构不支持 / 4 版本不存在 / 7 取不到上游（网络/缺 curl）
+_kctl_upgrade_resolve() {  # $1=latest|版本号
+  local target="$1" base arch f code rc
+  base="${HY2_UPGRADE_API:-https://api.github.com/repos/apernet/hysteria}"
+  arch="$(_kctl_upgrade_arch)"
+  if [[ -z "$arch" ]]; then
+    _UP_RESOLVE_ERR="不支持的 CPU 架构: $(uname -m 2>/dev/null)（上游没有这个架构的产物）"
+    return 3
+  fi
+  command -v curl >/dev/null 2>&1 || { _UP_RESOLVE_ERR="缺少 curl，无法查询上游 release"; return 7; }
+  local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/hy2-upgrade-resolve.XXXXXX" 2>/dev/null)" || {
+    _UP_RESOLVE_ERR="无法创建临时目录"; return 7; }
+  f="$tmp/release.json"
+  if [[ "$target" == "latest" ]]; then
+    code="$(curl -sSL -m "${HY2_UPGRADE_NET_TIMEOUT:-30}" -o "$f" -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' "$base/releases/latest" 2>"$tmp/err")"
+  else
+    code="$(curl -sSL -m "${HY2_UPGRADE_NET_TIMEOUT:-30}" -o "$f" -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' "$base/releases/tags/app/v${target}" 2>"$tmp/err")"
+  fi
+  rc=$?
+  if (( rc != 0 )); then
+    _UP_RESOLVE_ERR="访问上游 release 失败（curl rc=$rc）：$(tail -n2 "$tmp/err" 2>/dev/null | tr '\n' ' ')"
+    rm -rf "$tmp"; return 7
+  fi
+  case "$code" in
+    200) : ;;
+    404)
+      if [[ "$target" == "latest" ]]; then
+        _UP_RESOLVE_ERR="上游没有 latest release"
+      else
+        _UP_RESOLVE_ERR="版本不存在: $target（上游 tag 形如 app/v$target）"
+      fi
+      rm -rf "$tmp"; return 4 ;;
+    *)
+      _UP_RESOLVE_ERR="上游返回 HTTP $code（$(head -c 160 "$f" 2>/dev/null | tr '\n' ' ')）"
+      rm -rf "$tmp"; return 7 ;;
+  esac
+  local parsed
+  parsed="$(python3 - "$f" "$arch" <<'PY'
+import json, sys
+path, arch = sys.argv[1], sys.argv[2]
+try:
+    doc = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(json.dumps({"error": "bad_json", "message": str(e)})); raise SystemExit(0)
+tag = str(doc.get("tag_name") or "")
+ver = tag
+if ver.startswith("app/v"):
+    ver = ver[5:]
+elif ver.startswith("v"):
+    ver = ver[1:]
+assets = {a.get("name"): a for a in (doc.get("assets") or []) if isinstance(a, dict)}
+want = "hysteria-linux-%s" % arch
+a = assets.get(want)
+if a is None:
+    print(json.dumps({"error": "asset_missing", "asset": want,
+                      "available": sorted(k for k in assets if k.startswith("hysteria-linux"))}))
+    raise SystemExit(0)
+dig = str(a.get("digest") or "")
+if dig.startswith("sha256:"):
+    dig = dig[7:]
+print(json.dumps({
+    "version": ver, "tag": tag, "asset": want,
+    "url": a.get("browser_download_url") or "", "digest": dig.lower(),
+    "size": a.get("size") or 0, "published": doc.get("published_at") or "",
+    "hashes_url": (assets.get("hashes.txt") or {}).get("browser_download_url") or "",
+}))
+PY
+)"
+  rm -rf "$tmp"
+  local ver; ver="$(_json_field "$parsed" version)"
+  if [[ -z "$ver" ]]; then
+    _UP_RESOLVE_ERR="上游 release 解析失败: $(printf '%s' "$parsed" | head -c 200)"
+    return 7
+  fi
+  _UP_VER="$ver"
+  _UP_TAG="$(_json_field "$parsed" tag)"
+  _UP_ASSET="$(_json_field "$parsed" asset)"
+  _UP_URL="$(_json_field "$parsed" url)"
+  _UP_DIGEST="$(_json_field "$parsed" digest)"
+  _UP_SIZE="$(_json_field "$parsed" size)"
+  _UP_HASHES_URL="$(_json_field "$parsed" hashes_url)"
+  _UP_PUBLISHED="$(_json_field "$parsed" published)"
+  [[ -n "$_UP_URL" ]] || { _UP_RESOLVE_ERR="上游 release 里没有该架构的下载地址（$_UP_ASSET）"; return 3; }
+  return 0
+}
+
+# 下载失败的产物一律删掉（不留半截二进制给下一次误用）
+_kctl_upgrade_download() {  # $1=url $2=输出文件
+  local url="$1" out="$2" rc
+  curl -fL --retry 2 --retry-delay 1 --connect-timeout 15 -m "${HY2_UPGRADE_DL_TIMEOUT:-600}" \
+    -o "$out" -H 'Accept: application/octet-stream' "$url" 2>"$out.err"
+  rc=$?
+  if (( rc != 0 )) || [[ ! -s "$out" ]]; then
+    _UP_DL_ERR="下载失败（curl rc=$rc）：$(tail -n2 "$out.err" 2>/dev/null | tr '\n' ' ')"
+    rm -f "$out" "$out.err"
+    return 1
+  fi
+  rm -f "$out.err"
+  return 0
+}
+
+# hashes.txt 兜底（个别 release 的 asset 没有 digest 字段时）：
+# 格式 "<sha256>  build/<文件名>"
+_kctl_upgrade_sha_from_hashes() {  # $1=hashes.txt URL $2=asset 名
+  [[ -n "$1" ]] || return 0
+  curl -fsSL -m "${HY2_UPGRADE_NET_TIMEOUT:-30}" "$1" 2>/dev/null \
+    | awk -v n="$2" '$2 == "build/" n {print tolower($1); exit}'
+}
+
+# ------------------------------------------------------------------ 语义版本比较
+# 输出 -1 / 0 / 1；解析不了给空（调用方据此拒绝比较，不猜）
+_kctl_upgrade_vercmp() {  # $1 $2
+  python3 - "$1" "$2" <<'PY' 2>/dev/null || true
+import re, sys
+
+
+def norm(v):
+    v = (v or "").strip().lstrip("vV")
+    m = re.match(r'^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$', v)
+    if not m:
+        return None
+    return tuple(int(x or 0) for x in m.groups())
+
+
+a, b = norm(sys.argv[1]), norm(sys.argv[2])
+if a is None or b is None:
+    raise SystemExit(0)
+print(-1 if a < b else (0 if a == b else 1))
+PY
+}
+
+# ------------------------------------------------------------------ 状态采集
+# 采集"某阶段的单元状态"：单元 → active 状态 + MainPID + 节点 yaml/首端口。
+# 结果落 snapshot-<phase>.json；"before" 那份就是回退后的复核基准。
+_kctl_upgrade_snapshot() {  # $1=before|after
+  local phase="$1"
+  python3 - "$(_kctl_etc_dir)" "$_UP_WORK" "$phase" "$(_kctl_upgrade_units_list | tr '\n' ' ')" <<'PY'
+import json, os, re, subprocess, sys
+
+etc, work, phase, units_s = sys.argv[1:5]
+units = [u for u in units_s.split() if u]
+
+
+def sh(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+
+
+def node_of(unit):
+    if unit == "hysteria-server":
+        return "default"
+    return unit.split("@", 1)[1] if "@" in unit else unit
+
+
+def node_file(name):
+    return os.path.join(etc, "config.yaml" if name == "default" else name + ".yaml")
+
+
+def first_port(path):
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception:
+        return None
+    m = re.search(r'^[ \t]*listen:[ \t]*(.+)$', text, flags=re.M)
+    if not m:
+        return None
+    raw = m.group(1).split("#", 1)[0].strip().strip('"').strip("'")
+    part = raw.rsplit(":", 1)[-1]
+    rng = re.match(r'^(\d+)(?:-(\d+))?$', part)
+    return int(rng.group(1)) if rng else None
+
+
+rows = []
+for u in sorted(units):
+    n = node_of(u)
+    f = node_file(n)
+    rows.append({"unit": u, "node": n, "file": f, "exists": os.path.isfile(f),
+                 "state": sh(["systemctl", "is-active", u + ".service"]) or "unknown",
+                 "pid": sh(["systemctl", "show", "-p", "MainPID", "--value", u + ".service"]),
+                 "port": first_port(f)})
+json.dump(rows, open(os.path.join(work, "snapshot-%s.json" % phase), "w", encoding="utf-8"),
+          ensure_ascii=False)
+print(len(rows))
+PY
+}
+
+# units.json：把"升级前快照 + 每个单元的重启结果"合成前端直接可画的一张表
+_kctl_upgrade_render_units() {  # $1=before|after
+  python3 - "$_UP_WORK" <<'PY'
+import json, os, sys
+
+work = sys.argv[1]
+
+
+def load(name, default):
+    try:
+        return json.load(open(os.path.join(work, name), encoding="utf-8"))
+    except Exception:
+        return default
+
+
+before = load("snapshot-before.json", [])
+after = load("snapshot-after.json", [])
+restarts = {}
+for name in os.listdir(work):
+    if name.startswith("restart-") and name.endswith(".json"):
+        r = load(name, None)
+        if isinstance(r, dict) and r.get("unit"):
+            restarts[r["unit"]] = r
+by_unit = {r.get("unit"): r for r in after}
+try:
+    rollback_done = set(l.strip() for l in
+                        open(os.path.join(work, "rollback-restarted.txt"), encoding="utf-8")
+                        if l.strip())
+except Exception:
+    rollback_done = set()
+rows = []
+for r in before:
+    u = r.get("unit")
+    rr = restarts.get(u) or {}
+    now = by_unit.get(u) or {}
+    rows.append({
+        "name": (u if u.endswith(".service") else u + ".service"),
+        "unit": u,
+        "node": r.get("node"),
+        "kind": "default" if r.get("node") == "default" else "instance",
+        "state_before": r.get("state"),
+        "state_after": (now.get("state") or rr.get("state_after") or r.get("state")),
+        "left_untouched": r.get("state") != "active" and not rr,
+        "rollback_restarted": u in rollback_done,
+        "restarted": bool(rr),
+        "restart_ms": rr.get("restart_ms"),
+        "verify_ok": rr.get("verify_ok"),
+        "port": r.get("port"),
+        "port_listening": rr.get("port_listening"),
+        "pid_after": (now.get("pid") if now else None),
+    })
+json.dump(rows, open(os.path.join(work, "units.json"), "w", encoding="utf-8"), ensure_ascii=False)
+PY
+}
+
+# estimate.json：断流预估（dry-run 与真升级共用）
+_kctl_upgrade_estimate() {
+  local n_active=0 n_all=0 a b
+  _kctl_upgrade_snapshot before >/dev/null 2>&1 || true
+  if [[ -f "$_UP_WORK/snapshot-before.json" ]]; then
+    read -r n_active n_all < <(python3 - "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))
+print(sum(1 for r in rows if r.get("state") == "active"), len(rows))
+PY
+)
+  fi
+  [[ -n "${n_active:-}" ]] || n_active=0
+  [[ -n "${n_all:-}" ]] || n_all=0
+  local restart_units
+  restart_units="$(python3 - "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+try:
+    rows = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    rows = []
+print(json.dumps([r.get("unit") for r in rows if r.get("state") == "active"], ensure_ascii=False))
+PY
+)"
+  python3 - "$_UP_WORK/estimate.json" "$n_active" "$n_all" "${restart_units:-[]}" <<'PY'
+import json, sys
+path, active, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+try:
+    restart_units = json.loads(sys.argv[4])
+except Exception:
+    restart_units = []
+# 单节点断流按 2026-12-07 RN 实测（2.12.3→2.14.0）取 2.5s 上界：
+# 判据是 is-active 稳定 1.5s + 端口在听，实测重启 + 握手在 1.2~2.5s 之间。
+per = 2500
+json.dump({"active_units": active, "units": total,
+           "per_unit_ms": per, "sequential_ms": per * active,
+           "mode": "serial", "restart_units": restart_units,
+           "note": ("逐个单元串行重启：单节点断流上界≈%dms（2026-12-07 RN 实测：restart+is-active 稳 1.5s "
+                    "合计 1.8~2.2s，UDP 端口空窗 0.1~0.3s），全部单元累计≈%.1fs；"
+                    "只重启**升级前是 active** 的 %d 个单元（停着的实例保持停着，不启动）")
+                   % (per, per * active / 1000.0, active)},
+          open(path, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+}
+
+# ------------------------------------------------------------------ 输出
+# data 由工作目录里的 JSON + _UP_* 标量组成：五种终态走同一段代码，字段永远齐。
+_kctl_upgrade_data_json() {
+  _kctl_upgrade_collect_common
+  python3 - "$_UP_WORK" \
+     "${_UP_CODE:-OK}" "${_UP_DRY:-0}" "${_UP_STAGE:-}" "${_UP_REASON:-}" "${_UP_CHANGED:-false}" \
+     "${_UP_FROM:-}" "${_UP_TO:-}" "${_UP_TAG:-}" "${_UP_ASSET:-}" \
+     "${_UP_BIN:-}" "${_UP_BAK:-}" "${_UP_BAK_DIR:-}" "${_UP_SHA_BEFORE:-}" "${_UP_SHA_AFTER:-}" \
+     "${_UP_ROLLED:-false}" "${_UP_RB_VERIFIED:-false}" "${_UP_RB_SHA:-}" "${_UP_KERNEL_ERR:-}" \
+     "${_UP_VERIFY_MODE:-}" "${_UP_VERIFY_EXPECT:-}" "${_UP_DIGEST:-}" "${_UP_SIZE:-}" \
+     "${_UP_PUBLISHED:-}" "${_UP_URL:-}" "${_UP_DL_URL:-}" "${_UP_ELAPSED_MS:-0}" \
+     "${_UP_LOCK:-}" "${_UP_UPGRADABLE:-}" <<'PY'
+import json, os, sys
+
+(work, code, dry, stage, reason, changed, frm, to, tag, asset, binary, bak, bak_dir,
+ sha_before, sha_after, rolled, rb_verified, rb_sha, kernel_err, verify_mode,
+ verify_expect, digest, size, published, url, dl_url, elapsed_ms, lock,
+ upgradable) = (sys.argv[1:] + [""] * 29)[:29]
+
+
+def load(name, default):
+    p = os.path.join(work, name)
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def num(v):
+    try:
+        return int(v)
+    except Exception:
+        return 0
+
+
+data = {
+    "code": code,
+    "dry_run": dry == "1",
+    "upgradable": (upgradable == "true" if upgradable else None),
+    "stage": stage,
+    "reason": reason,
+    "changed": changed == "true",
+    "from_version": frm,
+    "to_version": to,
+    "target_tag": tag,
+    "asset": asset,
+    "binary_path": binary,
+    "binary_sha256_before": sha_before,
+    "binary_sha256_after": sha_after,
+    "binary_backup": bak,
+    "backup_dir": bak_dir,
+    "units": load("units.json", []),
+    "per_node": load("per_node.json", []),
+    "rolled_back": rolled == "true",
+    "rollback_verified": rb_verified == "true",
+    "rollback_sha256": rb_sha,
+    "kernel_error": kernel_err,
+    "errors": load("errors.json", []),
+    "log_tail": load("log_tail.json", []),
+    "verify": {"mode": verify_mode, "expected_sha256": verify_expect,
+               "upstream_digest": digest, "size": num(size),
+               "published_at": published, "asset_url": url, "download_url": dl_url},
+    "estimate": load("estimate.json", {}),
+    "manual_commands": load("manual_commands.json", []),
+    "elapsed_ms": num(elapsed_ms),
+    "lock": lock,
+    "notes": load("notes.json", []),
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+}
+
+# 统一收尾：$1=code $2=ok(true|false) $3=message → 打印一份合法 doc 并返回退出码
+_kctl_upgrade_finish() {  # $1=code $2=ok $3=message
+  local code="$1" ok="$2" msg="$3" doc rc
+  doc="$(_kctl_upgrade_data_json)"
+  case "$code" in
+    OK)   rc=0 ;;
+    NOOP) rc=0 ;;
+    PREFLIGHT_FAILED) rc=5 ;;
+    ROLLED_BACK) rc=1 ;;
+    ROLLBACK_FAILED) rc=1 ;;
+    *) rc=1 ;;
+  esac
+  if [[ "$code" == "OK" || "$code" == "NOOP" ]]; then
+    if [[ "${JSON:-0}" == "1" ]]; then
+      python3 - "$doc" "$code" "$msg" "${_KCTL_SCHEMA:-1}" "${_KCTL_PROJECT:-hysteria2}" <<'PY'
+import json, sys
+data, code, msg, schema, project = sys.argv[1:6]
+print(json.dumps({"ok": True, "code": code, "message": msg, "data": json.loads(data),
+                  "meta": {"schema": int(schema), "project": project}}, ensure_ascii=False))
+PY
+    else
+      _human "$(python3 - "$doc" "$code" "$msg" "${_KCTL_SCHEMA:-1}" "${_KCTL_PROJECT:-hysteria2}" <<'PY'
+import json, sys
+data, code, msg, schema, project = sys.argv[1:6]
+print(json.dumps({"ok": True, "code": code, "message": msg, "data": json.loads(data),
+                  "meta": {"schema": int(schema), "project": project}}, ensure_ascii=False))
+PY
+)"
+    fi
+    return "$rc"
+  fi
+  _json_fail "$code" "$msg" "$doc" "$rc"
+  return "$rc"
+}
+
+# 预检/备份/下载阶段失败：生产未动（code=PREFLIGHT_FAILED / exit 5）
+_kctl_upgrade_finish_preflight() {  # $1=message
+  _UP_CODE="PREFLIGHT_FAILED"
+  _UP_CHANGED="false"
+  _UP_ROLLED="false"
+  _UP_ELAPSED_MS=$(( $(_kctl_upgrade_now_ms) - ${_UP_T0:-$(_kctl_upgrade_now_ms)} ))
+  _kctl_upgrade_snapshot before >/dev/null 2>&1 || true
+  _kctl_upgrade_render_units
+  _kctl_upgrade_finish PREFLIGHT_FAILED false "$1"
+}
+
+# 公共字段落盘（errors/log_tail/notes/per_node/units/estimate/manual_commands）
+_kctl_upgrade_collect_common() {
+  [[ -n "${_UP_WORK:-}" ]] || return 0
+  [[ -n "${_UP_ERRORS_EXTRA:-}" ]] && { printf '%s' "$_UP_ERRORS_EXTRA" >>"$_UP_WORK/errors.txt"; _UP_ERRORS_EXTRA=""; }
+  python3 - "$_UP_WORK" "${_UP_KERNEL_ERR:-}" <<'PY'
+import json, os, sys
+work, kernel_err = sys.argv[1], sys.argv[2]
+
+
+def lines(name):
+    try:
+        return [l for l in open(os.path.join(work, name), encoding="utf-8").read().splitlines()
+                if l.strip()]
+    except Exception:
+        return []
+
+
+errs = lines("errors.txt")
+tail = lines("log_tail.txt")
+if kernel_err:
+    tail += [l for l in kernel_err.splitlines() if l.strip()][-20:]
+json.dump(errs, open(os.path.join(work, "errors.json"), "w", encoding="utf-8"), ensure_ascii=False)
+json.dump(tail, open(os.path.join(work, "log_tail.json"), "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  local f
+  for f in notes.json per_node.json manual_commands.json; do
+    [[ -f "$_UP_WORK/$f" ]] || printf '[]' >"$_UP_WORK/$f"
+  done
+  [[ -f "$_UP_WORK/units.json" ]] || printf '[]' >"$_UP_WORK/units.json"
+  [[ -f "$_UP_WORK/estimate.json" ]] || printf '{}' >"$_UP_WORK/estimate.json"
+}
+
+# ------------------------------------------------------------------ 回退
+# 回退 = 备份二进制换回来 + daemon-reload + 重启**升级前是 active 的每一个**单元 +
+# 复核"单元状态回到升级前 + 端口在听"。已经重启过的单元也要再重启一次（它们现在
+# 加载的是新二进制）—— 这是"回到升级前状态"与"只把文件换回来"的区别。
+_kctl_upgrade_rollback() {  # $1=触发原因
+  local reason="$1"
+  _UP_ROLLED="true"
+  _UP_STAGE="rollback"
+  _kctl_upgrade_progress rollback 88 "自动回退: $reason"
+  _kctl_upgrade_add_error "回退原因: $reason"
+  local rb_err=""
+  if [[ -z "${_UP_BAK:-}" || ! -s "$_UP_BAK" ]]; then
+    rb_err="备份不存在: ${_UP_BAK:-}（无法自动回退）"
+  else
+    if install -m 0755 -- "$_UP_BAK" "${_UP_BIN}.pcc-rollback-$$" 2>/dev/null \
+       && mv -f -- "${_UP_BIN}.pcc-rollback-$$" "$_UP_BIN" 2>/dev/null; then
+      :
+    else
+      rm -f -- "${_UP_BIN}.pcc-rollback-$$" 2>/dev/null
+      rb_err="把备份换回 $_UP_BIN 失败"
+    fi
+  fi
+  _UP_RB_SHA="$(_kctl_upgrade_sha "$_UP_BIN")"
+  if [[ -n "$_UP_SHA_BEFORE" && "$_UP_RB_SHA" != "$_UP_SHA_BEFORE" ]]; then
+    rb_err="${rb_err:+$rb_err；}回退后二进制 sha256 与升级前不一致（期望 $_UP_SHA_BEFORE 实际 ${_UP_RB_SHA:-空}）"
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  local u state_before
+  while IFS=$'\t' read -r u state_before; do
+    [[ -n "$u" ]] || continue
+    [[ "$state_before" == "active" ]] || continue
+    _kctl_upgrade_progress rollback 92 "回退: 重启 ${u}.service"
+    systemctl restart "$u.service" >/dev/null 2>&1 || true
+    _kctl_upgrade_wait_active "$u" 1500 25 || true
+    printf '%s\n' "$u" >>"$_UP_WORK/rollback-restarted.txt" 2>/dev/null || true
+  done < <(python3 - "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    print("%s\t%s" % (r.get("unit", ""), r.get("state", "")))
+PY
+)
+  _kctl_upgrade_snapshot after >/dev/null 2>&1 || true
+  _kctl_upgrade_render_units
+  local mismatch port_bad
+  mismatch="$(python3 - "$_UP_WORK/snapshot-before.json" "$_UP_WORK/snapshot-after.json" <<'PY'
+import json, sys
+before = {r["unit"]: r for r in json.load(open(sys.argv[1], encoding="utf-8"))}
+after = {r["unit"]: r for r in json.load(open(sys.argv[2], encoding="utf-8"))}
+bad = []
+for u, b in before.items():
+    a = after.get(u) or {}
+    if a.get("state") != b.get("state"):
+        bad.append("%s:%s→%s" % (u, b.get("state"), a.get("state")))
+print(",".join(bad))
+PY
+)"
+  port_bad="$(python3 - "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))
+ports = set()
+for path in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        for line in open(path, encoding="utf-8").read().splitlines()[1:]:
+            f = line.split()
+            if len(f) >= 4 and ":" in f[1]:
+                try:
+                    ports.add(int(f[1].rsplit(":", 1)[1], 16))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+bad = []
+for r in rows:
+    if r.get("state") == "active" and r.get("port"):
+        if int(r["port"]) not in ports:
+            bad.append("%s:%s" % (r.get("unit"), r["port"]))
+print(",".join(bad))
+PY
+)"
+  _UP_RB_VERIFIED="false"
+  if [[ -z "$rb_err" && -z "$mismatch" && -z "$port_bad" ]]; then _UP_RB_VERIFIED="true"; fi
+  _UP_ELAPSED_MS=$(( $(_kctl_upgrade_now_ms) - ${_UP_T0:-$(_kctl_upgrade_now_ms)} ))
+  if [[ "$_UP_RB_VERIFIED" == "true" ]]; then
+    _UP_CHANGED="false"          # 回到升级前状态 = 没有净变化
+    _UP_SHA_AFTER="$_UP_SHA_BEFORE"
+    _kctl_upgrade_progress rollback 100 "已回退并复核"
+    _kctl_upgrade_finish ROLLED_BACK false \
+      "升级失败（$reason）→ 已自动回退到 $_UP_FROM，全部单元复核回到升级前状态"
+    return 1
+  fi
+  _UP_STAGE="rollback"
+  _kctl_upgrade_add_error "${rb_err:-回退后复核未通过}"
+  [[ -n "$mismatch" ]] && _kctl_upgrade_add_error "回退后状态与升级前不一致: $mismatch"
+  [[ -n "$port_bad" ]] && _kctl_upgrade_add_error "回退后端口未监听: $port_bad"
+  _kctl_upgrade_manual_commands
+  _kctl_upgrade_finish ROLLBACK_FAILED false \
+    "升级失败且自动回退未通过复核：需要人工处理（data.manual_commands 可直接粘贴）"
+  return 1
+}
+
+# 手工命令：回滚失败时用户能照着救回来（路径都是本次真实路径，不猜）
+_kctl_upgrade_manual_commands() {
+  python3 - "$_UP_WORK/manual_commands.json" "${_UP_BAK:-}" "${_UP_BIN:-}" \
+    "${_UP_BAK_DIR:-}" "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+path, bak, binary, bak_dir, snap = sys.argv[1:6]
+try:
+    rows = json.load(open(snap, encoding="utf-8"))
+except Exception:
+    rows = []
+units = [r["unit"] + ".service" if not r["unit"].endswith(".service") else r["unit"]
+         for r in rows if r.get("state") == "active"]
+cmds = []
+if bak and binary:
+    cmds.append("install -m 0755 %s %s.pcc-restore && mv -f %s.pcc-restore %s"
+                % (bak, binary, binary, binary))
+cmds.append("systemctl daemon-reload")
+cmds += ["systemctl restart %s" % u for u in units]
+cmds += ["systemctl is-active %s" % u for u in units]
+if binary:
+    cmds.append("%s version" % binary)
+if bak_dir:
+    cmds.append("bash %s/restore.sh" % bak_dir)
+json.dump(cmds, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+}
+
+# 回滚脚本：真出事时人可以照着跑一遍（手工演练留下的那份东西的自动化版本）
+_kctl_upgrade_write_restore_script() {
+  local s="$_UP_BAK_DIR/restore.sh"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '# 内核回滚脚本（kctl server upgrade 自动生成，%s）\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
+    printf '#   把 %s 换回 %s，并重启升级前是 active 的单元。\n' "$_UP_BIN" "$_UP_FROM"
+    printf '#   仅在升级结果异常、而自动回退也没救回来时手工使用。\n'
+    printf 'set -u\n'
+    printf 'BIN=%q\n' "$_UP_BIN"
+    printf 'BAK=%q\n' "$_UP_BAK"
+    printf 'install -m 0755 -- "$BAK" "$BIN.pcc-restore-$$" && mv -f -- "$BIN.pcc-restore-$$" "$BIN" || { echo "替换失败"; exit 1; }\n'
+    printf 'systemctl daemon-reload\n'
+    printf 'rc=0\n'
+    printf 'for u in'
+    local u
+    for u in $(python3 - "$_UP_WORK/snapshot-before.json" <<'PY'
+import json, sys
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    if r.get("state") == "active":
+        print(r.get("unit"))
+PY
+    ); do
+      printf ' %q' "$u"
+    done
+    printf '; do\n'
+    printf '  systemctl restart "$u.service" || rc=1\n'
+    printf '  echo "已重启: $u"\n'
+    printf 'done\n'
+    printf 'echo "回滚完成（rc=$rc）；复核: systemctl is-active <unit>.service / %s version"\n' "$_UP_BIN"
+    printf 'exit $rc\n'
+  } >"$s" 2>/dev/null && chmod 0755 "$s" 2>/dev/null || true
+}
+
+# ------------------------------------------------------------------ 主流程
+_kctl_upgrade_run() {
+  _UP_WORK=""
+  _UP_CODE=""
+  _UP_STAGE=""
+  _UP_REASON=""
+  _UP_CHANGED="false"
+  _UP_ROLLED="false"
+  _UP_RB_VERIFIED="false"
+  _UP_RB_SHA=""
+  _UP_KERNEL_ERR=""
+  _UP_SHA_AFTER=""
+  _UP_UPGRADABLE=""
+  _UP_ERRORS_EXTRA=""
+  [[ -n "${_UP_T0:-}" ]] || _UP_T0="$(_kctl_upgrade_now_ms)"
+
+  # ---- 1. 前置：root / 已安装 / systemd / 二进制 ----
+  if [[ "${_UP_DRY:-0}" != "1" ]]; then
+    _kctl_require_root || return 6
+  fi
+  _kctl_require_installed || return 7
+  if [[ -z "${HY2_ROOT:-}" ]] && ! command -v systemctl >/dev/null 2>&1; then
+    _json_fail UNSUPPORTED "本机没有 systemd（systemctl 不存在）：内核升级要靠 systemctl 重启单元" \
+      '{"stage":"precheck"}' 3
+    return 3
+  fi
+  _UP_BIN="$(_kctl_bin_path)"
+  if [[ -z "$_UP_BIN" ]]; then
+    _json_fail NOT_FOUND "找不到已安装的 hysteria 二进制（/usr/local/bin/hysteria 等）" \
+      '{"stage":"precheck"}' 4
+    return 4
+  fi
+  _UP_SHA_BEFORE="$(_kctl_upgrade_sha "$_UP_BIN")"
+  _UP_FROM="$(_kctl_upgrade_ver_of_bin "$_UP_BIN")"
+  [[ -n "$_UP_FROM" ]] || _UP_FROM="unknown"
+
+  # ---- 2. 并发锁：同一时间只允许一个升级在跑（两个人同时点也不会互相踩） ----
+  _UP_LOCK=""
+  if [[ "${_UP_DRY:-0}" != "1" ]]; then
+    local lockf="${HY2_UPGRADE_LOCK:-/tmp/.hy2-kernel-upgrade.lock}" lockfd=""
+    if command -v flock >/dev/null 2>&1 && exec {lockfd}>"$lockf" 2>/dev/null; then
+      if ! flock -n "$lockfd" 2>/dev/null; then
+        _json_fail CONFLICT "另一个内核升级正在进行（锁 $lockf）：等它结束再试" \
+          '{"stage":"lock","lock":"/tmp/.hy2-kernel-upgrade.lock"}' 5
+        return 5
+      fi
+      _UP_LOCK="$lockf"
+    fi
+  fi
+
+  _UP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/hy2-kernel-upgrade.XXXXXX" 2>/dev/null)" || {
+    _json_fail DEPENDENCY_MISSING "无法创建临时工作目录" 'null' 7; return 7; }
+  chmod 700 "$_UP_WORK" 2>/dev/null || true    # 预检候选里有 auth 口令，别让别的用户读到
+  : >"$_UP_WORK/errors.txt"
+  : >"$_UP_WORK/log_tail.txt"
+
+  # ---- 3. 目标版本 ----
+  _UP_STAGE="resolve"
+  _kctl_upgrade_progress resolve 8 "解析目标版本"
+  local want_sha=""
+  if [[ -n "${_UP_FROM_FILE:-}" ]]; then
+    _UP_VER="$(_kctl_upgrade_ver_of_bin "$_UP_FROM_FILE")"
+    _UP_VERIFY_MODE="local-file"
+    _UP_VERIFY_EXPECT="$(_kctl_upgrade_sha "$_UP_FROM_FILE")"
+    _UP_ASSET="$(basename "$_UP_FROM_FILE")"
+    _UP_STAGE="verify"
+    if [[ -z "$_UP_VER" ]]; then
+      _UP_REASON="binary_unreadable"
+      _kctl_upgrade_add_error "本地产物跑不起来或没有 Version 行: $_UP_FROM_FILE"
+      _kctl_upgrade_finish_preflight "本地产物不是可用的 hysteria 二进制，已中止（生产未动）"
+      return 5
+    fi
+    if [[ -n "${_UP_SHA_ARG:-}" && "${_UP_SHA_ARG,,}" != "$_UP_VERIFY_EXPECT" ]]; then
+      _UP_REASON="checksum_mismatch"
+      _kctl_upgrade_add_error "本地文件 sha256 与 --sha256 不一致：期望 ${_UP_SHA_ARG,,} 实际 $_UP_VERIFY_EXPECT"
+      _kctl_upgrade_finish_preflight "本地产物校验失败（sha256 不一致），已中止（生产未动）"
+      return 5
+    fi
+    want_sha="$_UP_VERIFY_EXPECT"
+  else
+    _kctl_upgrade_resolve "$_UP_TO"
+    local rrc=$?
+    if (( rrc != 0 )); then
+      local rcode="NETWORK_ERROR"
+      (( rrc == 4 )) && rcode="VERSION_NOT_FOUND"
+      _json_fail "$rcode" "${_UP_RESOLVE_ERR:-解析目标版本失败}" \
+        "$(python3 - "$_UP_TO" <<'PY'
+import json, sys
+print(json.dumps({"stage": "resolve", "requested": sys.argv[1]}))
+PY
+)" "$rrc"
+      return "$rrc"
+    fi
+    _UP_VERIFY_MODE="release-digest"
+    _UP_VERIFY_EXPECT="$_UP_DIGEST"
+    if [[ -z "$_UP_VERIFY_EXPECT" ]]; then
+      _UP_VERIFY_EXPECT="$(_kctl_upgrade_sha_from_hashes "$_UP_HASHES_URL" "$_UP_ASSET")"
+    fi
+    if [[ -z "$_UP_VERIFY_EXPECT" ]]; then
+      _UP_STAGE="verify"; _UP_REASON="digest_unavailable"
+      _kctl_upgrade_add_error "上游 release 既没有 asset digest 也没有 hashes.txt：无法校验，按规矩拒绝安装（不装作校验过）"
+      _kctl_upgrade_finish_preflight "上游没有可用的 sha256，拒绝安装未校验的二进制（生产未动）"
+      return 5
+    fi
+    want_sha="$_UP_VERIFY_EXPECT"
+  fi
+  _UP_TO="$_UP_VER"
+
+  # ---- 4. 降级闸门（要显式 --allow-downgrade） ----
+  if [[ -z "${_UP_FROM_FILE:-}" && "$_UP_FROM" != "unknown" ]]; then
+    local cmp; cmp="$(_kctl_upgrade_vercmp "$_UP_TO" "$_UP_FROM")"
+    if [[ "$cmp" == "-1" && "${_UP_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+      _UP_REASON="downgrade_refused"
+      _UP_STAGE="resolve"
+      _json_fail CONFLICT \
+        "目标版本 $_UP_TO 低于当前 $_UP_FROM：降级必须显式带 --allow-downgrade" \
+        "$(python3 - "$_UP_FROM" "$_UP_TO" <<'PY'
+import json, sys
+print(json.dumps({"stage": "resolve", "from_version": sys.argv[1], "to_version": sys.argv[2],
+                  "hint": "kctl server upgrade --to %s --allow-downgrade" % sys.argv[2]}))
+PY
+)" 5
+      return 5
+    fi
+  fi
+
+  # ---- 5. 同产物 → NOOP（在**下载之前**用上游 digest 判掉：不浪费 25MB，也不重启） ----
+  _kctl_upgrade_estimate
+  if [[ -n "$want_sha" && "$want_sha" == "$_UP_SHA_BEFORE" && "${_UP_REINSTALL:-0}" != "1" ]]; then
+    _UP_STAGE="noop"
+    _UP_REASON="same_artifact"
+    _UP_UPGRADABLE="false"
+    _UP_CODE="NOOP"
+    _UP_CHANGED="false"
+    _kctl_upgrade_render_units
+    _kctl_upgrade_progress noop 100 "目标产物与当前二进制完全相同，无需动作"
+    _UP_ELAPSED_MS=$(( $(_kctl_upgrade_now_ms) - _UP_T0 ))
+    if [[ "${_UP_DRY:-0}" == "1" ]]; then
+      _UP_STAGE="dry-run"
+      _kctl_upgrade_finish NOOP true \
+        "可升级=false：当前 $_UP_FROM 就是目标版本，且产物 sha256 与线上二进制相同（${_UP_SHA_BEFORE:0:12}…）→ 不会下载/替换/重启；要演练完整升级路径加 --reinstall"
+    else
+      _kctl_upgrade_finish NOOP true \
+        "已是目标版本且产物一致：没有下载、没有替换、没有重启（要强制重装同版本请加 --reinstall）"
+    fi
+    return $?
+  fi
+
+  # ---- dry-run：只读预演（不下载、不替换、不重启、不写任何生产文件） ----
+  if [[ "${_UP_DRY:-0}" == "1" ]]; then
+    _UP_UPGRADABLE="true"
+    _UP_CODE="OK"
+    _UP_STAGE="dry-run"
+    _UP_ELAPSED_MS=$(( $(_kctl_upgrade_now_ms) - _UP_T0 ))
+    _kctl_upgrade_render_units
+    _kctl_upgrade_progress dry-run 100 "只读预演：未下载、未替换、未重启"
+    _kctl_upgrade_finish OK true \
+      "可升级=true：$([[ "$_UP_FROM" == "unknown" ]] && echo '当前版本未知' || echo "当前 $_UP_FROM") → 目标 $_UP_TO（未做任何改动）"
+    return $?
+  fi
+
+  # ---- 6. 下载 ----
+  _UP_STAGE="download"
+  _kctl_upgrade_progress download 22 "下载 $_UP_ASSET"
+  if [[ -n "${_UP_FROM_FILE:-}" ]]; then
+    if ! cp -f -- "$_UP_FROM_FILE" "$_UP_WORK/artifact" 2>/dev/null; then
+      _UP_REASON="download_failed"
+      _kctl_upgrade_add_error "复制本地产物失败: $_UP_FROM_FILE"
+      _kctl_upgrade_finish_preflight "本地产物读取失败，已中止（生产未动）"
+      return 5
+    fi
+    _UP_DL_URL="file://$_UP_FROM_FILE"
+  else
+    _UP_DL_URL="${HY2_UPGRADE_ASSET_URL:-$_UP_URL}"
+    if ! _kctl_upgrade_download "$_UP_DL_URL" "$_UP_WORK/artifact"; then
+      _UP_REASON="download_failed"
+      _kctl_upgrade_add_error "${_UP_DL_ERR:-下载失败}"
+      _kctl_upgrade_finish_preflight "下载失败，已中止（生产未动）"
+      return 5
+    fi
+  fi
+
+  # ---- 7. 校验 sha256（与上游 release digest 比对） + 产物自证版本 ----
+  _UP_STAGE="verify"
+  _kctl_upgrade_progress verify 38 "校验 sha256"
+  local got; got="$(_kctl_upgrade_sha "$_UP_WORK/artifact")"
+  if [[ -z "$got" ]]; then
+    _UP_REASON="checksum_failed"
+    _kctl_upgrade_add_error "算不出产物 sha256"
+    _kctl_upgrade_finish_preflight "产物无法校验，已中止（生产未动）"
+    return 5
+  fi
+  if [[ -n "$want_sha" && "$got" != "$want_sha" ]]; then
+    _UP_REASON="checksum_mismatch"
+    _kctl_upgrade_add_error "sha256 不一致：期望 $want_sha 实际 $got（产物被替换/镜像损坏，已丢弃，未安装）"
+    rm -f -- "$_UP_WORK/artifact"
+    _kctl_upgrade_finish_preflight "sha256 与上游 release digest 不一致：已中止（生产未动）"
+    return 5
+  fi
+  _UP_SHA_AFTER="$got"
+  chmod 0755 "$_UP_WORK/artifact" 2>/dev/null || true
+  local artver; artver="$(_kctl_upgrade_ver_of_bin "$_UP_WORK/artifact")"
+  if [[ -n "${_UP_FROM_FILE:-}" ]]; then
+    _UP_VER="$artver"; _UP_TO="$artver"
+  fi
+  if [[ "$artver" != "$_UP_TO" ]]; then
+    _UP_REASON="version_mismatch"
+    _kctl_upgrade_add_error "产物自称版本 '${artver:-无法执行}'，与目标 $_UP_TO 不一致（上游产物错/被替换）"
+    _kctl_upgrade_finish_preflight "产物版本与目标不一致，已中止（生产未动）"
+    return 5
+  fi
+
+  # ---- 8. 配置预检：**每个节点的 yaml 都用新二进制真解析一次**，任一失败即中止 ----
+  _UP_STAGE="preflight"
+  _kctl_upgrade_progress preflight 55 "用新二进制解析每个节点 yaml"
+  local etc u node yaml pfr pfdir port pf_failed=0 pf_ok=0 pf_skip=0
+  etc="$(_kctl_etc_dir)"
+  : >"$_UP_WORK/per_node.ndjson"
+  for u in $(_kctl_upgrade_units_list); do
+    node="$(_kctl_upgrade_unit_node "$u")"
+    yaml="$etc/$([[ "$node" == "default" ]] && echo config.yaml || echo "$node.yaml")"
+    if [[ ! -f "$yaml" ]]; then
+      python3 - "$node" "$yaml" "$u" <<'PY' >>"$_UP_WORK/per_node.ndjson"
+import json, sys
+print(json.dumps({"name": sys.argv[1], "file": sys.argv[2], "unit": sys.argv[3],
+                  "exists": False, "preflight": "skipped",
+                  "reason": "节点 yaml 不存在（配置文件被移走？）",
+                  "config_ok": None, "listen_port": None, "log_tail": []}, ensure_ascii=False))
+PY
+      pf_skip=$((pf_skip + 1))
+      continue
+    fi
+    pfdir="$(mktemp -d "$_UP_WORK/pf-XXXXXX" 2>/dev/null)"
+    _kctl_upgrade_preflight_one "$_UP_WORK/artifact" "$yaml" "$pfdir"
+    pfr=$?
+    port="$(_kctl_upgrade_node_port "$yaml")"
+    case "$pfr" in
+      0) pf_ok=$((pf_ok + 1)) ;;
+      1) pf_failed=$((pf_failed + 1)) ;;
+      *) pf_skip=$((pf_skip + 1)) ;;
+    esac
+    python3 - "$node" "$yaml" "$u" "$pfr" "${_UP_PF_WHY:-}" "${_UP_PF_PORT:-}" \
+             "${_UP_PF_LOG:-}" <<'PY' >>"$_UP_WORK/per_node.ndjson"
+import json, re, sys
+node, path, unit, rc, why, pfport, log = sys.argv[1:8]
+rc = int(rc)
+try:
+    text = open(path, encoding="utf-8", errors="replace").read()
+    m = re.search(r'^[ \t]*listen:[ \t]*(.+)$', text, flags=re.M)
+    raw = m.group(1).split("#", 1)[0].strip().strip('"').strip("'") if m else ""
+    p = raw.rsplit(":", 1)[-1]
+    mm = re.match(r'^(\d+)(?:-(\d+))?$', p)
+    listen_port = int(mm.group(1)) if mm else None
+except Exception:
+    listen_port = None
+print(json.dumps({
+    "name": node, "file": path, "unit": unit, "exists": True,
+    "preflight": {0: "ok", 1: "failed"}.get(rc, "skipped"),
+    "reason": why, "config_ok": (True if rc == 0 else (False if rc == 1 else None)),
+    "listen_port": listen_port,
+    "preflight_port": (int(pfport.split("-")[0]) if pfport and pfport.split("-")[0].isdigit() else None),
+    "log_tail": [l for l in (log or "").splitlines() if l.strip()][-12:],
+}, ensure_ascii=False))
+PY
+    rm -rf "$pfdir"
+  done
+  python3 - "$_UP_WORK/per_node.ndjson" "$_UP_WORK/per_node.json" <<'PY'
+import json, sys
+rows = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        rows.append(json.loads(line))
+    except ValueError:
+        continue
+json.dump(rows, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  if (( pf_failed > 0 )); then
+    local bad
+    bad="$(python3 - "$_UP_WORK/per_node.json" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))
+print(", ".join(str(r.get("name")) for r in rows if r.get("preflight") == "failed"))
+PY
+)"
+    _UP_REASON="config_rejected"
+    _kctl_upgrade_add_error "新二进制解析不了这些节点的配置: $bad（已中止，生产仍是旧内核）"
+    _kctl_upgrade_finish_preflight "配置预检失败：新内核解析不了节点 yaml，已中止（生产未动）"
+    return 5
+  fi
+  if (( pf_ok == 0 && pf_skip > 0 )); then
+    printf '%s' '["配置预检全部被跳过（判不了）：升级会继续，但这一道没起作用；真正的判据是重启后的 is-active + 端口监听，失败会回退"]' \
+      >"$_UP_WORK/notes.json"
+  fi
+
+  # ---- 9. 备份（旧二进制 + 全部单元状态 + 能直接跑的回滚脚本） ----
+  _UP_STAGE="backup"
+  _kctl_upgrade_progress backup 68 "备份旧二进制与单元状态"
+  _UP_BAK_DIR="${HY2_UPGRADE_BAK_DIR:-/tmp/hy2-kernel-backup}/$(_kctl_upgrade_stamp)-${_UP_FROM}"
+  if ! mkdir -p "$_UP_BAK_DIR" 2>/dev/null; then
+    _UP_REASON="backup_failed"
+    _kctl_upgrade_add_error "无法创建备份目录 $_UP_BAK_DIR（没有备份就绝不替换二进制）"
+    _kctl_upgrade_finish_preflight "备份失败，已中止（生产未动）"
+    return 5
+  fi
+  _UP_BAK="$_UP_BAK_DIR/hysteria-${_UP_FROM}"
+  if ! cp -a -- "$_UP_BIN" "$_UP_BAK" 2>/dev/null; then
+    _UP_REASON="backup_failed"
+    _kctl_upgrade_add_error "复制旧二进制到备份失败: $_UP_BAK"
+    _kctl_upgrade_finish_preflight "备份失败，已中止（生产未动）"
+    return 5
+  fi
+  if [[ "$(_kctl_upgrade_sha "$_UP_BAK")" != "$_UP_SHA_BEFORE" ]]; then
+    _UP_REASON="backup_failed"
+    _kctl_upgrade_add_error "备份文件 sha256 与线上二进制不一致（备份不可信，拒绝继续）"
+    _kctl_upgrade_finish_preflight "备份校验失败，已中止（生产未动）"
+    return 5
+  fi
+  _kctl_upgrade_snapshot before >/dev/null 2>&1 || true
+  if [[ -z "$(_kctl_upgrade_units_list)" ]]; then
+    printf '%s' '["本机没有 hysteria-server / hysteria-server@<name> 单元：本次只替换二进制，没有任何单元需要重启"]' \
+      >"$_UP_WORK/notes.json"
+  fi
+  _kctl_upgrade_write_restore_script
+
+  # ---- 10. 原子替换（同目录 install + rename：不会有"半截二进制"窗口） ----
+  _UP_STAGE="replace"
+  _kctl_upgrade_progress replace 76 "替换 $_UP_BIN"
+  local newbin="${_UP_BIN}.pcc-upgrade-$$"
+  if ! install -m 0755 -- "$_UP_WORK/artifact" "$newbin" 2>/dev/null; then
+    rm -f -- "$newbin" 2>/dev/null
+    _UP_REASON="replace_failed"
+    _kctl_upgrade_add_error "无法把新二进制写到 $newbin（磁盘满/只读？）"
+    _kctl_upgrade_finish_preflight "写入新二进制失败，已中止（生产未动）"
+    return 5
+  fi
+  sync 2>/dev/null || true
+  if ! mv -f -- "$newbin" "$_UP_BIN" 2>/dev/null; then
+    rm -f -- "$newbin" 2>/dev/null
+    _UP_REASON="replace_failed"
+    _kctl_upgrade_add_error "原子替换 $_UP_BIN 失败"
+    _kctl_upgrade_finish_preflight "替换二进制失败，已中止（生产未动）"
+    return 5
+  fi
+  _UP_CHANGED="true"
+  _UP_SHA_AFTER="$(_kctl_upgrade_sha "$_UP_BIN")"
+  if [[ -n "$want_sha" && "$_UP_SHA_AFTER" != "$want_sha" ]]; then
+    _UP_REASON="replace_verify_failed"
+    _kctl_upgrade_add_error "替换后二进制 sha256 与期望不一致（期望 $want_sha 实际 $_UP_SHA_AFTER）"
+    _kctl_upgrade_rollback "替换后校验不一致"
+    return 1
+  fi
+
+  # ---- 11. daemon-reload + 逐个重启 active 单元，每个都验证 ----
+  _kctl_upgrade_progress reload 80 "systemctl daemon-reload"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  local before_json="$_UP_WORK/snapshot-before.json" fails=0 t0 t1 ok portv state_before
+  while IFS=$'\t' read -r u state_before; do
+    [[ -n "$u" ]] || continue
+    [[ "$state_before" == "active" ]] || continue      # 升级前没跑 → 不重启，也不改意图
+    _kctl_upgrade_progress restart 84 "重启 ${u}.service"
+    portv="$(python3 - "$before_json" "$u" <<'PY'
+import json, sys
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    if r.get("unit") == sys.argv[2]:
+        print(r.get("port") or ""); break
+PY
+)"
+    t0="$(_kctl_upgrade_now_ms)"; ok=0
+    systemctl restart "$u.service" >/dev/null 2>&1 || ok=1
+    (( ok == 0 )) && { _kctl_upgrade_wait_active "$u" 1500 25 || ok=2; }
+    if (( ok == 0 )) && [[ -n "$portv" ]]; then
+      _kctl_upgrade_port_listening "$portv"
+      case $? in
+        0) : ;;
+        1) ok=3 ;;
+        *) : ;;                      # 判不了（读不到 /proc）→ 不算失败，如实记 null
+      esac
+    fi
+    t1="$(_kctl_upgrade_now_ms)"
+    python3 - "$_UP_WORK/restart-$u.json" "$u" "$state_before" "$ok" "${portv:-}" \
+             "$((t1 - t0))" "$(_kctl_upgrade_unit_state "$u")" "$(_kctl_upgrade_unit_pid "$u")" <<'PY'
+import json, sys
+path, unit, sb, ok, port, ms, sa, pid = sys.argv[1:9]
+json.dump({"unit": unit, "state_before": sb, "state_after": sa, "restarted": True,
+           "verify_ok": int(ok) == 0, "verify_code": int(ok),
+           "port": (int(port) if port.isdigit() else None),
+           "port_listening": (None if not port.isdigit() else int(ok) in (0,)),
+           "restart_ms": int(ms), "pid": pid}, open(path, "w", encoding="utf-8"),
+          ensure_ascii=False)
+PY
+    if (( ok != 0 )); then
+      fails=$((fails + 1))
+      _UP_KERNEL_ERR="$(_kctl_upgrade_kernel_log "$u")"
+      case "$ok" in
+        1) _UP_REASON="restart_failed" ;;
+        2) _UP_REASON="not_stable" ;;
+        3) _UP_REASON="port_not_listening" ;;
+      esac
+      _kctl_upgrade_add_error "重启后验证失败: ${u}.service（$_UP_REASON，端口 ${portv:-n/a}）"
+      [[ -n "$_UP_KERNEL_ERR" ]] && printf '%s\n' "$_UP_KERNEL_ERR" >>"$_UP_WORK/log_tail.txt"
+      break
+    fi
+  done < <(python3 - "$before_json" <<'PY'
+import json, sys
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    print("%s\t%s" % (r.get("unit", ""), r.get("state", "")))
+PY
+)
+  _kctl_upgrade_snapshot after >/dev/null 2>&1 || true
+  _kctl_upgrade_render_units
+
+  if (( fails > 0 )); then
+    _UP_STAGE="restart"
+    _kctl_upgrade_progress verify 86 "重启后验证失败 → 自动回退"
+    _kctl_upgrade_rollback "重启后验证失败: $_UP_REASON"
+    return 1
+  fi
+
+  # ---- 12. 收尾复核：每个重启过的单元都必须 verify_ok ----
+  _UP_STAGE="verify"
+  _kctl_upgrade_progress verify 96 "复核"
+  local allbad
+  allbad="$(python3 - "$_UP_WORK" <<'PY'
+import json, os, sys
+work = sys.argv[1]
+bad = []
+for name in os.listdir(work):
+    if not (name.startswith("restart-") and name.endswith(".json")):
+        continue
+    try:
+        r = json.load(open(os.path.join(work, name), encoding="utf-8"))
+    except Exception:
+        continue
+    if not r.get("verify_ok"):
+        bad.append(r.get("unit"))
+print(",".join(bad))
+PY
+)"
+  if [[ -n "$allbad" ]]; then
+    _UP_REASON="verify_failed"
+    _kctl_upgrade_add_error "复核发现未通过验证的单元: $allbad"
+    _kctl_upgrade_rollback "升级后复核未通过（$allbad）"
+    return 1
+  fi
+  _UP_CODE="OK"
+  _UP_ELAPSED_MS=$(( $(_kctl_upgrade_now_ms) - _UP_T0 ))
+  _kctl_upgrade_progress ok 100 "升级完成: $_UP_FROM → $_UP_TO"
+  _kctl_upgrade_finish OK true "升级成功: $_UP_FROM → $_UP_TO（耗时 ${_UP_ELAPSED_MS}ms）"
+  return 0
+}
+
+# ------------------------------------------------------------------ 参数入口
+_kctl_cmd_server_upgrade() {
+  local to="" allow_dg=0 dry=0 reinstall=0 from_file="" sha_arg="" progress=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --to) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--to 缺少取值（latest 或 2.14.0）" "null" 2; return 2; }
+            to="$2"; shift 2 ;;
+      --allow-downgrade) allow_dg=1; shift ;;
+      --dry-run)    dry=1; shift ;;
+      --reinstall)  reinstall=1; shift ;;
+      --from-file) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--from-file 缺少取值" "null" 2; return 2; }
+            from_file="$2"; shift 2 ;;
+      --sha256) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--sha256 缺少取值" "null" 2; return 2; }
+            sha_arg="$2"; shift 2 ;;
+      --progress-file) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--progress-file 缺少取值" "null" 2; return 2; }
+            progress="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（支持 --to <latest|版本> [--allow-downgrade] [--dry-run] [--reinstall] [--from-file F [--sha256 HEX]] [--progress-file F]）" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$from_file" && -n "$to" ]]; then
+    _json_fail INVALID_ARGUMENT "--to 与 --from-file 互斥（本地产物自带版本号）" "null" 2; return 2
+  fi
+  if [[ -n "$from_file" ]]; then
+    [[ -f "$from_file" ]] || { _json_fail NOT_FOUND "指定的本地产物不存在: $from_file" "null" 4; return 4; }
+    [[ -s "$from_file" ]] || { _json_fail INVALID_ARGUMENT "本地产物是空文件: $from_file" "null" 2; return 2; }
+    from_file="$(cd -- "$(dirname -- "$from_file")" 2>/dev/null && pwd)/$(basename -- "$from_file")"
+  fi
+  if [[ -n "$sha_arg" && ! "$sha_arg" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    _json_fail INVALID_ARGUMENT "--sha256 必须是 64 位十六进制" "null" 2; return 2
+  fi
+  if [[ -z "$to" && -z "$from_file" ]]; then to="latest"; fi
+  if [[ -n "$to" && "$to" != "latest" ]]; then
+    to="${to#v}"; to="${to#V}"
+    [[ "$to" =~ ^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$ ]] || {
+      _json_fail INVALID_ARGUMENT "版本号形态非法: $to（示例: 2.14.0 / latest）" "null" 2; return 2; }
+  fi
+
+  _UP_T0="$(_kctl_upgrade_now_ms)"
+  _UP_TO="$to"
+  _UP_DRY="$dry"
+  _UP_REINSTALL="$reinstall"
+  _UP_ALLOW_DOWNGRADE="$allow_dg"
+  _UP_FROM_FILE="$from_file"
+  _UP_SHA_ARG="$sha_arg"
+  _UP_PROGRESS="${progress:-${HY2_UPGRADE_PROGRESS:-}}"
+  if [[ -n "$_UP_PROGRESS" ]]; then : >"$_UP_PROGRESS" 2>/dev/null || true; fi
+
+  _kctl_upgrade_run
+  return $?
+}
+
 # ------------------------------------------------------------------ 分发
 main() {
   # ---- 保存调用方 shell 选项：source 后调用 main 不得污染调用方 ----
@@ -6207,8 +7683,8 @@ main() {
   # ---- 全部状态收敛为本函数的 local（bash 动态作用域，子函数可见）----
   #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
   local _KCTL_SCHEMA=1
-  # 能力修订号（capabilities 里最大的 since）：node export 的 --user(多用户) = 12。PCC 用它判断"这份 kctl 有多新"。
-  local _KCTL_REV=12
+  # 能力修订号（capabilities 里最大的 since）：server upgrade(内核升级状态机) = 13；12 = node export --user。
+  local _KCTL_REV=13
   local _KCTL_PROJECT="hysteria2"
   local JSON=0
   local _KCTL_SCRIPT_DIR
@@ -6280,6 +7756,7 @@ main() {
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
+      echo "      kctl.sh server upgrade [--to latest|版本] [--allow-downgrade] [--reinstall] [--dry-run] [--from-file F]   # 内核升级: 备份→校验→预检→替换→重启→验证→失败自动回退" >&2
       if [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
       else
