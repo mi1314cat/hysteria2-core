@@ -5258,11 +5258,17 @@ _kctl_cmd_client_lan_show() {
   if [[ $# -gt 0 ]]; then
     _json_fail INVALID_ARGUMENT "client lan show 不接受参数: $1" "null" 2; return 2
   fi
-  # 先让面板给（唯一口径）；面板跑不起来（非 root / 没装 hy2-panel-b.sh）时用只读兜底
-  _hy2_machine_call __client_lan_show
-  if [[ -n "${_HY2_PAYLOAD:-}" ]]; then
-    _kctl_emit "$_HY2_PAYLOAD" "ok"
-    return 0
+  # 先让面板给（唯一口径）；面板跑不起来（非 root / 没装面板 / 面板太旧不认这个机器入口）时
+  # 用 kctl 的只读兜底（data.source=kctl-fallback，口径与面板 client_lan_show_core 一致）。
+  if _hy2_panel_supports '__client_lan_show'; then
+    _hy2_machine_call __client_lan_show
+    if [[ -n "${_HY2_PAYLOAD:-}" ]]; then
+      local _ok; _ok="$(_hy2_payload_field ok)"
+      if [[ "$_ok" == "True" || "$_ok" == "true" ]]; then
+        _kctl_emit "$_HY2_PAYLOAD" "ok"
+        return 0
+      fi
+    fi
   fi
   _kctl_client_lan_show_fallback
 }
@@ -5406,6 +5412,13 @@ _kctl_cmd_client_lan_set() {
   fi
 
   _kctl_require_root || return $?
+
+  # 面板太旧（只有机器入口、没有 client lan 的实现）→ 明确说要更新哪一半
+  if ! _hy2_panel_supports 'client_lan_apply_core'; then
+    local _panel; _panel="$(_hy2_panel_path)" || _panel="（未找到）"
+    _json_fail UNSUPPORTED "hy2-panel-b.sh 版本过旧（${_panel} 里没有 client_lan_apply_core）: 请把面板更新到与本 kctl 同一版本（内核仓库 pcc/2.1-min-fixes 的 hy2-panel-b.sh）；PCC 只分发 kctl.sh，面板随内核安装器更新" "null" 3
+    return 3
+  fi
 
   local -a _a=(__client_lan_set --listen "$listen" --proto "$proto")
   (( allow_lan == 1 )) && _a+=(--allow-lan)
@@ -5677,33 +5690,48 @@ _kctl_require_installed() {
   return 7
 }
 
-# 调用面板的机器入口: $1=__子命令, 其余=选项
-#   结果: _HY2_PAYLOAD(最后一行 JSON) / _HY2_RC / _HY2_ERRLOG(面板 stderr 尾部)
-_hy2_machine_call() {
-  local sub="$1"; shift
-  _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
-
-  # ---- 找面板: kctl.sh 与面板**不一定在同一个目录** ----
-  #   CC 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
-  #   (/root/catmi/hy2_client/)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
-  #   **所有写命令**在客户端机器上直接 MISSING_DEPENDENCY（client.lan.open 就是这么假成功的）。
-  #   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
-  local panel="" _cand
+# 找面板脚本（**唯一**路径规则）: kctl.sh 与面板不一定在同一个目录。
+#   CC 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
+#   (/root/catmi/hy2_client/)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
+#   **所有写命令**在客户端机器上直接 MISSING_DEPENDENCY（client.lan.open 就是这么假成功的）。
+#   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
+#   版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式），
+#   所以先静态确认机器入口存在，绝不把老面板拉起来。
+_hy2_panel_path() {
+  local _cand
   for _cand in "${HY2_PANEL_B:-}" \
                "${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh" \
                "/root/catmi/hy2/hy2-panel-b.sh" \
                "${_HY2_INSTALL_DIR:+$_HY2_INSTALL_DIR/hy2-panel-b.sh}" \
                "/opt/hysteria2/hy2-panel-b.sh"; do
     [[ -n "$_cand" && -f "$_cand" ]] || continue
-    # 版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式）。
-    # 先静态确认机器入口存在，绝不把老面板拉起来。
     grep -q '__HY2_JSON__' "$_cand" 2>/dev/null || continue
-    panel="$_cand"; break
+    printf '%s' "$_cand"
+    return 0
   done
-  if [[ -z "$panel" ]]; then
+  return 1
+}
+
+# 面板有没有某个机器子命令的实现（静态探测：只 grep，不执行）
+#   为什么要这条: PCC 只分发 kctl.sh（vendor/kctl/hysteria2/），**不分发面板**。
+#   机器上 kctl 新、面板旧时必须给出"面板太旧，请更新 hy2-panel-b.sh"，
+#   而不是让面板回 "未知机器子命令"（用户看不懂该改哪一半）。
+_hy2_panel_supports() {  # $1=函数名/机器子命令标记
+  local panel
+  panel="$(_hy2_panel_path)" || return 1
+  grep -q "$1" "$panel" 2>/dev/null
+}
+
+# 调用面板的机器入口: $1=__子命令, 其余=选项
+#   结果: _HY2_PAYLOAD(最后一行 JSON) / _HY2_RC / _HY2_ERRLOG(面板 stderr 尾部)
+_hy2_machine_call() {
+  local sub="$1"; shift
+  _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
+
+  local panel; panel="$(_hy2_panel_path)" || {
     _HY2_ERRLOG="缺少可用的 hy2-panel-b.sh（找过 ${_KCTL_SCRIPT_DIR:-.}/、/root/catmi/hy2/、INSTALL_DIR；需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
     return 7
-  fi
+  }
   local errf out rc
   errf="$(mktemp 2>/dev/null || printf '/tmp/.kctl-hy2-%s.err' "$$")"
   # 超时保护: 有 coreutils timeout 就限 120s，避免面板异常时挂住 PCC

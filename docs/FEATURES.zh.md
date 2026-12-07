@@ -1161,6 +1161,12 @@ kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物�
 - **为什么 kctl 自己不再写一份**：写 listen 不是"改一行"，要备份/校验/重启/轮询/ss 复核/回滚。
   两份实现必然漂移 —— 这正是"PCC 说改了、`ss` 里还是老地址"的根因。所以 kctl 只做参数校验 + 退出码映射，
   写与回滚全在 `hy2-panel-b.sh:client_lan_apply_core()`。
+- **`kctl` 新 / 面板旧时会明确报错**：PCC 的 `kctldist` **只分发 kctl.sh**，不分发面板。机器上可能出现
+  这时 kctl 已新、`hy2-panel-b.sh` 还是旧版：这时 `client lan --listen` 不会让面板回一句看不懂的
+  "未知机器子命令"，而是 `UNSUPPORTED`/exit 3 + "hy2-panel-b.sh 版本过旧（… 里没有
+  client_lan_apply_core）: 请把面板更新到与本 kctl 同一版本"；`client lan show` 则自动退回 kctl 的
+  只读兜底（`data.source=kctl-fallback`）。探测方式是静态 grep（`kctl.sh:_hy2_panel_supports()`），
+  不执行老面板。
 - **找面板的路径兜底**（CC 实测的布局差异）：PCC 把 `kctl.sh` 分发到 **client 的 install_dir**
   （`/root/catmi/hy2_client/`），而面板在 `/root/catmi/hy2/`。只认"自己旁边"会让**所有写命令**在客户端机器上
   直接 `MISSING_DEPENDENCY`。现在按 `$HY2_PANEL_B` → 自己旁边 → `/root/catmi/hy2/` → `$INSTALL_DIR` → `/opt/hysteria2`
