@@ -355,8 +355,9 @@ cmds = {
         "defaults": {"all": "不给 --name 时列全部节点"},
         "note": "只读: 列出每个节点 auth.userpass 里的**用户名**(绝不回显口令), "
                 "给 PCC「按用户分流」做候选名单, 也给运维核对谁在用这个节点。"
-                "唯一实现是面板 node_auth_summary()(机器入口 __auth_users), kctl 不另写 YAML 解析。"
-                "server nodes 里每个节点的 auth{type,user_count,users[]} 与之同源同口径。"
+                "唯一实现是面板 node_auth_detail()/node_auth_summary()(机器入口 __auth_creds/__auth_users), "
+                "kctl 不另写 YAML 解析。server nodes 里每个节点的 auth{type,password_set,user_count,users[]} "
+                "与之同源同口径; server nodes 的 data.auth_source 会写明来源(panel:node_auth_summary() 或 unavailable)。"
                 "data: {count,user_total,mode,nodes:[{name,file,auth{type,user_count,users[]}}]}",
     },
     "server.node.delete": {
@@ -370,12 +371,24 @@ cmds = {
     },
     # ---- 只读: 单节点导出 (四类客户端配置片段 + 分享链接; ECH 闸门) ----
     "server.node.export": {
-        "supported": True, "since": 9, "isolated": False, "isolation": iso,
-        "options": ["--name", "--format", "--host", "--reveal"],
+        "supported": True, "since": 12, "isolated": False, "isolation": iso,
+        "options": ["--name", "--format", "--host", "--user", "--reveal"],
         "readonly": True, "root_required": False, "restarts_service": False,
         "defaults": {"format": "all", "host": "自动(节点 share.txt > 内核出口源地址 > hostname -I)",
-                     "reveal": "关(凭据脱敏, 只显示前缀)"},
+                     "user": "不指定——auth.type=userpass 的节点会返回 NEED_USER + users[]",
+                     "reveal": "关(凭据脱敏: 单口令保留前 6 位 / userpass 用户口令保留前 3 位)"},
         "note": "从节点 yaml + 本机证书/指纹/obfs/ECH **只读**生成四类客户端配置 + 分享链接。"
+                "auth 事实**只**来自面板 node_auth_detail()(机器入口 __auth_creds), kctl 不另写 YAML auth 解析;"
+                "server nodes 的 auth{type,password_set,user_count,users[]} 与这里同源同口径。"
+                "userpass(多用户)节点: 必须 --user <用户名>(auth.userpass 的 key), 客户端 auth 渲染成 "
+                "\"用户名:口令\"(hysteria/mihomo/sing-box/xray 四家同一形态); "
+                "不给 --user → ok:false code=NEED_USER + data{users[](只有名字),user_count,hint,panel_path:'1→1→6',example} / exit 2; "
+                "给了不存在的用户 → USER_NOT_FOUND/exit 4 + users[]; 单口令节点给 --user → INVALID_ARGUMENT/exit 2。"
+                "口令只在 --reveal 时完整给出, 否则脱敏(userpass 的用户口令保留前 3 位+…); "
+                "userpass 节点未 --reveal 时**不生成分享链接**(链接必须含完整「用户名:口令」, 与其给半脱敏的"
+                "废链接不如明确说明, formats.share_url.reason 写原因); 单口令节点的分享链接保持既有行为"
+                "(始终完整凭据 + data.contains_credentials=true + warnings 标注《请勿公开》)。"
+                "data.auth 现在带 {auth_type,user,user_count,users[],credential_form,source}。"
                 "--format: hysteria(原生 yaml) | mihomo(proxies 片段) | sing-box(outbounds JSON) | "
                 "xray(整份客户端配置, 协议名 hysteria, 需 ≥26.3.27) | share-url(hysteria2:// URI) | "
                 "all(默认, 全给)。"
@@ -1055,11 +1068,16 @@ PY
 }
 
 _kctl_cmd_server_nodes() {
-  local etc facts fw; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
+  local etc facts fw authmap; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
   # 每节点的 firewall{}（first_port_open / hop_range_open / backend / auto_rules）：
   # 判定只算一次，复用 server firewall 的同一份探测实现（不抄第二份后端识别）。
   fw="$(_kctl_fw_probe_json "$etc")"
-  _kctl_emit "$(python3 - "$etc" "$facts" "$fw" <<'PY'
+  # 每节点的 auth{type,password_set,user_count,users[]}：同样只算一次，
+  # 来自面板 node_auth_summary()（机器入口 __auth_users --all）——与
+  # `server node export` 的 auth 是**同一份解析**（唯一实现），kctl 不另写 YAML 扫描。
+  # 面板不可用/版本过旧时降级为 auth 未知（auth_source=unavailable），不假装有数据。
+  authmap="$(_kctl_auth_users_all_json raw)"
+  _kctl_emit "$(python3 - "$etc" "$facts" "$fw" "$authmap" <<'PY'
 import glob, json, os, re, subprocess, sys
 
 etc, facts_raw = sys.argv[1], sys.argv[2]
@@ -1071,6 +1089,16 @@ try:
     fw_probe = json.loads(sys.argv[3] if len(sys.argv) > 3 else "{}") or {}
 except Exception:
     fw_probe = {}
+try:
+    auth_doc = json.loads(sys.argv[4] if len(sys.argv) > 4 else "{}") or {}
+except Exception:
+    auth_doc = {}
+auth_by_name = {}
+for _n in (auth_doc.get("nodes") or []):
+    if isinstance(_n, dict) and _n.get("name"):
+        auth_by_name[str(_n["name"])] = _n.get("auth") or {}
+auth_source = "panel:node_auth_summary()" if auth_doc.get("ok") else "unavailable"
+auth_error = "" if auth_doc.get("ok") else str(auth_doc.get("error") or auth_doc.get("code") or "")
 fw_backend = (fw_probe.get("backend") or "")
 fw_by_node = {n.get("name"): n for n in (fw_probe.get("nodes") or []) if isinstance(n, dict)}
 fw_auto_all = fw_probe.get("auto_rules") or []
@@ -1215,65 +1243,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
             obfs_type = s.split(":", 1)[1].strip().strip('"').strip("'")
         elif s.startswith("password:"):
             obfs_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
-    # ---- auth: 类型 / 是否设了口令 / userpass 的用户名清单(只列名, 绝不回显口令) ----
-    #   和 obfs 一样是纯缩进扫描(不依赖 pyyaml)，同时认 block 与 flow 两种写法:
-    #     auth: {type: userpass, userpass: {alice: pw1, bob: pw2}}
-    #     auth:
-    #       type: userpass
-    #       userpass:
-    #         alice: pw1
-    auth_type, auth_set = "", False
-    auth_users = []
-    in_auth = in_up = False
-    up_ind = -1
-
-    def _flow_users(blob):
-        m = re.search(r"userpass\s*:\s*\{([^}]*)\}", blob)
-        out = []
-        if m:
-            for part in m.group(1).split(","):
-                k = part.split(":", 1)[0].strip().strip('"').strip("'")
-                if k:
-                    out.append(k)
-        return out
-
-    for raw in text.splitlines():
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            continue
-        ind = len(raw) - len(raw.lstrip(" \t"))
-        if not raw.startswith((" ", "\t")):
-            in_auth = raw.startswith("auth:")
-            in_up = False
-            if in_auth and "userpass" in raw and "{" in raw and not auth_users:
-                auth_users = _flow_users(raw)
-            continue
-        if not in_auth:
-            continue
-        if not in_up:
-            if s.startswith("userpass:"):
-                in_up = True
-                up_ind = ind
-                rest = s.split(":", 1)[1].strip()
-                if rest.startswith("{") and not auth_users:
-                    auth_users = _flow_users(s)
-                continue
-            if s.startswith("type:"):
-                auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
-            elif s.startswith("password:"):
-                auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
-            continue
-        if ind <= up_ind:
-            in_up = False
-            if s.startswith("type:"):
-                auth_type = s.split(":", 1)[1].strip().strip('"').strip("'")
-            elif s.startswith("password:"):
-                auth_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
-            continue
-        if ":" in s:
-            k = s.split(":", 1)[0].strip().strip('"').strip("'")
-            if k:
-                auth_users.append(k)
+    # ---- auth: 由面板 node_auth_summary() 统一解析（见本函数开头 auth_by_name），
+    #      这里不再就地扫描 yaml —— 那份重复解析正是 export 对 userpass 渲染空 auth 的根因。
     if not sni:
         sni = cert_domain(cert)
     # ---- 端口跳跃(hop): listen 形如 ":30000-30009" / "[::]:30000-30009" / "0.0.0.0:30000-30009" ----
@@ -1350,8 +1321,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
                  "password_set": obfs_set},
         # auth{type, password_set, user_count, users[]}: users 只有名字, 不含口令;
         # user_count 供 PCC 判"这个节点能不能做按用户分流" (userpass 且 >=2 个用户才有意义)
-        "auth": {"type": auth_type or "password", "password_set": auth_set,
-                 "user_count": len(auth_users), "users": auth_users},
+        "auth": auth_by_name.get(name) or {"type": "", "password_set": False,
+                                           "user_count": 0, "users": []},
         "sni": sni,
         "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
         "state": state,
@@ -1505,7 +1476,12 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         entry["cert_notes"] = notes
     nodes.append(entry)
 nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))   # default 恒在首位（与面板一致）
-print(json.dumps({"count": len(nodes), "nodes": nodes}, ensure_ascii=False))
+# auth_source: 每节点 auth{} 的唯一来源是面板 node_auth_summary()；不可用时降级为空的 auth{}，
+# 且这里明说"读不到"，不把缺数据装成"这个节点没有用户"。
+doc = {"count": len(nodes), "nodes": nodes, "auth_source": auth_source}
+if auth_error:
+    doc["auth_error"] = auth_error
+print(json.dumps(doc, ensure_ascii=False))
 PY
 )" "ok"
 }
@@ -3664,18 +3640,24 @@ _kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址�
 }
 
 _kctl_cmd_node_export() {
-  local name="" fmt="all" host="" reveal=0
+  local name="" fmt="all" host="" reveal=0 user=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --name)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
       --format) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--format 缺少取值" "null" 2; }; fmt="$2"; shift 2 ;;
       --host)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--host 缺少取值" "null" 2; }; host="$2"; shift 2 ;;
+      --user)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--user 缺少取值" "null" 2; }; user="$2"; shift 2 ;;
       --reveal) reveal=1; shift ;;
-      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> --host H --reveal)" "null" 2; return 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> --host H --user U --reveal)" "null" 2; return 2 ;;
     esac
   done
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
   [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  if [[ -n "$user" ]]; then
+    # 用户名来自节点 auth.userpass 的 key；构成客户端的 "用户:口令"，不能含冒号/空白
+    printf '%s' "$user" | grep -Eq '^[^:[:space:]]{1,64}$' \
+      || { _json_fail INVALID_ARGUMENT "--user 非法: '$user'（要求 ≤64 字符且不含冒号/空白）" "null" 2; return 2; }
+  fi
   case "$fmt" in
     hysteria|mihomo|sing-box|xray|share-url|all) ;;
     *) _json_fail INVALID_ARGUMENT "--format 只支持 hysteria|mihomo|sing-box|xray|share-url|all（收到 '$fmt'）" "null" 2; return 2 ;;
@@ -3696,11 +3678,77 @@ _kctl_cmd_node_export() {
   local etc install defhost
   etc="$(_kctl_etc_dir)"; install="$(_kctl_install_dir)"
   defhost="$(_kctl_export_default_host "$install" "$name")"
-  _kctl_emit "$(python3 - "$etc" "$f" "$name" "$fmt" "$host" "$reveal" "$defhost" "$install" <<'PY'
+
+  # ---- auth 事实：只从面板 node_auth_detail()（机器入口 __auth_creds）取，kctl 不解析 yaml ----
+  local authjson arc atype chosen ausers
+  authjson="$(_kctl_node_auth_json "$name" "$user")"; arc=$?
+  case "$arc" in
+    0) ;;
+    7) _json_fail MISSING_DEPENDENCY "缺少依赖: ${_KCTL_AUTH_ERR:-hy2-panel-b.sh}（节点 auth 的唯一实现在面板 node_auth_detail；export 不再自己解析 YAML）" "null" 7; return 7 ;;
+    4) _json_fail NOT_FOUND "节点不存在: $f（server nodes 可以看现有节点名）" "null" 4; return 4 ;;
+    *) _json_fail INVALID_ARGUMENT "${_KCTL_AUTH_ERR:-读取节点 auth 失败}" "null" 2; return 2 ;;
+  esac
+  atype="$(_json_field "$authjson" type)"
+  ausers="$(_json_field "$authjson" users)"
+  [[ -n "$atype" ]] || atype="password"
+  [[ -n "$ausers" ]] || ausers="[]"
+  if [[ "$atype" == "userpass" ]]; then
+    if [[ -z "$user" ]]; then
+      # 多用户节点但不指定用户：四种格式都渲染不出 auth —— 明确告诉调用方去选用户，
+      # 只列名字（口令一个都不给），并给出面板里看口令的路径 1→1→6。
+      _json_fail NEED_USER \
+        "该节点是多用户认证（auth.type=userpass），请指定 --user <用户名>；或到面板 1→1→6 查看口令" \
+        "$(python3 - "$name" "$ausers" <<'PY'
+import json, sys
+name, raw = sys.argv[1], sys.argv[2]
+try:
+    users = [str(u) for u in (json.loads(raw) or [])]
+except Exception:
+    users = []
+print(json.dumps({
+    "name": name, "auth_type": "userpass", "needs_user": True,
+    "users": users, "user_count": len(users),
+    "hint": "该节点是多用户认证，请指定 --user <用户名>；或到面板 1→1→6 查看口令",
+    "panel_path": "1→1→6",
+    "example": "kctl.sh server node export --name %s --user %s --reveal"
+               % (name, users[0] if users else "<用户名>"),
+}, ensure_ascii=False))
+PY
+)" 2
+      return 2
+    fi
+    chosen="$(_json_field "$authjson" user)"
+    if [[ -z "$chosen" ]]; then
+      _json_fail USER_NOT_FOUND "该节点没有用户 '$user'（auth.userpass 里只有列表里这些）" \
+        "$(python3 - "$name" "$user" "$ausers" <<'PY'
+import json, sys
+name, user, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    users = [str(u) for u in (json.loads(raw) or [])]
+except Exception:
+    users = []
+print(json.dumps({"name": name, "auth_type": "userpass", "needs_user": True,
+                  "requested_user": user, "users": users, "user_count": len(users),
+                  "hint": "用户名区分大小写；现有用户见 users[]"}, ensure_ascii=False))
+PY
+)" 4
+      return 4
+    fi
+  elif [[ -n "$user" ]]; then
+    # 单口令节点也接受 --user（面板菜单会统一问），但只有该用户真的是 userpass 用户才有意义
+    _json_fail INVALID_ARGUMENT "该节点是单口令认证（auth.type=$atype），不支持 --user；去掉 --user 直接导出" "null" 2
+    return 2
+  fi
+
+  _kctl_emit "$(python3 - "$etc" "$f" "$name" "$fmt" "$host" "$reveal" "$defhost" "$install" "$authjson" <<'PY'
 import base64, hashlib, json, os, re, subprocess, sys, urllib.parse
 
-etc, nodefile, name, fmt, host_override, reveal_s, pubhost, install = sys.argv[1:9]
+etc, nodefile, name, fmt, host_override, reveal_s, pubhost, install, authraw = sys.argv[1:10]
 reveal = reveal_s == "1"
+try:
+    AUTH = json.loads(authraw or "{}")
+except Exception:
+    AUTH = {}
 
 HOP_INTERVAL = "30s"
 MIHOMO_HOP_INTERVAL = 10
@@ -3812,9 +3860,21 @@ for raw in lines:
 tls_block = top_block("tls")
 cert = block_get(tls_block, "cert")
 keyp = block_get(tls_block, "key")
-auth_block = top_block("auth")
-auth_type = block_get(auth_block, "type") or "password"
-auth_pw = block_get(auth_block, "password")
+# ---- auth 事实: **只**来自面板 node_auth_detail()（bash 侧 __auth_creds 取回）----
+#   本文件不再解析 yaml 的 auth 段：以前这里另写了一份"只认 auth.password"的解析，
+#   与 server nodes 的解析各自漂移，userpass 节点就渲染出 auth: ""。
+auth_type = str(AUTH.get("type") or "password")
+auth_users = [str(u) for u in (AUTH.get("users") or [])]
+auth_user = str(AUTH.get("user") or "")
+auth_pw = ""
+auth_cred = ""
+if auth_type == "userpass":
+    # userpass 节点: 客户端 auth = "用户名:口令"（hysteria/mihomo/sing-box/xray 同一口径）
+    auth_pw = str(AUTH.get("user_password") or "")
+    auth_cred = ("%s:%s" % (auth_user, auth_pw)) if (auth_user and auth_pw) else ""
+else:
+    auth_pw = str(AUTH.get("password") or "")
+    auth_cred = auth_pw
 obfs_block = top_block("obfs")
 obfs_type = block_get(obfs_block, "type")
 obfs_pw = block_get(obfs_block, "password") if obfs_type == "salamander" else ""
@@ -3882,16 +3942,44 @@ def mask(v, keep=6):
         return v
     return v[:keep] + "…"
 
-auth_disp = mask(auth_pw)
+# userpass 节点: auth 是 "用户名:口令"。用户名不是秘密（server auth users list 本来就列名），
+# 只把**口令**按 --reveal 脱敏（前 3 位 + …），用户名保持可读——不然用户不知道这份配置是谁的。
+AUTH_USER_MASK_KEEP = 3
+if auth_type == "userpass":
+    auth_disp = ("%s:%s" % (auth_user, mask(auth_pw, AUTH_USER_MASK_KEEP))) if auth_pw else ""
+else:
+    auth_disp = mask(auth_pw)
 obfs_disp = mask(obfs_pw)
 
 warnings = []
-if auth_pw:
-    warnings.append("该节点的授权密码在配置里%s；要能直接用的完整配置请加 --reveal"
-                    % ("已完整给出（--reveal）" if reveal else "已脱敏（只显示前缀）"))
+if auth_type == "userpass":
+    if auth_pw:
+        warnings.append(
+            "该节点是多用户认证（auth.userpass）：本次导出的是用户 %s，客户端 auth 必须写成 "
+            "\"用户名:口令\" 的形态；口令%s"
+            % (auth_user,
+               "已完整给出（--reveal）" if reveal
+               else "已脱敏（只留前 %d 位，要能直接跑请重新加 --reveal）" % AUTH_USER_MASK_KEEP))
+        others = [u for u in auth_users if u != auth_user]
+        if others:
+            warnings.append("同一节点的其它用户（口令各不相同，别混用）：%s" % "、".join(others))
+    else:
+        warnings.append("节点是多用户认证（auth.userpass），但没取到所选用户的口令："
+                        "先 `server auth users list --name %s` 核对用户名，或节点 yaml 被改坏了" % name)
 else:
-    warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
-warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
+    if auth_pw:
+        warnings.append("该节点的授权密码在配置里%s；要能直接用的完整配置请加 --reveal"
+                        % ("已完整给出（--reveal）" if reveal else "已脱敏（只显示前缀）"))
+    else:
+        warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
+# userpass 节点默认（未 --reveal）**不给分享链接**：链接里必须含完整「用户名:口令」，
+# 半脱敏的链接只会让人复制出一个连不上的地址。单口令节点的既有行为（链接始终完整 + 警告）不变。
+MASK_SHARE_FOR_USERPASS = (auth_type == "userpass" and not reveal)
+if MASK_SHARE_FOR_USERPASS:
+    warnings.append("分享链接本次没生成：userpass 的 hysteria2:// 链接必须带完整「用户名:口令」，"
+                    "而口令默认脱敏；要可直接导入的链接请加 --reveal（单口令节点的链接行为不变）")
+else:
+    warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
 if is_hop:
     warnings.append("节点开了端口跳跃（%s）：分享链接用 mport=%s，mihomo 用 ports，sing-box 用 "
                     "server_ports，xray 用 finalmask.quicParams.udpHop{ports,interval}；"
@@ -4130,11 +4218,13 @@ def share_uri():
         q.append("mport=%s" % port_spec)
     if ech_b64:
         q.append("ech=%s" % urllib.parse.quote(ech_b64, safe=""))
+    # userpass 节点的 auth 是 "用户名:口令"：':' 必须原样留在 userinfo 里（百分号编码后
+    # 整个 auth 会落进 Username()，客户端拿到的仍是 "用户名:口令"，实测同一条链接可用）
     return "hysteria2://%s@%s:%d/?%s#%s" % (
-        urllib.parse.quote(auth_pw, safe=""), host_disp, first_port, "&".join(q),
+        urllib.parse.quote(auth_cred, safe=":"), host_disp, first_port, "&".join(q),
         urllib.parse.quote(name, safe=""))
 
-uri = share_uri() if auth_pw else ""
+uri = share_uri() if (auth_cred and not MASK_SHARE_FOR_USERPASS) else ""
 
 # ------------------------------------------------------------------ ECH 闸门
 ECH_UNSUPPORTED_REASON = (
@@ -4178,7 +4268,7 @@ if want("hysteria"):
         "lang": "yaml", "download_name": "%s.hysteria.client.yaml" % name,
         "ech": {"supported": True, "embedded": bool(ech_b64),
                 "field": "tls.ech", "value": ech_b64 or None},
-        "credentials_masked": (not reveal) and bool(auth_pw),
+        "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
     }
 if want("mihomo"):
@@ -4190,7 +4280,7 @@ if want("mihomo"):
         "lang": "yaml", "download_name": "%s.mihomo.yaml" % name,
         "ech": {"supported": True, "embedded": bool(ech_b64),
                 "field": "ech-opts.config", "value": ech_b64 or None},
-        "credentials_masked": (not reveal) and bool(auth_pw),
+        "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
         "note": "mihomo 可以直接吃 hysteria2:// 链接（share_url），也可以粘贴上面的 proxies 片段",
     }
@@ -4204,7 +4294,7 @@ if want("sing-box"):
         "ech": {"supported": True, "embedded": bool(ech_b64),
                 "field": "tls.ech.config",
                 "value": ("-----BEGIN ECH CONFIGS-----\n%s\n-----END ECH CONFIGS-----\n" % ech_b64) if ech_b64 else None},
-        "credentials_masked": (not reveal) and bool(auth_pw),
+        "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
         "note": "sing-box 不认 hysteria2:// 链接（没有 share_url），只能用这段 JSON；"
                 "tls.ech.config 必须是 PEM（base64 会报 invalid ECH configs pem）",
@@ -4218,7 +4308,7 @@ if want("xray"):
         "lang": "json", "download_name": "%s.xray.json" % name,
         "ech": {"supported": True, "embedded": bool(ech_b64),
                 "field": "tlsSettings.echConfigList", "value": ech_b64 or None},
-        "credentials_masked": (not reveal) and bool(auth_pw),
+        "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
         "min_version": "xray ≥26.3.27（CC 真机实测通过；finalmask/hysteria 传输是 26.x 才有）",
         "contract": {
@@ -4245,7 +4335,10 @@ if want("share-url"):
         "config": None, "share_url": uri or None, "lang": "uri", "download_name": "",
         "ech": {"supported": True, "embedded": bool(ech_b64), "field": "ech=", "value": ech_b64 or None},
         "credentials_masked": False,
-        "reason": "" if uri else "节点缺 auth.password，生成不了链接",
+        "reason": "" if uri else (
+            "口令已脱敏（默认）：userpass 的分享链接必须带完整「用户名:口令」，加 --reveal 再导出"
+            if MASK_SHARE_FOR_USERPASS else
+            "节点缺 auth 凭据（auth.password，或 userpass 节点的 --user 口令），生成不了链接"),
         "contains_credentials": True,
     }
 
@@ -4260,7 +4353,13 @@ doc = {
             "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport",
             "xray_field": "finalmask.quicParams.udpHop.ports（+interval 秒，必填）"},
     "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
-             "password_masked": mask(auth_pw), "reveal": reveal},
+             "password_masked": auth_disp,
+             "reveal": reveal, "needs_user": False,
+             "user": auth_user or None,
+             "user_count": len(auth_users) if auth_type == "userpass" else 0,
+             "users": auth_users if auth_type == "userpass" else [],
+             "credential_form": ("user:password" if auth_type == "userpass" else "password"),
+             "source": "panel:node_auth_detail()"},
     "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),
              "password_set": bool(obfs_pw), "password_masked": mask(obfs_pw)},
     "tls": {
@@ -5299,6 +5398,72 @@ v = d.get(sys.argv[1])
 print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))' "$1"
 }
 
+_json_field() {  # $1=JSON 文本 $2=字段名 → 标量原样 / 列表·对象给紧凑 JSON / 没有给空
+  printf '%s' "${1:-}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(sys.argv[2]) if isinstance(d, dict) else None
+print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))' -- "$2"
+}
+
+# 节点 auth 事实（**唯一实现在面板 node_auth_detail / 机器入口 __auth_creds**）
+#   $1=节点名 [$2=用户名]
+#   成功: stdout 一行 auth JSON {type,user_count,users[],password_set,password,user,user_password}
+#   失败: 返回码 = 2 参数 / 4 节点不存在 / 7 缺面板 / 1 其它; 原因放 _KCTL_AUTH_ERR
+#   ★ kctl 绝不自己解析节点 yaml 的 auth：export 曾经只认 auth.password（重复实现），
+#     userpass 节点因此导出空的 auth —— 收敛到面板这一份之后，server nodes 的
+#     auth{user_count,users[]} 与 export 的 auth 永远同源同口径。
+_kctl_node_auth_json() {
+  local name="$1" user="${2:-}"
+  _KCTL_AUTH_ERR=""
+  local -a args=(--name "$name")
+  [[ -n "$user" ]] && args+=(--user "$user")
+  _hy2_machine_call __auth_creds "${args[@]}"
+  local rc=$?
+  if [[ $rc -eq 7 ]]; then
+    _KCTL_AUTH_ERR="${_HY2_ERRLOG:-hy2-panel-b.sh}"
+    return 7
+  fi
+  local code; code="$(_hy2_payload_field code)"
+  if [[ -n "$code" ]]; then
+    _KCTL_AUTH_ERR="$(_hy2_payload_field message)"
+    case "$code" in
+      NOT_FOUND) return 4 ;;
+      INVALID_ARGUMENT) return 2 ;;
+      *) return 1 ;;
+    esac
+  fi
+  local auth; auth="$(_hy2_payload_field auth)"
+  [[ -n "$auth" && "$auth" != "null" ]] || auth='{"type":"","user_count":0,"users":[],"password_set":false,"password":"","user":"","user_password":""}'
+  printf '%s' "$auth"
+  return 0
+}
+
+# 所有节点的 auth 摘要（只列名，不含口令）—— 一次面板调用取回（__auth_users --all）。
+#   $1（可选）= "raw"：失败时也打印 {"ok":false,...} 供调用方降级（server nodes 用）。
+_kctl_auth_users_all_json() {
+  local keep_raw="${1:-}"
+  _hy2_machine_call __auth_users --all
+  local rc=$?
+  local failjson
+  if [[ $rc -eq 7 ]]; then
+    failjson="$(python3 -c 'import json,sys; print(json.dumps({"ok": False, "code": "MISSING_DEPENDENCY", "error": sys.argv[1], "nodes": [], "count": 0}, ensure_ascii=False))' "${_HY2_ERRLOG:-hy2-panel-b.sh}")"
+    [[ "$keep_raw" == "raw" ]] && printf '%s' "$failjson"
+    return 7
+  fi
+  local code; code="$(_hy2_payload_field code)"
+  if [[ -n "$code" ]]; then
+    failjson="$(python3 -c 'import json,sys; print(json.dumps({"ok": False, "code": sys.argv[1], "error": sys.argv[2], "nodes": [], "count": 0}, ensure_ascii=False))' "$code" "$(_hy2_payload_field message)")"
+    [[ "$keep_raw" == "raw" ]] && printf '%s' "$failjson"
+    return 1
+  fi
+  printf '%s' "$_HY2_PAYLOAD"
+  return 0
+}
+
 _kctl_cmd_node_create() {
   local name="" domain="" cert="" key="" port="" obfs="" bw=""
   local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
@@ -6042,8 +6207,8 @@ main() {
   # ---- 全部状态收敛为本函数的 local（bash 动态作用域，子函数可见）----
   #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
   local _KCTL_SCHEMA=1
-  # 能力修订号（capabilities 里最大的 since）：doctor = 11。PCC 用它判断"这份 kctl 有多新"。
-  local _KCTL_REV=11
+  # 能力修订号（capabilities 里最大的 since）：node export 的 --user(多用户) = 12。PCC 用它判断"这份 kctl 有多新"。
+  local _KCTL_REV=12
   local _KCTL_PROJECT="hysteria2"
   local JSON=0
   local _KCTL_SCRIPT_DIR

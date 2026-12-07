@@ -2554,9 +2554,10 @@ node_menu() {
   7. 修改节点配置
   8. 证书清单 (只读: 每个证书/私钥的 copy|link、源路径、副本是否落后、被哪个节点用)
   9. 单节点导出 (四类客户端配置 + 分享链接: hysteria / mihomo / sing-box / URI)
+  10. 单节点导出/分享 (kctl 统一实现: 问格式/是否暴露凭据/--user; userpass 节点按用户导出)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-9]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-10]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -2620,6 +2621,7 @@ node_menu() {
                 ;;
             8) cert_list_menu ;;
             9) node_export_menu ;;
+            10) node_export_share_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -4694,11 +4696,12 @@ relay_menu() {
   ${GREEN}7.${PLAIN} 停止中继客户端
   ${GREEN}8.${PLAIN} 查看中继客户端状态
   ${GREEN}9.${PLAIN} 测目标可达性 (只读: 本机到中继服务端/目标通不通)
+  ${GREEN}10.${PLAIN} 配置中继服务端 (kctl relay server set/show: addr/auth/sni 或从本机节点导入; 改完需 apply)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   中继客户端: ${rs_text}
   ----------------------"
-        read -p "请输入选项 [0-9]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-10]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$rc" in
             0) return ;;
             1) relay_list ;;
@@ -4710,6 +4713,7 @@ relay_menu() {
             7) relay_stop ;;
             8) relay_status ;;
             9) relay_probe_menu ;;
+            10) relay_server_menu ;;
             *) echo -e "${RED}无效的选项 ${rc}${PLAIN}" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -4774,6 +4778,40 @@ if isinstance(data, dict):
     line("证书数", data.get("count"))
     line("落后副本", data.get("stale_count"))
     line("不可读", data.get("unreadable_count"))
+    # server relay server show|set: 只打摘要; auth 只报"是否已设置"，绝不回显口令
+    line("服务端地址", data.get("addr"))
+    line("SNI", data.get("sni"))
+    line("认证口令", "已设置" if data.get("auth_set") else "未设置")
+    line("关联节点", data.get("node"))
+    line("配置文件", data.get("conf_file"))
+    line("备份", data.get("backup"))
+    # server node export: 四种格式的可复制片段 + 分享链接（kctl 原样给什么就打什么，
+    # 面板不生成也不改写配置；敏感值是否完整由 kctl 的 --reveal 决定）
+    fmts = data.get("formats")
+    if isinstance(fmts, dict):
+        for _key, _label in (("hysteria", "hysteria 原生 yaml"), ("mihomo", "mihomo / Clash proxies"),
+                             ("sing-box", "sing-box outbounds"), ("xray", "xray 客户端配置")):
+            f = fmts.get(_key) or {}
+            if f.get("supported") and f.get("config"):
+                cfg = f["config"]
+                if len(cfg) > 6000:
+                    cfg = cfg[:6000] + "\n    ... (太长已截断; 完整内容用 kctl --json)"
+                print("\n    ---- %s ----\n%s" % (_label, cfg))
+            elif f.get("reason"):
+                print("\n    ---- %s: 没生成 (%s) ----" % (_label, f["reason"]))
+        _su = (fmts.get("share_url") or {})
+        _u = data.get("share_url") or _su.get("share_url") or ""
+        print("\n    ---- 分享链接 (hysteria2://, 含完整凭据) ----")
+        print(_u if _u else "    没生成: %s" % (_su.get("reason") or "见上面的提示"))
+        if data.get("masked") is True:
+            print("    注意: 本次是脱敏导出(没加 --reveal)，上面 yaml/JSON 里的 auth 只是前缀占位，连不上")
+    # NEED_USER / USER_NOT_FOUND: 把可选用户列出来（只有名字）
+    if isinstance(data.get("users"), list) and data["users"]:
+        print("    可选用户: %s%s" % ("、".join(str(u) for u in data["users"]),
+                                  "（口令在 --reveal 后会出现在输出里）" if data.get("needs_user") else ""))
+    if data.get("pending_apply") is True:
+        print("    · relay-server.conf 已写但还没生效: 跑一次 apply 才生效"
+              "（菜单 6 启动中继客户端 / kctl server relay apply）")
     for n in (data.get("notes") or [])[:6]:
         print("    · %s" % n)
     for n in (data.get("nodes") or [])[:8]:
@@ -4942,6 +4980,51 @@ print("\n  提示: 分享链接里有完整凭据, 别贴到公开的地方; ECH
 '
 }
 
+# 单节点导出/分享（**唯一实现** = kctl `server node export`；这里是 panel_kctl_run 薄封装）
+#   与 9) 的区别：这里把"格式 / 是否暴露凭据 / 用哪个用户"都问全，并额外支持
+#     auth.type: userpass 的多用户节点（先列用户名，再 kctl --user <名> 导出；
+#     不选用户时 kctl 会返回 NEED_USER + users[]，不会给一份空的 auth: ""）。
+#   输出是**可直接复制**的片段/URI；敏感值默认打码，选 2 才带 --reveal。
+node_export_share_menu() {
+    local n fmt host reveal user summary atype users
+    n=$(node_pick) || { print_warning "无节点"; return; }
+    summary="$(node_auth_summary "$(node_file "$n")" 2>/dev/null)"
+    atype="$(printf '%s' "$summary" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("type") or "password")
+except Exception:
+    print("password")' 2>/dev/null)"
+    users="$(printf '%s' "$summary" | python3 -c '
+import json, sys
+try:
+    print("、".join(str(u) for u in (json.load(sys.stdin).get("users") or [])))
+except Exception:
+    print("")' 2>/dev/null)"
+
+    echo "  导出格式: 1) 全部(默认) 2) hysteria 原生 yaml 3) mihomo/Clash 4) sing-box 5) xray 6) 只给分享链接"
+    read -r -p "选择 [1-6, 默认1]: " fmt || fmt=""
+    case "${fmt:-1}" in
+        2) fmt="hysteria" ;; 3) fmt="mihomo" ;; 4) fmt="sing-box" ;;
+        5) fmt="xray" ;; 6) fmt="share-url" ;; *) fmt="all" ;;
+    esac
+    read -r -p "  对外地址 (IP/域名; 留空=自动): " host || host=""
+    host=$(printf '%s' "${host:-}" | tr -d '[:space:]')
+    read -r -p "  凭据: 1) 脱敏(默认, 只留前缀) 2) 完整(--reveal, 别外传): " reveal || reveal=""
+    user=""
+    if [[ "$atype" == "userpass" ]]; then
+        print_info "  该节点是多用户认证 (auth.userpass)，现有用户: ${users:-无}"
+        read -r -p "  用哪个用户导出 (必填; 留空则让 kctl 返回 NEED_USER 并列出现有用户): " user || user=""
+        user=$(printf '%s' "${user:-}" | tr -d '[:space:]')
+    fi
+    local -a _a=(server node export --name "$n" --format "$fmt")
+    [[ -n "$host" ]] && _a+=(--host "$host")
+    [[ -n "$user" ]] && _a+=(--user "$user")
+    [[ "${reveal:-1}" == "2" ]] && _a+=(--reveal)
+    panel_kctl_run "${_a[@]}"
+    print_info "  上面就是可直接复制的片段/URI；默认脱敏，选 2) 才是能直接跑的完整凭据（别贴到公开的地方）"
+}
+
 # 中继目标可达性（只读；唯一实现: kctl server relay probe）
 relay_probe_menu() {
     local h p proto
@@ -4958,6 +5041,54 @@ relay_probe_menu() {
     read -r -p "  协议 [tcp/udp, 默认 tcp]: " proto || proto=""
     panel_kctl_run server relay probe --host "$h" --port "$p" --proto "${proto:-tcp}"
 }
+
+# 配置中继服务端（**唯一实现** = kctl `relay server set|show`；panel_kctl_run 薄封装）
+#   面板不再自己 cat > relay-server.conf（那是第二份实现，会跟 kctl 的备份/原子写/幂等漂移）。
+#   ● show 先看当前值（认证只回 auth_set，不回显口令）；
+#   ● "从本机节点导入" 走 kctl `--from-node N`（自动抄 127.0.0.1:首端口 / auth.password / 证书 SAN）；
+#   ● 保存后 relay-server.conf 不会自动生效：要 apply（菜单 6 / kctl server relay apply）。
+#   ● userpass 多用户节点：中继服务端导入只认单口令 auth.password，这里明确提示改用手动填写。
+relay_server_menu() {
+    local mode node addr auth sni atype
+    echo "  == 当前中继服务端配置 =="
+    panel_kctl_run server relay server show
+    echo "  1) 从本机服务端节点导入 (自动填 地址+认证+SNI，并记下节点名好抄 obfs/ECH/跳跃)"
+    echo "  2) 手动填写 (addr / auth / sni；直接回车=保留原值)"
+    read -r -p "选择 [1/2, 默认1]: " mode || mode="1"
+    case "${mode:-1}" in
+        1)
+            node=$(node_pick) || { print_warning "无节点"; return; }
+            atype="$(node_auth_summary "$(node_file "$node")" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("type") or "password")
+except Exception:
+    print("password")' 2>/dev/null)"
+            if [[ "$atype" == "userpass" ]]; then
+                print_warning "该节点是 userpass 多用户：中继服务端导入只认单口令 auth.password"
+                print_info "  请改选 2) 手动填写，认证填成『用户名:口令』（用户名见 kctl server auth users list）"
+                return 1
+            fi
+            panel_kctl_run server relay server set --from-node "$node" ;;
+        2)
+            read -r -p "  服务端地址 (IP:端口, 如 1.2.3.4:16680；留空=保留): " addr || addr=""
+            read -r -p "  认证口令 (留空=保留；userpass 节点填 用户名:口令): " auth || auth=""
+            read -r -p "  SNI 域名 (伪装域名，可空): " sni || sni=""
+            if [[ -z "$addr" && -z "$auth" && -z "$sni" ]]; then
+                print_error "addr / auth / sni 至少要填一个"
+                return 1
+            fi
+            local -a _a=(server relay server set)
+            [[ -n "$addr" ]] && _a+=(--addr "$addr")
+            [[ -n "$auth" ]] && _a+=(--auth "$auth")
+            [[ -n "$sni" ]] && _a+=(--sni "$sni")
+            panel_kctl_run "${_a[@]}" ;;
+        *) print_error "无效的选项"; return 1 ;;
+    esac
+    print_info "  提示: relay-server.conf 改完**不会自动生效** —— 需 apply 一次"
+    print_info "    菜单 6 启动中继客户端（或 kctl server relay apply）才重新生成 client-relay.yaml 并重启单元"
+}
+
 
 server_menu() {
     while true; do
@@ -5106,65 +5237,173 @@ shunt_menu() {
     done
 }
 
-# 列出节点 auth.userpass 里的用户名 (只列名, 绝不回显口令)
-#   面板菜单(按用户分流的候选名单)与 kctl `server auth users list` 共用这一份。
-node_auth_summary() {  # $1=节点 yaml → 一行 JSON {"type","user_count","users":[...]} (只列名, 不含口令)
-    local f="$1"
-    [[ -f "$f" ]] || { printf '{"type":"","user_count":0,"users":[]}'; return 1; }
-    python3 - "$f" <<'PYEOF'
-import json, sys
+# 节点 auth 解析 —— **唯一实现**。
+#   面板菜单(按用户分流的候选名单 / 单节点导出菜单) 与
+#   kctl `server nodes` / `server auth users list` / `server node export` 全部走这里;
+#   kctl 与面板都不许再写第二份 YAML auth 解析(历史上 export 只认 auth.password,
+#   userpass 节点因此导出空的 auth —— 那份重复解析就是根因)。
+#
+#   node_auth_detail <节点 yaml> [用户名] → 一行 JSON:
+#     {"type","user_count","users":[...],"password_set",
+#      "password":"","user":"","user_password":""}
+#   约定:
+#     * users[] 恒**只有名字**，不带口令（server nodes / auth users list 就吃这个）；
+#     * password 只在单口令节点给出（auth.password），userpass 节点恒为空；
+#     * user_password 只有显式传入的用户名命中 auth.userpass 时才给出该用户的口令
+#       （供 kctl `server node export --user` 用；没传/没命中 → 空）。
+#   同时认 block 与 flow 两种写法（有 pyyaml 时走真解析；没有则纯缩进扫描兜底）:
+#     auth: {type: userpass, userpass: {alice: pw1, bob: pw2}}
+#     auth:
+#       type: userpass
+#       userpass:
+#         alice: pw1
+node_auth_detail() {  # $1=节点 yaml [$2=用户名]
+    local f="$1" want="${2:-}"
+    [[ -f "$f" ]] || { printf '{"type":"","user_count":0,"users":[],"password_set":false,"password":"","user":"","user_password":""}'; return 1; }
+    python3 - "$f" "$want" <<'PYEOF'
+import json, re, sys
+
 p = sys.argv[1]
-text = open(p, encoding="utf-8", errors="replace").read()
-users = []
-atype = "password"
+want = sys.argv[2] if len(sys.argv) > 2 else ""
+try:
+    text = open(p, encoding="utf-8", errors="replace").read()
+except Exception:
+    text = ""
+
+atype, users, passwords, password = "password", [], {}, ""
+
+
+def emit():
+    doc = {
+        "type": atype or "password",
+        "user_count": len(users),
+        "users": users,
+        "password_set": bool(password) or any(bool(v) for v in passwords.values()),
+        "password": password,
+        "user": want if want in users else "",
+        "user_password": passwords.get(want, "") if want in passwords else "",
+    }
+    print(json.dumps(doc, ensure_ascii=False))
+    raise SystemExit(0)
+
+
+def clean(v):
+    return str(v).strip().strip('"').strip("'")
+
+
+def flow_users(blob):
+    """flow 风格 userpass: userpass: {alice: pw1, bob: pw2} → {名字: 口令}；没有则 None。"""
+    m = re.search(r"userpass\s*:\s*\{([^}]*)\}", blob)
+    if not m:
+        return None
+    out = {}
+    for part in m.group(1).split(","):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        k = clean(k)
+        if k:
+            out[k] = clean(v)
+    return out
+
+
+# ---- 1) pyyaml 可用: 真解析 (flow/block 都认) ----
 try:
     import yaml
+    doc = yaml.safe_load(text) or {}
+    a = doc.get("auth") if isinstance(doc, dict) else None
+    if isinstance(a, dict):
+        atype = str(a.get("type") or "password")
+        up = a.get("userpass") or {}
+        if isinstance(up, dict):
+            for k, v in up.items():
+                users.append(str(k))
+                passwords[str(k)] = "" if v is None else str(v)
+        pw = a.get("password")
+        if pw is not None and not isinstance(pw, (dict, list)):
+            password = str(pw)
+    emit()
+except SystemExit:
+    raise
 except Exception:
-    yaml = None
-if yaml is not None:
-    try:
-        d = yaml.safe_load(text) or {}
-        a = d.get("auth") or {}
-        if isinstance(a, dict):
-            atype = str(a.get("type", "password") or "password")
-            up = a.get("userpass") or {}
-            if isinstance(up, dict):
-                users = [str(k) for k in up.keys()]
-        print(json.dumps({"type": atype, "user_count": len(users), "users": users}, ensure_ascii=False))
-        raise SystemExit(0)
-    except SystemExit:
-        raise
-    except Exception:
-        users, atype = [], "password"
-# 没有 pyyaml / 解析失败: 纯缩进扫描 (只认 block 风格, 与面板自己写出来的格式一致)
-def ind(s):
-    return len(s) - len(s.lstrip(" \t"))
+    users, passwords, password, atype = [], {}, "", "password"
+
+# ---- 2) 兜底: 纯缩进扫描 (与面板自己写出来的格式一致) ----
 in_auth = in_up = False
 base_up = -1
 seen_type = False
 for raw in text.splitlines():
     if not raw.strip() or raw.lstrip().startswith("#"):
         continue
-    k, s = ind(raw), raw.strip()
+    k = len(raw) - len(raw.lstrip(" \t"))
+    s = raw.strip()
     if k == 0:
         in_auth, in_up = s.startswith("auth:"), False
+        if in_auth and "{" in s:
+            mt = re.search(r"(?:^|[{,]\s*)type\s*:\s*([A-Za-z_][\w-]*)", s)
+            if mt and not seen_type:
+                atype, seen_type = mt.group(1), True
+            fu = flow_users(s)
+            if fu is not None:
+                users = list(fu.keys())
+                passwords.update(fu)
+            else:
+                mp = re.search(r"(?:^|[{,]\s*)password\s*:\s*(\"[^\"]*\"|\'[^\']*\'|[^,}\s]+)", s)
+                if mp:
+                    password = clean(mp.group(1))
         continue
     if not in_auth:
         continue
     if not in_up:
+        if s.startswith("userpass:"):
+            rest = s.split(":", 1)[1].strip()
+            fu = flow_users(s)
+            if fu is not None:
+                users = list(fu.keys())
+                passwords.update(fu)
+            elif rest in ("", "{}"):
+                in_up, base_up = True, k
+            continue
         if s.startswith("type:") and not seen_type:
-            atype = s.split(":", 1)[1].strip().strip('"').strip("'") or "password"
+            atype = clean(s.split(":", 1)[1]) or "password"
             seen_type = True
-        elif s.startswith("userpass:"):
-            in_up, base_up = True, k
+            continue
+        if s.startswith("password:") and atype != "userpass":
+            password = clean(s.split(":", 1)[1])
+            continue
         continue
     if k <= base_up:
         in_up = False
+        if s.startswith("type:") and not seen_type:
+            atype = clean(s.split(":", 1)[1]) or "password"
+            seen_type = True
+        elif s.startswith("password:") and atype != "userpass":
+            password = clean(s.split(":", 1)[1])
         continue
     if ":" in s:
-        users.append(s.split(":", 1)[0].strip())
-print(json.dumps({"type": atype, "user_count": len(users), "users": users}, ensure_ascii=False))
+        key = clean(s.split(":", 1)[0])
+        if key:
+            users.append(key)
+            passwords[key] = clean(s.split(":", 1)[1])
+
+emit()
 PYEOF
+}
+
+# 只列名版本（面板菜单 / kctl `server auth users list` 用；**绝不回显口令**）
+node_auth_summary() {  # $1=节点 yaml → 一行 JSON {"type","password_set","user_count","users":[...]}
+    local f="$1"
+    [[ -f "$f" ]] || { printf '{"type":"","password_set":false,"user_count":0,"users":[]}'; return 1; }
+    node_auth_detail "$f" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+print(json.dumps({"type": d.get("type") or "password",
+                  "password_set": bool(d.get("password_set")),
+                  "user_count": int(d.get("user_count") or 0),
+                  "users": [str(u) for u in (d.get("users") or [])]}, ensure_ascii=False))'
 }
 
 node_auth_users() {  # $1=节点 yaml → 每行一个用户名; 非 userpass / 读不到 → 空
@@ -8021,17 +8260,36 @@ hy2_machine_shunt_apply() {
 
 hy2_machine_auth_users() {
     # 只读: 列出节点 auth.userpass 的用户名 (只列名, 绝不回显口令)
-    #   kctl `server auth users list --name N` 的唯一实现入口
-    local name=""
+    #   kctl `server auth users list --name N` / `server nodes` 的唯一实现入口。
+    #   --all: 一次返回所有节点 (kctl `server nodes` 用它把"每节点的 auth 摘要"一次取回,
+    #          避免 N 个节点起 N 个面板进程)。输出 {ok,count,nodes:[{name,file,auth}]}
+    local name="" want_all=0
     while (($#)); do
         case "$1" in
             --name)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
                 name="$2"; shift 2 ;;
+            --all) want_all=1; shift ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
         esac
     done
-    [[ -n "$name" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name" 2; return 2; }
+    if (( want_all )); then
+        [[ -z "$name" ]] || { hy2_machine_err INVALID_ARGUMENT "--name 与 --all 互斥" 2; return 2; }
+        scan_nodes
+        local n f summary rows=() count=0
+        for n in ${NODE_NAMES[@]+"${NODE_NAMES[@]}"}; do
+            f="$(node_file "$n")"
+            summary="$(node_auth_summary "$f" 2>/dev/null)"
+            [[ -n "$summary" ]] || summary='{"type":"","password_set":false,"user_count":0,"users":[]}'
+            rows+=("{\"name\":$(hy2_json_str "$n"),\"file\":$(hy2_json_str "$f"),\"auth\":$summary}")
+            count=$((count + 1))
+        done
+        local joined
+        joined="$(IFS=,; printf '%s' "${rows[*]}")"
+        hy2_machine_emit "{\"ok\":true,\"count\":$count,\"nodes\":[$joined]}"
+        return 0
+    fi
+    [[ -n "$name" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name（或 --all）" 2; return 2; }
     local f rc summary
     f=$(_hy2_machine_node_path "$name"); rc=$?
     case "$rc" in
@@ -8040,8 +8298,42 @@ hy2_machine_auth_users() {
         *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
     esac
     summary="$(node_auth_summary "$f" 2>/dev/null)"
-    [[ -n "$summary" ]] || summary='{"type":"","user_count":0,"users":[]}'
+    [[ -n "$summary" ]] || summary='{"type":"","password_set":false,"user_count":0,"users":[]}'
     hy2_machine_emit "{\"ok\":true,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"auth\":$summary}"
+    return 0
+}
+
+hy2_machine_auth_creds() {
+    # 只读: 节点 auth 的**带口令**版本 —— 仅 `kctl server node export` 用（唯一实现 = node_auth_detail）。
+    #   --name N        必填
+    #   --user U        可选: 只把 U 的口令带出来（userpass 节点不给 --user 时 user_password 为空）
+    # 输出 auth:{type,user_count,users[],password_set,password,user,user_password}
+    #   * password: 单口令节点的 auth.password（userpass 节点恒空）
+    #   * user_password: 只有 --user 命中 auth.userpass 才有值（其余情况恒空）
+    # 这是**唯一**会把节点口令取出来的机器入口；kctl 负责脱敏（默认只留前几位）。
+    local name="" user=""
+    while (($#)); do
+        case "$1" in
+            --name)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--name 缺少取值" 2; return 2; fi
+                name="$2"; shift 2 ;;
+            --user)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--user 缺少取值" 2; return 2; fi
+                user="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    [[ -n "$name" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name" 2; return 2; }
+    local f rc detail
+    f=$(_hy2_machine_node_path "$name"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2 ;;
+        *) hy2_machine_err NOT_FOUND "节点不存在: $(node_file "$name")" 4; return 4 ;;
+    esac
+    detail="$(node_auth_detail "$f" "$user" 2>/dev/null)"
+    [[ -n "$detail" ]] || detail='{"type":"","user_count":0,"users":[],"password_set":false,"password":"","user":"","user_password":""}'
+    hy2_machine_emit "{\"ok\":true,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$f"),\"auth\":$detail}"
     return 0
 }
 
@@ -8256,6 +8548,7 @@ _hy2_machine_dispatch() {
         __shunt_apply)        hy2_machine_shunt_apply "$@" ;;
         __shunt_clear)        hy2_machine_shunt_clear "$@" ;;
         __auth_users)         hy2_machine_auth_users "$@" ;;
+        __auth_creds)         hy2_machine_auth_creds "$@" ;;
         __relay_mapping_add)    hy2_machine_relay_mapping_add "$@" ;;
         __relay_mapping_remove) hy2_machine_relay_mapping_remove "$@" ;;
         __relay_apply)          hy2_machine_relay_apply "$@" ;;
@@ -8275,7 +8568,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END
