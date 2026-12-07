@@ -3253,23 +3253,637 @@ client_ports_edit() {
         read -p "确认继续? (y/N): " cc
         [[ "$(clean_input2 "${cc:-n}")" =~ ^[Yy] ]] || { print_error "已取消"; return 1; }
     fi
-    local tmpf="${CLIENT_DIR}/current.yaml.new"
-    awk -v s5="$s5" -v hp="$hp" '
-        /^socks5:/ {b=1; print; next}
-        /^http:/   {b=2; print; next}
-        /^(server:|auth:|tls:|obfs:|transport:|proxies:|#)/ {b=0; print; next}
-        { if (b==1 && /^  listen:/) print "  listen: " s5
-          else if (b==2 && /^  listen:/) print "  listen: " hp
-          else print }
-    ' "$CLIENT_DIR/current.yaml" > "$tmpf" && mv "$tmpf" "$CLIENT_DIR/current.yaml"
-    print_ok "监听已更新: socks5=$s5  http=$hp"
-    if systemctl is-active --quiet hysteria-client.service; then
-        systemctl restart hysteria-client.service && print_ok "已重启生效"
-    fi
+    # ★ 写 + 重启 + 复核**只有一份实现**（kctl `client lan` 走同一个 core）：
+    #   以前这里自己 awk 写一遍、自己 restart 一遍 —— kctl 若也要写就只能复制第二份，
+    #   两份必然漂移（"PCC 说改了、ss 里还是老地址"就是这么来的）。
+    local allow_lan=0
+    [[ "$s5" == 0.0.0.0:* || "$hp" == 0.0.0.0:* ]] && allow_lan=1   # 上面已经让用户确认过
+    client_lan_menu_apply "$s5" both "$allow_lan" "$hp" || return 1
     echo
     echo "mihomo/Clash 出站片段 (在其他设备的 mihomo 中, 指向本机):"
     show_proxy_snippet
     client_write_lan_mihomo >/dev/null 2>&1 && print_info "已写入文件: ${CLIENT_DIR}/out/mihomo-lan-hy2.yaml"
+}
+
+# =====================================================================
+# 客户端「局域网监听」(socks5 / http 的 listen) —— 唯一实现
+#
+#   为什么有这一段：CC 上 HY2 客户端原来只听 127.0.0.1（socks5 26542 / http 26543），
+#   局域网里的手机/电视连不上。PCC 的「开放到局域网」按钮因此只能"给出命令"
+#   （操作日志里 client.lan.open 返回 ok，界面却是黄色告警）——那是**假成功**。
+#   这里把"改 listen"收敛成一份实现：
+#     · 面板 2 客户端 → 3 代理设置      → client_ports_edit()
+#     · kctl `client lan --listen ...`  → 机器入口 __client_lan_set → client_lan_apply_core()
+#   两者共用 client_ports_write_core() 写文件、client_lan_parse() 校验、
+#   _node_ctl_wait_state() 判活（与 server node start / relay apply **同一口径**）。
+#
+#   三态（与 server upgrade / node start 同一套；PCC 只按 code 上色，前端不重算）：
+#     OK               写入了 + hysteria-client 稳定 active + ss 里真能看到新地址
+#     ROLLED_BACK      任一步失败 → 恢复写前备份 → 重启 → 复核 active 通过
+#     ROLLBACK_FAILED  回滚后仍不 active（data.manual_commands 给可直接粘贴的命令）
+#   另外两种"没到重启就失败"的诚实终态（都算失败、都保证用户配置没被改坏）：
+#     PREFLIGHT 阶段失败（参数/占用/未安装）→ 一个字节都没写
+#     VALIDATION_FAILED → 写完了但 validate_client_cfg 不过 → 立刻恢复备份（服务没重启）
+#                        （code 仍写 ROLLED_BACK + data.failed_step=validate，PCC 只按 code 上色）
+# =====================================================================
+CLIENT_UNIT="${CLIENT_UNIT:-hysteria-client.service}"
+CLIENT_LAN_BAK_DIR="${CLIENT_LAN_BAK_DIR:-/tmp/hy2-client-lan-bak}"
+CLIENT_LAN_VERIFY_URL="${CLIENT_LAN_VERIFY_URL:-https://api.ipify.org}"
+# 监听地址出现的等待上限（秒）。**为什么要等**：hysteria 客户端的 socks5/http 监听
+# 是**握手成功之后**才 bind 的（真机实测 CC: 17:02:05 重启 → 17:02:30 才出现
+# "SOCKS5 server listening"，中间 25s 都在连服务端）。只看 is-active 会立刻"成功"，
+# 然后 ss 里什么都没有 —— 那正是"PCC 说改了、ss 还是老地址"的另一半真相。
+CLIENT_LAN_SS_WAIT_SECS="${CLIENT_LAN_SS_WAIT_SECS:-30}"
+
+# 读当前监听（socks5 / http 的 listen 值）—— 只认**段内**的 listen，不跨段误读
+client_lan_read() {  # $1=socks5|http [$2=配置文件] → 打印 listen 值（没有则空）
+    local proto="${1:-socks5}" f="${2:-$CLIENT_DIR/current.yaml}"
+    [[ -f "$f" ]] || return 1
+    awk -v p="$proto" '
+        /^[^[:space:]#]/ { inb = ($0 ~ ("^" p ":")); next }
+        inb && /^[[:space:]]+listen:/ { print $2; exit }
+    ' "$f"
+}
+
+# 写配置（**唯一写实现**）：只改 socks5/http 段里的 listen，其它一个字节都不动。
+#   $1=文件 $2=socks5 新值(空=不改) $3=http 新值(空=不改)
+#   段不存在时补一个（只补被要求的那一段）；段在但没有 listen 行时插到段首。
+#   返回 0 = 已写或内容本来相同（CLIENT_LAN_CHANGED=true/false）；1 = 失败（CLIENT_LAN_WRITE_ERR）
+client_ports_write_core() {
+    local f="$1" s5="${2:-}" hp="${3:-}" tmpf
+    CLIENT_LAN_WRITE_ERR=""; CLIENT_LAN_CHANGED="false"
+    [[ -n "$f" && -f "$f" ]] || { CLIENT_LAN_WRITE_ERR="客户端配置不存在: ${f:-（空）}"; return 1; }
+    if [[ -z "$s5" && -z "$hp" ]]; then
+        CLIENT_LAN_WRITE_ERR="没有要改的监听（socks5/http 都给空）"; return 1
+    fi
+    tmpf="${f}.new.$$"
+    awk -v s5="$s5" -v hp="$hp" '
+        function flush_missing() {
+            if (b == 1 && s5 != "" && !got1) { print "  listen: " s5; got1 = 1 }
+            if (b == 2 && hp != "" && !got2) { print "  listen: " hp; got2 = 1 }
+        }
+        /^[^[:space:]#]/ {                     # 顶格行 = 新的顶层段
+            flush_missing(); b = 0
+            if ($0 ~ /^socks5:/) { b = 1; print; next }
+            if ($0 ~ /^http:/)   { b = 2; print; next }
+            print; next
+        }
+        {
+            if (b == 1 && /^[[:space:]]+listen:/) {
+                if (s5 != "") { print "  listen: " s5; got1 = 1 } else print
+                next
+            }
+            if (b == 2 && /^[[:space:]]+listen:/) {
+                if (hp != "") { print "  listen: " hp; got2 = 1 } else print
+                next
+            }
+            print
+        }
+        END { flush_missing() }
+    ' "$f" > "$tmpf" 2>/dev/null || {
+        CLIENT_LAN_WRITE_ERR="改写 $f 失败（awk 退出码 $?）"; rm -f "$tmpf" 2>/dev/null; return 1; }
+    # 段整个不存在 → 补一段（只补被要求的那段）
+    if [[ -n "$s5" ]] && ! grep -qE '^socks5:' "$tmpf"; then
+        printf 'socks5:\n  listen: %s\n' "$s5" >> "$tmpf"
+    fi
+    if [[ -n "$hp" ]] && ! grep -qE '^http:' "$tmpf"; then
+        printf 'http:\n  listen: %s\n' "$hp" >> "$tmpf"
+    fi
+    if cmp -s "$f" "$tmpf" 2>/dev/null; then
+        rm -f "$tmpf" 2>/dev/null
+        CLIENT_LAN_WRITE_ERR=""; CLIENT_LAN_CHANGED="false"; return 0
+    fi
+    # 保留原文件权限（current.yaml 直接喂给内核，权限别漂）
+    chmod --reference="$f" "$tmpf" 2>/dev/null || chmod 644 "$tmpf" 2>/dev/null
+    mv -f -- "$tmpf" "$f" 2>/dev/null || {
+        CLIENT_LAN_WRITE_ERR="写回 $f 失败"; rm -f "$tmpf" 2>/dev/null; return 1; }
+    CLIENT_LAN_WRITE_ERR=""; CLIENT_LAN_CHANGED="true"; return 0
+}
+
+# 备份 current.yaml（写前必做；备份失败一律拒绝写）
+client_lan_backup() {  # $1=配置文件 [$2=备份目录] → 0 成功(CLIENT_LAN_BAK=备份路径) / 1 失败
+    local f="$1" dir="${2:-$CLIENT_LAN_BAK_DIR}" b
+    CLIENT_LAN_BAK=""
+    mkdir -p -- "$dir" 2>/dev/null || { CLIENT_LAN_WRITE_ERR="建备份目录 $dir 失败"; return 1; }
+    b="${dir}/current.yaml-$(date +%Y%m%d-%H%M%S)-$$.yaml"
+    cp -p -- "$f" "$b" 2>/dev/null || { CLIENT_LAN_WRITE_ERR="备份 $f 到 $b 失败"; return 1; }
+    CLIENT_LAN_BAK="$b"; return 0
+}
+
+# 本机网卡上的 IPv4（只读；用来判断"这个局域网 IP 是不是真在本机"）
+client_lan_local_ips() {
+    ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+}
+
+# 本机第一个局域网 IPv4（给 wildcard 监听拼 LAN URL 用；没有则空）
+client_lan_first_lan_ip() {
+    client_lan_local_ips | awk '
+        /^127\./ { next }
+        /^169\.254\./ { next }
+        /^(10\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/ { print; exit }
+        /^172\.(1[6-9]|2[0-9]|3[01])\./ { print; exit }
+    ' | head -n 1
+}
+
+# 校验 listen 值：0 合法（CLIENT_LAN_HOST/PORT/SCOPE 落定）；1 非法（CLIENT_LAN_ERR 放原因）
+#   合法集合（客户端监听只有这几种有意义）：
+#     127.0.0.1:port / localhost:port   仅本机（= 收回局域网开放）
+#     0.0.0.0:port                      wildcard（必须显式 --allow-lan 才写）
+#     局域网私有 IP:port                10/8、172.16/12、192.168/16、100.64/10
+#     本机网卡上的 IP:port              任意已配置在本机网卡上的 IPv4
+#   一律拒绝：公网 IP 字面量（客户端监听公网地址只可能是配错了）、IPv6、域名、区间端口
+client_lan_parse() {  # $1=listen 值
+    local v="${1:-}" host port scope
+    CLIENT_LAN_HOST=""; CLIENT_LAN_PORT=""; CLIENT_LAN_SCOPE=""; CLIENT_LAN_ERR=""
+    if [[ -z "$v" ]]; then
+        CLIENT_LAN_ERR="缺少监听地址（形如 192.0.2.178:26542 或 127.0.0.1:26542）"; return 1
+    fi
+    if [[ "$v" == \[* ]]; then
+        CLIENT_LAN_ERR="只接受 IPv4 字面量（IPv6 监听请用面板手工改 current.yaml）: '$v'"; return 1
+    fi
+    if [[ "$v" != *:* ]]; then
+        CLIENT_LAN_ERR="监听地址必须带端口: '$v'（例: 192.0.2.178:26542）"; return 1
+    fi
+    if [[ "$v" == *:*:* ]]; then
+        CLIENT_LAN_ERR="监听地址格式非法（IPv4 只能有一个冒号）: '$v'"; return 1
+    fi
+    host="${v%%:*}"; port="${v##*:}"
+    [[ -n "$host" ]] || { CLIENT_LAN_ERR="监听地址缺主机部分: '$v'"; return 1; }
+    if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+        CLIENT_LAN_ERR="端口非法: '$port'（必须是 1-65535 的数字，不支持区间）"; return 1
+    fi
+    port=$((10#$port))
+    if [[ "$host" == "localhost" ]]; then
+        host="127.0.0.1"
+    fi
+    if [[ "$host" != "0.0.0.0" && ! "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        CLIENT_LAN_ERR="只接受 IPv4 字面量或 localhost: '$host'"; return 1
+    fi
+    if [[ "$host" != "0.0.0.0" ]]; then
+        local o1 o2 o3 o4 bad=0 p
+        IFS=. read -r o1 o2 o3 o4 <<< "$host"
+        for p in "$o1" "$o2" "$o3" "$o4"; do (( 10#$p >= 0 && 10#$p <= 255 )) || bad=1; done
+        (( bad == 0 )) || { CLIENT_LAN_ERR="IPv4 地址非法: '$host'"; return 1; }
+    fi
+    case "$host" in
+        0.0.0.0)   scope="wildcard" ;;
+        127.*)     scope="loopback" ;;
+        *)
+            local priv=0
+            if [[ "$host" == 10.* || "$host" == 192.0.2.* ]] \
+               || [[ "$host" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+               || [[ "$host" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]; then
+                priv=1
+            fi
+            if client_lan_local_ips | grep -qxF "$host"; then
+                scope="lan"
+            elif (( priv )); then
+                scope="lan"          # 私有段但不在本机网卡：允许写，交给内核 bind 判定真伪
+            else
+                CLIENT_LAN_ERR="拒绝监听公网地址 '$host'：客户端只该监听 127.0.0.1 / 0.0.0.0 / 局域网私有 IP"; return 1
+            fi ;;
+    esac
+    CLIENT_LAN_HOST="$host"; CLIENT_LAN_PORT="$port"; CLIENT_LAN_SCOPE="$scope"
+    return 0
+}
+
+# 端口是否被**别的**进程占用（排除 hysteria 自己：这次改的就是它自己的端口）
+#   $1=host $2=port → 0 冲突（CLIENT_LAN_CONFLICT 放占用者描述）/ 1 空闲
+client_lan_port_conflict() {
+    local host="$1" port="$2" line
+    CLIENT_LAN_CONFLICT=""
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    # 同一端口号上：别的进程监听在同一地址、或监听 wildcard，都会让本次 bind 失败
+    line=$(ss -tlnHp 2>/dev/null | awk -v p=":${port}" '
+        { addr = $4 }
+        addr !~ (p "$") { next }
+        $0 ~ /users:\(\("hysteria/ { next }
+        { print; exit }
+    ')
+    if [[ -n "$line" ]]; then
+        CLIENT_LAN_CONFLICT=$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//' | cut -c1-160)
+        return 0
+    fi
+    return 1
+}
+
+# ss 复核：$1=host $2=port → 0 该地址真的在监听
+client_lan_ss_has() {
+    local host="$1" port="$2"
+    [[ -n "$port" ]] || return 1
+    ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qxE "(${host}:${port}|0\.0\.0\.0:${port}|\*:${port}|\[::\]:${port})"
+}
+
+# ss 里该端口上所有监听地址（复核失败时给人看）
+client_lan_ss_all() {  # $1=port
+    ss -tlnH 2>/dev/null | awk -v p=":$1" '$4 ~ (p "$") {print $4}' | sort -u | tr '\n' ' '
+}
+
+# 等新增的监听地址**真的出现**（见 CLIENT_LAN_SS_WAIT_SECS 的注释：客户端要先握手成功才 bind）
+#   $1..=host:port 列表 → 0 全部在听 / 1 超时或单元掉线（CLIENT_LAN_WAIT_WHY 放原因）
+client_lan_wait_listen() {
+    local want=("$@") deadline a miss
+    CLIENT_LAN_WAIT_WHY=""
+    deadline=$(( $(_node_ctl_now_ms) + CLIENT_LAN_SS_WAIT_SECS * 1000 ))
+    while :; do
+        miss=""
+        for a in ${want[@]+"${want[@]}"}; do
+            [[ -z "$a" ]] && continue
+            client_lan_ss_has "${a%%:*}" "${a##*:}" || miss="$miss $a"
+        done
+        [[ -z "$miss" ]] && return 0
+        local st; st="$(_shunt_unit_state "$CLIENT_UNIT")"
+        if [[ "$st" != "active" && "$st" != "activating" ]]; then
+            CLIENT_LAN_WAIT_WHY="单元状态变成 $st（等待监听时）"
+            return 1
+        fi
+        if (( $(_node_ctl_now_ms) >= deadline )); then
+            CLIENT_LAN_WAIT_WHY="等了 ${CLIENT_LAN_SS_WAIT_SECS}s 仍没有监听:${miss}（单元 $st）。客户端是**握手成功之后**才 bind 的: 连不上服务端时 socks5/http 不会出现（这是内核行为, 不是配置没写进去）"
+            return 1
+        fi
+        sleep 0.5
+    done
+}
+
+# 本机 curl 验证（可选）：走 socks5 真发一次请求，拿出口 IP。失败**不算**本次操作失败。
+#   $1=连接用 host（0.0.0.0 → 127.0.0.1）$2=port
+#   → 0 拿到 CLIENT_LAN_EXIT_IP；1 失败（原因放 CLIENT_LAN_VERIFY_ERR）
+client_lan_curl_verify() {
+    local host="$1" port="$2" out rc
+    CLIENT_LAN_EXIT_IP=""; CLIENT_LAN_VERIFY_ERR=""
+    command -v curl >/dev/null 2>&1 || { CLIENT_LAN_VERIFY_ERR="本机没有 curl，跳过出站验证"; return 1; }
+    [[ "$host" == "0.0.0.0" ]] && host="127.0.0.1"
+    out=$(timeout 18 curl -s --max-time 12 --socks5 "${host}:${port}" "$CLIENT_LAN_VERIFY_URL" 2>&1); rc=$?
+    if (( rc == 0 )) && [[ "$out" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        CLIENT_LAN_EXIT_IP="$out"; return 0
+    fi
+    CLIENT_LAN_VERIFY_ERR="curl --socks5 ${host}:${port} 没拿到出口 IP（rc=$rc）: $(printf '%s' "$out" | tr -d '\r\n' | cut -c1-120)"
+    return 1
+}
+
+# 结果 → 一行 JSON（kctl 机器入口直接用；交互封装只取字段打印）
+_client_lan_render() {
+    local conf="$CLIENT_DIR/current.yaml" unit="$CLIENT_UNIT"
+    local now_s5 now_hp active enabled lan_ip
+    now_s5="$(client_lan_read socks5 "$conf" 2>/dev/null)"
+    now_hp="$(client_lan_read http "$conf" 2>/dev/null)"
+    active="$(_shunt_unit_state "$unit")"
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    lan_ip="$(client_lan_first_lan_ip)"
+    CLIENT_LAN_JSON=$(python3 - "$conf" "${CLIENT_LAN_CODE:-}" "${CLIENT_LAN_MSG:-}" \
+        "${CLIENT_LAN_OK:-}" "${CLIENT_LAN_CHANGED:-false}" "${CLIENT_LAN_BAK:-}" \
+        "${CLIENT_LAN_FAILED_BAK:-}" "$now_s5" "$now_hp" "$active" "${enabled:-unknown}" \
+        "$unit" "${CLIENT_LAN_RESTARTED:-}" "${CLIENT_LAN_FINAL:-}" \
+        "${CLIENT_LAN_ROLLED_BACK:-}" "${CLIENT_LAN_ROLLBACK_VERIFIED:-}" \
+        "${CLIENT_LAN_KERNEL_ERROR:-}" "${CLIENT_LAN_LOG_TAIL:-}" "${CLIENT_LAN_WARN:-}" \
+        "${CLIENT_LAN_MANUAL:-}" "${CLIENT_LAN_STEP:-}" "${CLIENT_LAN_HOST:-}" \
+        "${CLIENT_LAN_PORT:-}" "${CLIENT_LAN_SCOPE:-}" "$lan_ip" <<'PY'
+import json, sys
+(a_conf, a_code, a_msg, a_ok, a_changed, a_bak, a_badbak, a_s5, a_hp, a_active,
+ a_enabled, a_unit, a_restarted, a_final, a_rolled, a_rb_verified, a_kerr, a_tail,
+ a_warn, a_manual, a_step, a_host, a_port, a_scope, a_lan_ip) = sys.argv[1:26]
+
+def scope_of(v):
+    if not v or ":" not in v:
+        return "unknown"
+    h = v.rsplit(":", 1)[0]
+    if h in ("127.0.0.1", "localhost"):
+        return "loopback"
+    if h in ("0.0.0.0", "::", "*"):
+        return "wildcard"
+    return "lan"
+
+s5_scope, hp_scope = scope_of(a_s5), scope_of(a_hp)
+urls = []
+for scheme, listen, scope in (("socks5", a_s5, s5_scope), ("http", a_hp, hp_scope)):
+    if not listen:
+        continue
+    host, _, port = listen.rpartition(":")
+    if scope == "lan":
+        urls.append("%s://%s:%s" % (scheme, host, port))
+    elif scope == "wildcard" and a_lan_ip:
+        urls.append("%s://%s:%s" % (scheme, a_lan_ip, port))
+urls = sorted(set(urls))
+lan_open = any(s in ("lan", "wildcard") for s in (s5_scope, hp_scope))
+data = {
+    "conf": a_conf, "unit": a_unit,
+    "listen": {"socks5": a_s5, "http": a_hp},
+    "scope": {"socks5": s5_scope, "http": hp_scope},
+    "lan_open": lan_open,
+    "lan_urls": urls,
+    "lan_ip": a_lan_ip,
+    "service": {"active": a_active, "enabled": a_enabled},
+    "changed": a_changed == "true",
+    "restarted": a_restarted == "true",
+    "final_state": a_final,
+    "backup": a_bak,
+    "failed_config_backup": a_badbak,
+    "rolled_back": a_rolled == "true",
+    "rollback_verified": a_rb_verified == "true",
+    "failed_step": a_step,
+    "kernel_error": a_kerr,
+    "log_tail": a_tail,
+    "warning": a_warn,
+    "manual_commands": [c for c in a_manual.split("; ") if c],
+}
+if a_host and a_port:
+    data["requested"] = {"host": a_host, "port": int(a_port), "scope": a_scope}
+code = a_code or ("OK" if a_ok == "true" else "INTERNAL")
+# ★ 扁平输出（与 _node_ctl_render 同一形状）: ok/code/message + 业务字段，不套 data 层。
+#   kctl 机器入口把它当 data 再包一层外层信封；PCC 读的是这一层。
+doc = {"ok": a_ok == "true", "code": code, "message": a_msg}
+doc.update(data)
+print(json.dumps(doc, ensure_ascii=False))
+PY
+)
+}
+
+# ---- 状态机: kctl `client lan` / 面板交互共用的唯一写入口 ----
+#   $1=listen  $2=proto(socks5|http|both)  $3=allow_lan(0|1)  $4=verify(0|1)
+#   $5=http 专用监听（可选；面板交互里 socks5/http 想各写各的端口时才给）
+#   返回码: 0 OK / 1 失败(含 ROLLED_BACK/ROLLBACK_FAILED) / 2 参数 / 4 未装客户端 /
+#           5 端口冲突 / 7 缺 systemctl
+#   输出全局: CLIENT_LAN_JSON（一行 JSON）与 CLIENT_LAN_* 各字段
+client_lan_apply_core() {
+    local listen="${1:-}" proto="${2:-both}" allow_lan="${3:-0}" do_verify="${4:-1}"
+    local http_override="${5:-}"
+    CLIENT_LAN_JSON=""; CLIENT_LAN_OK=""; CLIENT_LAN_CODE=""; CLIENT_LAN_MSG=""
+    CLIENT_LAN_WARN=""; CLIENT_LAN_MANUAL=""
+    CLIENT_LAN_BAK=""; CLIENT_LAN_FAILED_BAK=""; CLIENT_LAN_CHANGED="false"
+    CLIENT_LAN_RESTARTED=""; CLIENT_LAN_FINAL=""; CLIENT_LAN_ROLLED_BACK=""
+    CLIENT_LAN_ROLLBACK_VERIFIED=""; CLIENT_LAN_FAIL_STATE=""; CLIENT_LAN_STEP=""
+    CLIENT_LAN_KERNEL_ERROR=""; CLIENT_LAN_LOG_TAIL=""
+    CLIENT_LAN_HOST=""; CLIENT_LAN_PORT=""; CLIENT_LAN_SCOPE=""
+    local conf="$CLIENT_DIR/current.yaml" unit="$CLIENT_UNIT"
+    local cur_s5 cur_hp tgt_s5 tgt_hp hp_port out rc
+
+    # ---- 0) 参数 ----
+    case "$proto" in
+        socks5|http|both) ;;
+        *) CLIENT_LAN_CODE="INVALID_ARGUMENT"; CLIENT_LAN_STEP="preflight"
+           CLIENT_LAN_MSG="--proto 非法: '$proto'（只支持 socks5|http|both）"
+           _client_lan_render; return 2 ;;
+    esac
+    if ! client_lan_parse "$listen"; then
+        CLIENT_LAN_CODE="INVALID_ARGUMENT"; CLIENT_LAN_STEP="preflight"
+        CLIENT_LAN_MSG="$CLIENT_LAN_ERR"
+        _client_lan_render; return 2
+    fi
+    local new_host="$CLIENT_LAN_HOST" new_port="$CLIENT_LAN_PORT" scope="$CLIENT_LAN_SCOPE"
+    if [[ "$scope" == "wildcard" && "$allow_lan" != "1" ]]; then
+        CLIENT_LAN_CODE="INVALID_ARGUMENT"; CLIENT_LAN_STEP="preflight"
+        CLIENT_LAN_MSG="监听 0.0.0.0 会把代理暴露给整个局域网（无认证就是开放代理）: 必须显式加 --allow-lan 才写配置；本次一个字节都没改"
+        _client_lan_render; return 2
+    fi
+    if [[ "$scope" == "wildcard" ]]; then
+        CLIENT_LAN_WARN="监听 0.0.0.0 = 代理暴露到整个局域网（无认证即为开放代理）：勿在不可信网络（公共 WiFi / 云主机公网网卡）使用；不用时改回 127.0.0.1"
+    fi
+
+    # ---- 1) 客户端装了吗（未安装 → 4，与 kctl 的 NOT_FOUND 同码） ----
+    if [[ ! -f "$conf" ]]; then
+        CLIENT_LAN_CODE="NOT_INSTALLED"; CLIENT_LAN_STEP="preflight"
+        CLIENT_LAN_MSG="本机没有 HY2 客户端配置（$conf 不存在）: 先在面板 2 客户端里装内核 / 导入节点"
+        _client_lan_render; return 4
+    fi
+    if [[ ! -x "$CLIENT_BIN" ]]; then
+        CLIENT_LAN_CODE="NOT_INSTALLED"; CLIENT_LAN_STEP="preflight"
+        CLIENT_LAN_MSG="本机没有 HY2 客户端内核（$CLIENT_BIN 不存在或不可执行）: 先在面板 2 客户端里装内核"
+        _client_lan_render; return 4
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        CLIENT_LAN_CODE="MISSING_DEPENDENCY"; CLIENT_LAN_STEP="preflight"
+        CLIENT_LAN_MSG="systemctl 不存在: 无法重启/验证 $unit（配置未改）"
+        _client_lan_render; return 7
+    fi
+
+    # ---- 2) 目标监听（proto=both 时 http 只换 host、保留自己的端口） ----
+    cur_s5="$(client_lan_read socks5 "$conf")"
+    cur_hp="$(client_lan_read http "$conf")"
+    tgt_s5="$cur_s5"; tgt_hp="$cur_hp"
+    case "$proto" in
+        socks5) tgt_s5="${new_host}:${new_port}" ;;
+        http)   tgt_hp="${new_host}:${new_port}" ;;
+        both)
+            tgt_s5="${new_host}:${new_port}"
+            if [[ -n "$http_override" ]]; then
+                tgt_hp="$http_override"          # 面板交互: 两个监听各写各的（已由菜单规范化过）
+            else
+                hp_port="${cur_hp##*:}"
+                if [[ ! "$hp_port" =~ ^[0-9]{1,5}$ ]] || (( 10#$hp_port < 1 || 10#$hp_port > 65535 )); then
+                    hp_port=$(( new_port + 1 ))
+                fi
+                (( 10#$hp_port == 10#$new_port )) && hp_port=$(( new_port + 1 ))
+                tgt_hp="${new_host}:${hp_port}"
+            fi
+            ;;
+    esac
+
+    # ---- 3) 幂等: 两个监听都没变 → 不写、不重启 ----
+    if [[ "$tgt_s5" == "$cur_s5" && "$tgt_hp" == "$cur_hp" ]]; then
+        CLIENT_LAN_OK="true"; CLIENT_LAN_CODE="OK"; CLIENT_LAN_CHANGED="false"
+        CLIENT_LAN_FINAL="$(_shunt_unit_state "$unit")"; CLIENT_LAN_RESTARTED="false"
+        CLIENT_LAN_STEP="noop"
+        CLIENT_LAN_MSG="socks5/http 监听已经是 ${tgt_s5:-（无）} / ${tgt_hp:-（无）}: 未做任何改动、未重启"
+        _client_lan_render; return 0
+    fi
+
+    # ---- 4) 端口占用预检（排除 hysteria 自己）—— 冲突 exit 5，一个字节都不写 ----
+    local -a _tgts=()
+    [[ "$proto" == "socks5" || "$proto" == "both" ]] && _tgts+=("$tgt_s5")
+    [[ "$proto" == "http"   || "$proto" == "both" ]] && _tgts+=("$tgt_hp")
+    local chk seen=" "
+    for chk in ${_tgts[@]+"${_tgts[@]}"}; do
+        [[ -z "$chk" ]] && continue
+        [[ "$seen" == *" $chk "* ]] && continue
+        seen="$seen$chk "
+        if client_lan_port_conflict "${chk%%:*}" "${chk##*:}"; then
+            CLIENT_LAN_CODE="CONFLICT"; CLIENT_LAN_STEP="preflight"
+            CLIENT_LAN_MSG="端口 ${chk##*:} 已被别的进程占用（${CLIENT_LAN_CONFLICT}）: 换个端口，或在面板 2→3 让它自动挑空闲端口；配置未改、服务未重启"
+            _client_lan_render; return 5
+        fi
+    done
+
+    # ---- 5) 备份（写前必做；失败就拒绝写） ----
+    CLIENT_LAN_STEP="backup"
+    if ! client_lan_backup "$conf"; then
+        CLIENT_LAN_CODE="BACKUP_FAILED"
+        CLIENT_LAN_MSG="${CLIENT_LAN_WRITE_ERR:-备份 current.yaml 失败}（配置没有改动, 服务没有重启）"
+        _client_lan_render; return 1
+    fi
+
+    # ---- 6) 写 ----
+    CLIENT_LAN_STEP="write"
+    if ! client_ports_write_core "$conf" "$tgt_s5" "$tgt_hp"; then
+        cp -p -- "$CLIENT_LAN_BAK" "$conf" 2>/dev/null
+        CLIENT_LAN_CODE="INTERNAL"
+        CLIENT_LAN_MSG="${CLIENT_LAN_WRITE_ERR:-写 ${conf} 失败}；已尝试用备份 ${CLIENT_LAN_BAK} 恢复；服务没有重启"
+        _client_lan_render; return 1
+    fi
+
+    # ---- 7) 校验（客户端有校验就必须过；不过 → 立刻恢复备份，不重启） ----
+    CLIENT_LAN_STEP="validate"
+    local verr=""
+    if declare -F validate_client_cfg >/dev/null 2>&1; then
+        if ! verr=$(validate_client_cfg "$conf" 2>&1); then
+            cp -p -- "$CLIENT_LAN_BAK" "$conf" 2>/dev/null
+            CLIENT_LAN_CODE="ROLLED_BACK"; CLIENT_LAN_OK=""
+            CLIENT_LAN_ROLLED_BACK="true"; CLIENT_LAN_ROLLBACK_VERIFIED="true"
+            CLIENT_LAN_RESTARTED="false"
+            CLIENT_LAN_FINAL="$(_shunt_unit_state "$unit")"
+            CLIENT_LAN_MSG="写完后客户端配置校验没过，已用写前备份恢复（${CLIENT_LAN_BAK}），$unit 没有重启。校验原文: ${verr:-无}"
+            CLIENT_LAN_MANUAL="cp ${CLIENT_LAN_BAK} ${conf} && systemctl restart ${unit}"
+            _client_lan_render; return 1
+        fi
+    fi
+
+    # ---- 8) 重启 + 轮询 active（成功判据只看 is-active，不看 systemctl 返回码） ----
+    CLIENT_LAN_STEP="restart"
+    out=$(timeout "$NODE_CTL_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if _node_ctl_wait_state "$unit" active "$NODE_CTL_WAIT_SECS"; then
+        CLIENT_LAN_FINAL="${NODE_CTL_STATE:-active}"
+        # ---- 9) ss 复核: 监听地址真的出现了才算成功 ----
+        #   注意: is-active 立刻就是 active，但 socks5/http 要**握手成功之后**才 bind
+        #   （真机 25s），所以这里必须等，不能"看到 active 就宣布成功"。
+        CLIENT_LAN_STEP="verify_listen"
+        if client_lan_wait_listen "$tgt_s5" "$tgt_hp"; then
+            CLIENT_LAN_RESTARTED="true"; CLIENT_LAN_OK="true"; CLIENT_LAN_CODE="OK"
+            local vnote=""
+            if [[ "$do_verify" == "1" && ( "$proto" == "socks5" || "$proto" == "both" ) ]]; then
+                CLIENT_LAN_STEP="verify_egress"
+                if client_lan_curl_verify "$new_host" "$new_port"; then
+                    vnote="；本机 curl --socks5 ${new_host}:${new_port} 出口 IP=${CLIENT_LAN_EXIT_IP}"
+                else
+                    vnote="；本机出站验证没成功（不影响监听已生效）: ${CLIENT_LAN_VERIFY_ERR}"
+                fi
+            fi
+            CLIENT_LAN_MSG="已写入并确认生效: socks5=${tgt_s5:-（无）} http=${tgt_hp:-（无）} ($unit=${CLIENT_LAN_FINAL})${vnote}"
+            if [[ -n "$CLIENT_LAN_WARN" ]]; then
+                CLIENT_LAN_MSG="$CLIENT_LAN_MSG。⚠ ${CLIENT_LAN_WARN}"
+            fi
+            _client_lan_render; return 0
+        fi
+        out="${out}"$'\n'"${CLIENT_LAN_WAIT_WHY:-ss 里没有本次要的监听地址}（实际: $(client_lan_ss_all "$new_port")）"
+    fi
+
+    # ---- 10) 失败 → 恢复备份 → 重启 → 复核（三态后两态） ----
+    CLIENT_LAN_STEP="rollback"
+    CLIENT_LAN_LOG_TAIL="$(_shunt_journal_tail "$unit")"
+    [[ -n "$CLIENT_LAN_LOG_TAIL" ]] || CLIENT_LAN_LOG_TAIL=$(printf '%s\n' "$out" | tail -n 20)
+    CLIENT_LAN_KERNEL_ERROR="$(_shunt_fatal_text "$CLIENT_LAN_LOG_TAIL")"
+    CLIENT_LAN_FAIL_STATE="$(_shunt_unit_state "$unit")"
+    local fail_msg="写入 socks5=${tgt_s5:-（无）} http=${tgt_hp:-（无）} 后没确认成功"
+    fail_msg="$fail_msg (最后状态: ${CLIENT_LAN_FAIL_STATE}; 期望: $unit active 且 ss 里有新地址)"
+    (( rc != 0 )) && [[ -n "$out" ]] && fail_msg="$fail_msg; systemctl restart: $(printf '%s\n' "$out" | tail -n 1)"
+    [[ -n "$CLIENT_LAN_KERNEL_ERROR" ]] && fail_msg="$fail_msg。内核原文: ${CLIENT_LAN_KERNEL_ERROR}"
+
+    # 坏配置留证据（回滚也不丢）
+    mkdir -p -- "$CLIENT_LAN_BAK_DIR" 2>/dev/null
+    local badcfg="${CLIENT_LAN_BAK_DIR}/current.yaml-failed-$(date +%Y%m%d-%H%M%S)-$$.yaml"
+    cp -p -- "$conf" "$badcfg" 2>/dev/null && CLIENT_LAN_FAILED_BAK="$badcfg"
+
+    if ! cp -p -- "$CLIENT_LAN_BAK" "$conf" 2>/dev/null; then
+        CLIENT_LAN_CODE="ROLLBACK_FAILED"; CLIENT_LAN_ROLLED_BACK="true"
+        CLIENT_LAN_ROLLBACK_VERIFIED="false"; CLIENT_LAN_FINAL="$CLIENT_LAN_FAIL_STATE"
+        CLIENT_LAN_MSG="$fail_msg; 回滚失败: 无法把备份写回 $conf。备份: ${CLIENT_LAN_BAK}"
+        CLIENT_LAN_MANUAL="cp ${CLIENT_LAN_BAK} ${conf}; systemctl restart ${unit}"
+        _client_lan_render; return 1
+    fi
+    out=$(timeout "$NODE_CTL_TIMEOUT" systemctl restart "$unit" 2>&1); rc=$?
+    if _node_ctl_wait_state "$unit" active "$NODE_CTL_WAIT_SECS"; then
+        CLIENT_LAN_CODE="ROLLED_BACK"; CLIENT_LAN_ROLLED_BACK="true"
+        CLIENT_LAN_ROLLBACK_VERIFIED="true"; CLIENT_LAN_RESTARTED="true"
+        CLIENT_LAN_FINAL="${NODE_CTL_STATE:-active}"
+        CLIENT_LAN_MSG="$fail_msg; 已用写前备份回滚并确认 $unit active（${CLIENT_LAN_BAK}）"
+        CLIENT_LAN_MANUAL="cp ${CLIENT_LAN_BAK} ${conf}; systemctl restart ${unit}"
+        _client_lan_render; return 1
+    fi
+    CLIENT_LAN_CODE="ROLLBACK_FAILED"; CLIENT_LAN_ROLLED_BACK="true"
+    CLIENT_LAN_ROLLBACK_VERIFIED="false"
+    CLIENT_LAN_FINAL="$(_shunt_unit_state "$unit")"
+    CLIENT_LAN_MSG="$fail_msg; 回滚到 ${CLIENT_LAN_BAK} 后 ${unit} 仍未 active (最后状态: ${CLIENT_LAN_FINAL})"
+    CLIENT_LAN_MANUAL="cp ${CLIENT_LAN_BAK} ${conf}; systemctl restart ${unit}; journalctl -u ${unit} -n 50"
+    _client_lan_render; return 1
+}
+
+# ---- 只读视图（kctl `client lan show` 的唯一实现；非 root 也能跑，不写任何文件） ----
+client_lan_show_core() {
+    local conf="$CLIENT_DIR/current.yaml" unit="$CLIENT_UNIT"
+    local installed="false" bin="false" active enabled s5 hp lan_ip
+    [[ -f "$conf" ]] && installed="true"
+    [[ -x "$CLIENT_BIN" ]] && bin="true"
+    s5="$(client_lan_read socks5 "$conf" 2>/dev/null)"
+    hp="$(client_lan_read http "$conf" 2>/dev/null)"
+    active="$(_shunt_unit_state "$unit")"
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    lan_ip="$(client_lan_first_lan_ip)"
+    CLIENT_LAN_JSON=$(python3 - "$conf" "$unit" "$installed" "$bin" "$s5" "$hp" \
+        "$active" "${enabled:-unknown}" "$lan_ip" "$(client_lan_local_ips | tr '\n' ' ')" <<'PY'
+import json, sys
+(a_conf, a_unit, a_installed, a_bin, a_s5, a_hp, a_active, a_enabled, a_lan_ip,
+ a_ips) = sys.argv[1:11]
+
+def scope_of(v):
+    if not v or ":" not in v:
+        return "unknown"
+    h = v.rsplit(":", 1)[0]
+    if h in ("127.0.0.1", "localhost"):
+        return "loopback"
+    if h in ("0.0.0.0", "::", "*"):
+        return "wildcard"
+    return "lan"
+
+s5_scope, hp_scope = scope_of(a_s5), scope_of(a_hp)
+urls = []
+for scheme, listen, scope in (("socks5", a_s5, s5_scope), ("http", a_hp, hp_scope)):
+    if not listen:
+        continue
+    host, _, port = listen.rpartition(":")
+    if scope == "lan":
+        urls.append("%s://%s:%s" % (scheme, host, port))
+    elif scope == "wildcard" and a_lan_ip:
+        urls.append("%s://%s:%s" % (scheme, a_lan_ip, port))
+urls = sorted(set(urls))
+lan_open = any(s in ("lan", "wildcard") for s in (s5_scope, hp_scope))
+warn = ""
+if "wildcard" in (s5_scope, hp_scope):
+    warn = "监听 0.0.0.0 = 代理暴露到整个局域网（无认证即为开放代理）：勿在不可信网络使用"
+close_cmd = ""
+if lan_open and (a_s5 or a_hp):
+    p = (a_s5 or a_hp).rpartition(":")[2]
+    close_cmd = ("bash %s/kctl.sh client lan --listen 127.0.0.1:%s --proto both"
+                 % ("/root/catmi/hy2_client", p))
+print(json.dumps({
+    "ok": True, "code": "OK",
+    "message": ("已开放到局域网: %s" % " ".join(urls)) if lan_open else "当前只监听本机（局域网设备连不上）",
+    "conf": a_conf, "unit": a_unit, "source": "panel",
+    "installed": a_installed == "true",
+    "binary": a_bin == "true",
+    "listen": {"socks5": a_s5, "http": a_hp},
+    "scope": {"socks5": s5_scope, "http": hp_scope},
+    "lan_open": lan_open,
+    "lan_urls": urls,
+    "lan_ip": a_lan_ip,
+    "local_ips": [x for x in a_ips.split() if x],
+    "service": {"active": a_active, "enabled": a_enabled},
+    "warning": warn,
+    "close_command": close_cmd,
+}, ensure_ascii=False))
+PY
+)
+}
+
+# ---- 交互封装: 面板 2 客户端 → 3 代理设置 也走同一个 core（不再自己 awk 写一份） ----
+client_lan_menu_apply() {  # $1=listen $2=proto $3=allow_lan [$4=http 专用监听]
+    client_lan_apply_core "$1" "$2" "${3:-0}" 1 "${4:-}"
+    local rc=$?
+    if [[ "${CLIENT_LAN_CODE}" == "OK" ]]; then
+        print_ok "✓ ${CLIENT_LAN_MSG}"
+    else
+        print_error "✗ ${CLIENT_LAN_MSG}"
+        [[ -n "${CLIENT_LAN_WARN}" ]] && print_warning "${CLIENT_LAN_WARN}"
+        [[ -n "${CLIENT_LAN_LOG_TAIL}" ]] && printf '%s\n' "${CLIENT_LAN_LOG_TAIL}" | tail -n 8
+    fi
+    return "$rc"
 }
 
 # 输出 mihomo/Clash outbound 片段 (由 current.yaml 监听推导; 127.0.0.1 会自动替换为本机 LAN IP)
@@ -8377,6 +8991,56 @@ hy2_machine_shunt_clear() {
     return "$rc"
 }
 
+hy2_machine_client_lan_show() {
+    # kctl `client lan show` 的唯一实现（**只读**：不写文件、不重启、不改权限）
+    #   与写命令共用 client_lan_read() / _shunt_unit_state() / client_lan_first_lan_ip()，
+    #   所以"看到的监听"和"能改的监听"是同一份口径。
+    if (($#)); then
+        hy2_machine_err INVALID_ARGUMENT "client lan show 不接受参数: $1" 2; return 2
+    fi
+    client_lan_show_core
+    if [[ -z "${CLIENT_LAN_JSON:-}" ]]; then
+        hy2_machine_err INTERNAL "读取客户端监听失败（$CLIENT_DIR/current.yaml）" 1; return 1
+    fi
+    hy2_machine_emit "$CLIENT_LAN_JSON"
+    return 0
+}
+
+hy2_machine_client_lan_set() {
+    # kctl `client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan]
+    #                       [--no-verify] [--http-listen H:P]`
+    #   唯一状态机在 client_lan_apply_core（面板 2→3 代理设置用的是同一个 core）。
+    #   退出码: 0 OK / 1 失败(ROLLED_BACK|ROLLBACK_FAILED) / 2 参数 / 4 未装客户端 /
+    #           5 端口冲突 / 7 缺 systemctl
+    local listen="" proto="both" allow_lan=0 verify=1 http_listen=""
+    while (($#)); do
+        case "$1" in
+            --listen)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--listen 缺少取值" 2; return 2; fi
+                listen="$2"; shift 2 ;;
+            --proto)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--proto 缺少取值" 2; return 2; fi
+                proto="$2"; shift 2 ;;
+            --http-listen)
+                if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "--http-listen 缺少取值" 2; return 2; fi
+                http_listen="$2"; shift 2 ;;
+            --allow-lan) allow_lan=1; shift ;;
+            --no-verify) verify=0; shift ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    [[ -n "$listen" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --listen <addr:port>（例: 192.0.2.178:26542）" 2; return 2; }
+    _hy2_machine_require_root || return $?
+    client_lan_apply_core "$listen" "$proto" "$allow_lan" "$verify" "$http_listen"
+    local rc=$?
+    if [[ -n "${CLIENT_LAN_JSON:-}" ]]; then
+        hy2_machine_emit "$CLIENT_LAN_JSON"
+    else
+        hy2_machine_err INTERNAL "${CLIENT_LAN_MSG:-写入客户端监听失败}" 1
+    fi
+    return "$rc"
+}
+
 hy2_machine_node_ctl() {
     # kctl `server node start|stop|restart` 的机器入口 (状态机在 node_ctl_core, 唯一实现)
     local action="${1:-}" name=""
@@ -8539,6 +9203,8 @@ _hy2_machine_dispatch() {
         __node_delete)     hy2_machine_node_delete "$@" ;;
         __pick_hop_range)  hy2_machine_pick_hop_range "$@" ;;
         __config_validate) hy2_machine_config_validate "$@" ;;
+        __client_lan_show)    hy2_machine_client_lan_show "$@" ;;
+        __client_lan_set)     hy2_machine_client_lan_set "$@" ;;
         __node_start)         hy2_machine_node_ctl start "$@" ;;
         __node_stop)          hy2_machine_node_ctl stop "$@" ;;
         __node_restart)       hy2_machine_node_ctl restart "$@" ;;
@@ -8568,7 +9234,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__client_lan_show|__client_lan_set) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

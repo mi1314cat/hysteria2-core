@@ -1113,6 +1113,61 @@ kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物�
 
 ---
 
+### 3.30 客户端「局域网监听」：真的改 listen，不再"只给命令"（✅ 本次新增，真机 CC 生效）
+
+> 用户原话："客户端角色的 HY2 和另外三个内核格格不入" + PCC 现象："操作日志里 `client.lan.open`
+> **返回 ok 两次**，界面却是黄色告警"。真相：HY2 的 `kctl.sh` 把 `client *` 全写成 UNSUPPORTED，
+> PCC 只能"给命令"，而 `current.yaml` 的 `socks5.listen` 一直是 `127.0.0.1:26542` —— **局域网设备连不上**。
+
+- **一句话**：`kctl.sh client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan] [--json]`
+  与 `kctl.sh client lan show [--json]`。
+  * 写：只改 `current.yaml` 里 `socks5.listen` / `http.listen`，**复用面板那一份写实现**
+    （`hy2-panel-b.sh:client_ports_write_core()`；菜单 `2 客户端 → 3 代理设置` 调的是同一个
+    `hy2-panel-b.sh:client_lan_apply_core()`，没有第二份写逻辑）；
+  * 读：`client lan show` 只读，非 root 也能跑，报 `listen` / `scope(loopback|lan|wildcard)` / `lan_open` /
+    `lan_urls` / `warning` / `close_command`（怎么改回仅本机）。
+- **三态（`data.code`，PCC 只按它上色）**：
+
+  | code | 含义 | 退出码 |
+  |---|---|---|
+  | `OK` | 写入 + `hysteria-client` 稳定 active + `ss` 里真看到新地址（+ 本机 `curl --socks5` 有出口 IP） | 0 |
+  | `ROLLED_BACK` | 任一步失败 → 恢复写前备份 → 重启 → 复核 active 通过（含 `data.failed_step=validate` 的"没重启就回滚"） | 1 |
+  | `ROLLBACK_FAILED` | 回滚后仍不 active → `data.manual_commands` 可直接粘贴 | 1 |
+  | 其它失败 | `PREFLIGHT`（参数/端口被占/未安装，一个字节都没写）/ `BACKUP_FAILED` / `INTERNAL` | 2/4/5/1 |
+
+- **流程**（与 `server upgrade` / `node start` 同一套口径）：
+  备份 `current.yaml` → 校验 listen（`0.0.0.0` / 局域网私有 IP / `127.0.0.1`，端口 1-65535 且**未被别的进程占**，
+  排除 hysteria 自己）→ 写 → `validate_client_cfg` → `systemctl restart hysteria-client` →
+  轮询 `is-active` **稳定 1.5s** → `ss` 复核新地址 →（可选）本机 `curl --socks5` 拿出口 IP。
+- **★ 真机踩到的坑（写进 contract）**：hysteria 客户端的 socks5/http 监听是**与服务端握手成功之后**才 bind 的
+  （CC 实测：17:02:05 重启 → 17:02:30 才出现 `SOCKS5 server listening`，中间 25s 都在连服务端）。
+  只看 `is-active` 会立刻"成功"、`ss` 里却什么都没有 —— 所以复核必须**等**（`CLIENT_LAN_SS_WAIT_SECS`，
+  默认 30s；真机首轮就因为只等 1.5s 而误判失败，走了回滚）。
+- **安全闸**：写 `0.0.0.0` 必须显式 `--allow-lan`（否则 `INVALID_ARGUMENT`/exit 2，**一个字节都不写**），
+  且结果里必带 `data.warning`（"会暴露到局域网，勿在不可信网络使用"）。
+- **`--proto both` 的语义**：socks5 用 `--listen` 给的 `addr:port`，http **只换 host、保留自己的端口**
+  （端口撞上就自动 +1）；只想改一个协议就 `--proto socks5|http`。
+- **真机证据（CC，2026-12-07）**：
+  `kctl.sh client lan --listen 192.0.2.178:26542 --proto both --allow-lan --json` →
+  `code=OK`，`ss -tlnH` 从 `127.0.0.1:26542/26543` 变成 `192.0.2.178:26542/26543`，
+  单元仍 `active/enabled`，本机 `curl --socks5 192.0.2.178:26542 https://api.ipify.org` = `198.51.100.10`；
+  同局域网另一台机器（`192.0.2.33`）`curl --socks5-hostname 192.0.2.178:26542` 与
+  `curl -x http://192.0.2.178:26543` 都拿到 `198.51.100.10`（直连是 `107.172.232.54` → 证明真的走了隧道）。
+  失败路径也真机验证过两次：连不上服务端时自动回滚到 `127.0.0.1` 且复核 active。
+- **改回仅本机（关闭局域网开放）**：
+  `kctl.sh client lan --listen 127.0.0.1:26542 --proto both --json`（`127.0.0.1` 不需要 `--allow-lan`），
+  或菜单 `2 客户端 → 3 代理设置` 把两个监听都填回 `127.0.0.1`；再不行就手工
+  `cp /tmp/hy2-client-lan-bak/current.yaml-<时间戳>.yaml /root/catmi/hy2_client/current.yaml && systemctl restart hysteria-client`。
+- **为什么 kctl 自己不再写一份**：写 listen 不是"改一行"，要备份/校验/重启/轮询/ss 复核/回滚。
+  两份实现必然漂移 —— 这正是"PCC 说改了、`ss` 里还是老地址"的根因。所以 kctl 只做参数校验 + 退出码映射，
+  写与回滚全在 `hy2-panel-b.sh:client_lan_apply_core()`。
+- **找面板的路径兜底**（CC 实测的布局差异）：PCC 把 `kctl.sh` 分发到 **client 的 install_dir**
+  （`/root/catmi/hy2_client/`），而面板在 `/root/catmi/hy2/`。只认"自己旁边"会让**所有写命令**在客户端机器上
+  直接 `MISSING_DEPENDENCY`。现在按 `$HY2_PANEL_B` → 自己旁边 → `/root/catmi/hy2/` → `$INSTALL_DIR` → `/opt/hysteria2`
+  顺序找带 `__HY2_JSON__` 的面板（`kctl.sh:_hy2_machine_call()`）。
+
+---
+
 <!-- VERIFY
 menu show_menu 1 server_menu
 menu show_menu 2 client_dashboard
@@ -1221,6 +1276,8 @@ kctl server node export
 kctl server upgrade
 kctl server relay server show
 kctl server relay server set
+kctl client lan show
+kctl client lan
 VERIFY -->
 
 ---

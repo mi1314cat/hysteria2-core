@@ -126,7 +126,22 @@
 #          --from-file 装本地产物(离线/内网镜像; 无上游 digest 可比对, verify.mode=local-file)。
 #          非 root → 6(dry-run 例外, 只读); 版本不存在 → 4; 降级不给 --allow-downgrade → 5;
 #          上游没 digest 也没 hashes.txt → 拒绝安装(5, 不装作校验过)。
-#   kctl.sh client *                            -> UNSUPPORTED
+#   kctl.sh client lan show [--json]            -> 只读: 客户端 socks5/http 监听 + 范围(loopback|lan|wildcard)
+#                                                  + lan_urls + 单元状态 + warning + close_command
+#   kctl.sh client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan]
+#                      [--no-verify] [--http-listen H:P] [--json]
+#       -> **客户端唯一的写能力**（改配置里 socks5.listen / http.listen）。唯一实现在面板
+#          client_lan_apply_core()（菜单 2 客户端→3 代理设置 同一个 core）：
+#          备份 → 校验(0.0.0.0 / 局域网 IP / 127.0.0.1; port 1-65535 且未占用) → 写 →
+#          validate_client_cfg → 重启 hysteria-client → 轮询 is-active 稳定 1.5s → ss 复核 →
+#          （socks5）本机 curl --socks5 拿出口 IP；失败自动回滚（恢复备份+重启+复核）。
+#          三态 data.code: OK / ROLLED_BACK / ROLLBACK_FAILED。
+#          写 0.0.0.0 必须显式 --allow-lan，且结果必带 data.warning。
+#          --proto both: socks5 用给的 addr:port, http 只换 host 保留自己端口。
+#          改回仅本机: --listen 127.0.0.1:<port> --proto both
+#          退出码: 0 OK / 2 参数 / 4 未安装客户端 / 5 端口冲突 / 6 非 root / 7 缺 systemctl /
+#                  1 ROLLED_BACK|ROLLBACK_FAILED
+#   kctl.sh client <其它>                        -> UNSUPPORTED（仍由面板交互管理）
 #
 # 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
 #
@@ -676,6 +691,46 @@ cmds = {
                 "必须带 --yes-i-mean-it，否则 exit 2；先备份到 /tmp/hy2-shunt-bak",
     },
     "service.start": ro, "service.stop": ro, "service.restart": ro,
+    # ---- 客户端: 局域网监听（写能力只有这一条; 唯一实现在面板 client_lan_apply_core）----
+    "client.lan": {
+        "supported": True, "since": 14, "isolated": False, "isolation": iso,
+        "options": ["--listen", "--proto", "--allow-lan", "--no-verify", "--http-listen"],
+        "root_required": True, "restarts_service": True, "idempotent": True,
+        "destructive": False, "rollback": True,
+        "defaults": {"proto": "both", "allow_lan": "关（写 0.0.0.0 必须显式开）",
+                     "verify": "开（本机 curl --socks5 拿出口 IP；失败不算操作失败）"},
+        "note": "改 HY2 客户端配置里的 socks5.listen / http.listen（唯一实现在面板 "
+                "hy2-panel-b.sh:client_lan_apply_core()，菜单 2 客户端→3 代理设置 走同一个 core）。"
+                "流程: 备份 current.yaml → 校验 listen(0.0.0.0 / 局域网私有 IP / 127.0.0.1; port 1-65535 且未占用, "
+                "排除 hysteria 自己) → 写 → validate_client_cfg → 重启 hysteria-client.service → "
+                "轮询 is-active 且 active+running+MainPID≠0 **稳定 1.5s**（与 server node start 同一口径）→ "
+                "ss 复核新地址真的在监听 →（socks5 且未 --no-verify）本机 curl --socks5 拿出口 IP。"
+                "失败自动回滚: 恢复写前备份 → 重启 → 复核 active；"
+                "终态 data.code: OK / ROLLED_BACK（含 data.failed_step=validate 的'没重启就回滚'）/ "
+                "ROLLBACK_FAILED（data.manual_commands 可粘贴）。"
+                "--proto both: socks5 用 --listen 给的地址端口, http **只换 host、保留自己的端口**"
+                "（端口撞上就用 port+1）；只想改一个协议就 --proto socks5|http。"
+                "安全: 写 0.0.0.0 必须带 --allow-lan，且结果里必带 data.warning"
+                "（会暴露到局域网, 勿在不可信网络使用）；不带 --allow-lan → INVALID_ARGUMENT/exit 2 且一个字节都不写。"
+                "改回仅本机: `client lan --listen 127.0.0.1:<port> --proto both`（127.0.0.1 不需要 --allow-lan）。"
+                "退出码: 0 OK / 2 参数 / 4 未安装客户端（无 current.yaml 或无内核二进制）/ "
+                "5 端口冲突 / 6 非 root / 7 缺 systemctl / 1 ROLLED_BACK|ROLLBACK_FAILED。",
+    },
+    "client.lan.show": {
+        "supported": True, "since": 14, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False, "restarts_service": False,
+        "note": "只读: current.yaml 的 socks5/http listen + 各自 scope(loopback|lan|wildcard) + "
+                "lan_open/lan_urls/lan_ip + 单元 active/enabled + 本机网卡 IPv4 + "
+                "warning(0.0.0.0 暴露告警) + close_command(怎么改回仅本机)。"
+                "唯一实现是面板 client_lan_show_core()（机器入口 __client_lan_show）；"
+                "面板不可用（非 root / 没装面板）时 kctl 用只读兜底，data.source=kctl-fallback。",
+    },
+    "client.lan.set": {
+        "supported": True, "since": 14, "isolated": False, "isolation": iso,
+        "options": ["--listen", "--proto", "--allow-lan", "--no-verify", "--http-listen"],
+        "root_required": True, "restarts_service": True, "alias_of": "client.lan",
+    },
+    # 旧版泛化键：客户端其余动作仍由面板交互管理（保留键位以兼容只读方）
     "client.list": ro, "client.import": ro, "client.remove": ro,
     "client.check": ro, "client.apply": ro,
     # 旧版泛化键：不再单独支持，保留键位以兼容只读方
@@ -5172,6 +5227,227 @@ _kctl_cmd_relay_apply() {
   _hy2_machine_relay "applied" __relay_apply
 }
 
+# ------------------------------------------------------------------ client lan
+# HY2 客户端「局域网监听」(socks5 / http 的 listen)
+#
+#   为什么 kctl 不自己写 current.yaml：改 listen 不是"改一行"——要
+#   备份 → 写 → 校验 → 重启 hysteria-client → 轮询 is-active 稳定 1.5s → ss 复核
+#   → 失败自动回滚。这一整套的**唯一实现**在面板：client_lan_apply_core()
+#   （机器入口 __client_lan_set，菜单 2 客户端 → 3 代理设置 走的是同一个 core）。
+#   kctl 只做：参数校验 → 调用机器入口 → 退出码/JSON 透传。
+#
+#   三态（与 server upgrade / node start 同一套，PCC 只按 data.code 上色）：
+#     OK               写了 + 单元稳定 active + ss 里能看到新地址
+#     ROLLED_BACK      任一步失败 → 恢复写前备份 → 重启 → 复核 active 通过
+#     ROLLBACK_FAILED  回滚后仍不 active（data.manual_commands 可粘贴）
+_kctl_client_dir() {  # 与面板 CLIENT_DIR 同源（/root/catmi/hy2_client）
+  if [[ -n "${CLIENT_DIR:-}" ]]; then printf '%s' "$CLIENT_DIR"; else printf '/root/catmi/hy2_client'; fi
+}
+
+_kctl_cmd_client_lan() {
+  local sub="${1:-}"
+  case "$sub" in
+    show) shift || true; _kctl_cmd_client_lan_show "$@" ;;
+    set)  shift || true; _kctl_cmd_client_lan_set "$@" ;;
+    *)    _kctl_cmd_client_lan_set "$@" ;;      # `client lan --listen ...`
+  esac
+}
+
+# ---- show（只读；非 root 可跑）----
+_kctl_cmd_client_lan_show() {
+  if [[ $# -gt 0 ]]; then
+    _json_fail INVALID_ARGUMENT "client lan show 不接受参数: $1" "null" 2; return 2
+  fi
+  # 先让面板给（唯一口径）；面板跑不起来（非 root / 没装 hy2-panel-b.sh）时用只读兜底
+  _hy2_machine_call __client_lan_show
+  if [[ -n "${_HY2_PAYLOAD:-}" ]]; then
+    _kctl_emit "$_HY2_PAYLOAD" "ok"
+    return 0
+  fi
+  _kctl_client_lan_show_fallback
+}
+
+# 只读兜底：直接解析 current.yaml 的 socks5/http 段 + systemd + 本机网卡。
+# ★ 只读、不写、不重启；data.source 会标 "kctl-fallback"，
+#   与面板 client_lan_show_core() 的区别只在于"谁读的文件"，口径完全一致。
+_kctl_client_lan_show_fallback() {
+  local conf; conf="$(_kctl_client_dir)/current.yaml"
+  _kctl_emit "$(python3 - "$conf" "hysteria-client.service" <<'PY'
+import json, os, subprocess, sys
+
+conf, unit = sys.argv[1], sys.argv[2]
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+def read_listen(proto):
+    try:
+        with open(conf, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    inb = False
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#"):
+            inb = line.startswith(proto + ":")
+            continue
+        if inb and line.lstrip().startswith("listen:"):
+            parts = line.split()
+            return parts[1] if len(parts) > 1 else ""
+    return ""
+
+def scope_of(v):
+    if not v or ":" not in v:
+        return "unknown"
+    h = v.rsplit(":", 1)[0]
+    if h in ("127.0.0.1", "localhost"):
+        return "loopback"
+    if h in ("0.0.0.0", "::", "*"):
+        return "wildcard"
+    return "lan"
+
+ips = []
+for line in run(["ip", "-4", "-o", "addr", "show"]).splitlines():
+    parts = line.split()
+    if len(parts) >= 4 and "/" in parts[3] and parts[1] != "lo":
+        ips.append(parts[3].split("/")[0])
+lan_ip = ""
+for ip in ips:
+    if ip.startswith(("10.", "192.0.2.", "172.16.", "172.17.", "172.18.", "172.19.",
+                      "172.2", "172.30.", "172.31.", "100.6", "100.7", "100.8", "100.9")):
+        lan_ip = ip
+        break
+s5, hp = read_listen("socks5"), read_listen("http")
+s5_scope, hp_scope = scope_of(s5), scope_of(hp)
+urls = []
+for scheme, listen, scope in (("socks5", s5, s5_scope), ("http", hp, hp_scope)):
+    if not listen:
+        continue
+    host, _, port = listen.rpartition(":")
+    if scope == "lan":
+        urls.append("%s://%s:%s" % (scheme, host, port))
+    elif scope == "wildcard" and lan_ip:
+        urls.append("%s://%s:%s" % (scheme, lan_ip, port))
+urls = sorted(set(urls))
+lan_open = any(s in ("lan", "wildcard") for s in (s5_scope, hp_scope))
+warn = ""
+if "wildcard" in (s5_scope, hp_scope):
+    warn = "监听 0.0.0.0 = 代理暴露到整个局域网（无认证即为开放代理）：勿在不可信网络使用"
+p0 = (s5 or hp).rpartition(":")[2] if (s5 or hp) else ""
+print(json.dumps({
+    "ok": True, "code": "OK",
+    "message": ("已开放到局域网: " + " ".join(urls)) if lan_open else "当前只监听本机（局域网设备连不上）",
+    "conf": conf, "unit": unit, "source": "kctl-fallback",
+    "installed": os.path.isfile(conf),
+    "binary": os.access("/usr/local/bin/hysteria", os.X_OK),
+    "listen": {"socks5": s5, "http": hp},
+    "scope": {"socks5": s5_scope, "http": hp_scope},
+    "lan_open": lan_open, "lan_urls": urls, "lan_ip": lan_ip, "local_ips": ips,
+    "service": {"active": run(["systemctl", "is-active", unit]) or "unknown",
+                "enabled": run(["systemctl", "is-enabled", unit]) or "unknown"},
+    "warning": warn,
+    "close_command": ("" if not lan_open or not p0 else
+                      "bash kctl.sh client lan --listen 127.0.0.1:%s --proto both" % p0),
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ---- set（写；root；唯一实现在面板）----
+_kctl_cmd_client_lan_set() {
+  local listen="" proto="both" allow_lan=0 verify=1 http_listen=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --listen)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--listen 缺少取值" "null" 2; return 2; }; listen="$2"; shift 2 ;;
+      --proto)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      --http-listen) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--http-listen 缺少取值" "null" 2; return 2; }; http_listen="$2"; shift 2 ;;
+      --allow-lan)   allow_lan=1; shift ;;
+      --no-verify)   verify=0; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$listen" ]] || {
+    _json_fail INVALID_ARGUMENT "缺少 --listen <addr:port>（例: kctl.sh client lan --listen 192.0.2.178:26542 --proto both --allow-lan）" "null" 2
+    return 2
+  }
+  proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+  case "$proto" in
+    socks5|http|both) ;;
+    *) _json_fail INVALID_ARGUMENT "协议非法: '$proto'（只支持 socks5|http|both）" "null" 2; return 2 ;;
+  esac
+
+  # ---- 参数校验（本地先挡住明显错的，面板仍是权威闸）----
+  if [[ "$listen" != *:* || "$listen" == *:*:* ]]; then
+    _json_fail INVALID_ARGUMENT "监听地址必须是 host:port（IPv4）: '$listen'" "null" 2; return 2
+  fi
+  local host="${listen%%:*}" port="${listen##*:}"
+  [[ -n "$host" ]] || { _json_fail INVALID_ARGUMENT "监听地址缺主机部分: '$listen'" "null" 2; return 2; }
+  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    _json_fail INVALID_ARGUMENT "端口非法: '$port'（1-65535，不支持区间）" "null" 2; return 2
+  fi
+  if [[ "$host" != "0.0.0.0" && "$host" != "localhost" && ! "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    _json_fail INVALID_ARGUMENT "只接受 IPv4 字面量 / localhost / 0.0.0.0: '$host'" "null" 2; return 2
+  fi
+  # 0.0.0.0 = 暴露到局域网：必须显式 --allow-lan（写进内核的安全闸，kctl 也挡一道）
+  if [[ "$host" == "0.0.0.0" && $allow_lan -ne 1 ]]; then
+    _json_fail INVALID_ARGUMENT "监听 0.0.0.0 会把代理暴露给整个局域网（无认证 = 开放代理）：确认要这么做请显式加 --allow-lan" "null" 2
+    return 2
+  fi
+
+  # ---- 客户端装没装（未安装客户端 → 4）----
+  local conf; conf="$(_kctl_client_dir)/current.yaml"
+  if [[ ! -f "$conf" && -z "${HY2_ROOT:-}" ]]; then
+    _json_fail NOT_INSTALLED "本机没有 HY2 客户端配置（$conf 不存在）: 先在面板装客户端内核 / 导入节点" "null" 4
+    return 4
+  fi
+
+  _kctl_require_root || return $?
+
+  local -a _a=(__client_lan_set --listen "$listen" --proto "$proto")
+  (( allow_lan == 1 )) && _a+=(--allow-lan)
+  (( verify == 0 )) && _a+=(--no-verify)
+  [[ -n "$http_listen" ]] && _a+=(--http-listen "$http_listen")
+  _hy2_machine_call "${_a[@]}"
+  local prc="${_HY2_RC:-1}"
+  if [[ -z "${_HY2_PAYLOAD:-}" ]]; then
+    if [[ "$prc" == "7" ]]; then
+      _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+    fi
+    local msg="${_HY2_ERRLOG:-hy2-panel-b.sh 机器入口调用失败 (rc=$prc)}"
+    _json_fail INTERNAL "$msg" "null" 1; return 1
+  fi
+  # 面板的 ok/code 是权威：ok:false 一律按失败返回（ROLLED_BACK / ROLLBACK_FAILED 也是失败）
+  local ok code msg
+  ok="$(_hy2_payload_field ok)"
+  code="$(_hy2_payload_field code)"
+  msg="$(_hy2_payload_field message)"
+  if [[ "$ok" == "True" || "$ok" == "true" ]]; then
+    _kctl_emit "$_HY2_PAYLOAD" "${msg:-ok}"
+    return 0
+  fi
+  [[ -z "$code" ]] && code="INTERNAL"
+  [[ "$prc" == "0" || -z "$prc" ]] && prc=1
+  [[ "$prc" == "124" ]] && prc=8
+  _json_fail "$code" "${msg:-客户端局域网监听写入失败}" "$_HY2_PAYLOAD" "$prc"
+  return "$prc"
+}
+
+# client 子命令总入口：目前只有 lan 是能力，其余保持 UNSUPPORTED（与历史行为一致）
+_kctl_client() {
+  local sub="${1:-}"
+  case "$sub" in
+    lan) shift || true; _kctl_cmd_client_lan "$@" ;;
+    "")
+      _json_fail UNSUPPORTED "HY2 客户端由内核面板管理（client 只有 lan/both 这一个写能力）：kctl.sh client lan [show|--listen ...]" "null" 3 ;;
+    *)
+      _json_fail UNSUPPORTED "HY2 客户端暂不支持 'client ${sub}'：现有能力是 client lan show / client lan --listen <addr:port>" "null" 3 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ shunt (只读)
 # 分流 = 服务端 yaml 里的 acl(+ outbounds)。面板"服务端→5.分流管理"按节点编辑，
 # 这里只把某个节点当前的 ACL/出站结构读出来给 PCC 展示；不写、不重启。
@@ -5407,15 +5683,25 @@ _hy2_machine_call() {
   local sub="$1"; shift
   _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
 
-  local panel="${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh"
-  if [[ ! -f "$panel" ]]; then
-    _HY2_ERRLOG="缺少 hy2-panel-b.sh (应在 ${_KCTL_SCRIPT_DIR:-.}/)"
-    return 7
-  fi
-  # 版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式）。
-  # 先静态确认机器入口存在，绝不把老面板拉起来。
-  if ! grep -q '__HY2_JSON__' "$panel" 2>/dev/null; then
-    _HY2_ERRLOG="hy2-panel-b.sh 版本过旧: 不支持机器入口（需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
+  # ---- 找面板: kctl.sh 与面板**不一定在同一个目录** ----
+  #   CC 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
+  #   (/root/catmi/hy2_client/)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
+  #   **所有写命令**在客户端机器上直接 MISSING_DEPENDENCY（client.lan.open 就是这么假成功的）。
+  #   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
+  local panel="" _cand
+  for _cand in "${HY2_PANEL_B:-}" \
+               "${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh" \
+               "/root/catmi/hy2/hy2-panel-b.sh" \
+               "${_HY2_INSTALL_DIR:+$_HY2_INSTALL_DIR/hy2-panel-b.sh}" \
+               "/opt/hysteria2/hy2-panel-b.sh"; do
+    [[ -n "$_cand" && -f "$_cand" ]] || continue
+    # 版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式）。
+    # 先静态确认机器入口存在，绝不把老面板拉起来。
+    grep -q '__HY2_JSON__' "$_cand" 2>/dev/null || continue
+    panel="$_cand"; break
+  done
+  if [[ -z "$panel" ]]; then
+    _HY2_ERRLOG="缺少可用的 hy2-panel-b.sh（找过 ${_KCTL_SCRIPT_DIR:-.}/、/root/catmi/hy2/、INSTALL_DIR；需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
     return 7
   fi
   local errf out rc
@@ -7732,9 +8018,7 @@ main() {
     capabilities) _kctl_cmd_capabilities; _rc=$? ;;
     status)       _kctl_cmd_status;       _rc=$? ;;
     client)
-      local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
-      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3
-      _rc=$? ;;
+      _kctl_client "$@"; _rc=$? ;;
     server)
       _kctl_server "$@"; _rc=$? ;;
     service)
@@ -7742,6 +8026,8 @@ main() {
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
       echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      echo "      kctl.sh client lan show [--json]        # 只读: 客户端 socks5/http 监听/范围/lan_urls/warning" >&2
+      echo "      kctl.sh client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan]   # 改监听(备份→写→校验→重启→ss复核→失败回滚)" >&2
       echo "      kctl.sh server doctor [--name N] [--json]   # 一键体检: 一次读全 14 项 (只读, 不修)" >&2
       echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
       echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
