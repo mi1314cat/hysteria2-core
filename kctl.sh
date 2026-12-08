@@ -5416,7 +5416,7 @@ _kctl_cmd_client_lan_set() {
   # 面板太旧（只有机器入口、没有 client lan 的实现）→ 明确说要更新哪一半
   if ! _hy2_panel_supports 'client_lan_apply_core'; then
     local _panel; _panel="$(_hy2_panel_path)" || _panel="（未找到）"
-    _json_fail UNSUPPORTED "hy2-panel-b.sh 版本过旧（${_panel} 里没有 client_lan_apply_core）: 请把面板更新到与本 kctl 同一版本（内核仓库 pcc/2.1-min-fixes 的 hy2-panel-b.sh）；PCC 只分发 kctl.sh，面板随内核安装器更新" "null" 3
+    _json_fail UNSUPPORTED "hy2-panel-b.sh 版本过旧（${_panel} 里没有 client_lan_apply_core）: 请把面板更新到与本 kctl 同一版本（内核仓库 pcc/2.1-min-fixes 的 hy2-panel-b.sh）；PCC 的 install.sh 会把发布版面板（vendor/kctl/hysteria2/hy2-panel-b.sh）与 kctl.sh 一起下发到安装目录，重跑一次「更新」即可" "null" 3
     return 3
   fi
 
@@ -5697,23 +5697,57 @@ _kctl_require_installed() {
 #   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
 #   版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式），
 #   所以先静态确认机器入口存在，绝不把老面板拉起来。
-_hy2_panel_path() {
-  local _cand
+#
+#   候选表只有这一份（`_hy2_panel_candidates`）：找面板与"找不到时怎么报"共用它，
+#   否则报错与真实查找会飘。RN 2026-12-08 现场报的就是
+#   "找过 /root/catmi/hy2/、/root/catmi/hy2/、INSTALL_DIR"：
+#     * 同一目录被两条规则各命中一次 —— kctl.sh 自己就在 /root/catmi/hy2/，
+#       "自己旁边"与"服务端安装目录"其实是同一个目录；
+#     * $INSTALL_DIR 没设时被当成字面量打出来（那是变量名，不是路径）。
+#   现在：按**目录真实路径**去重（同一处只算一条），变量为空整条不算候选，
+#   报错里给的也全是真正的文件路径。
+_hy2_panel_candidates() {
+  local _cand _dir _seen="|"
   for _cand in "${HY2_PANEL_B:-}" \
                "${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh" \
                "/root/catmi/hy2/hy2-panel-b.sh" \
                "${_HY2_INSTALL_DIR:+$_HY2_INSTALL_DIR/hy2-panel-b.sh}" \
                "/opt/hysteria2/hy2-panel-b.sh"; do
+    [[ -n "$_cand" ]] || continue
+    _dir="$(cd -- "$(dirname -- "$_cand")" 2>/dev/null && pwd -P)" || _dir=""
+    [[ -n "$_dir" ]] || _dir="$(dirname -- "$_cand")"
+    [[ "$_seen" == *"|$_dir|"* ]] && continue
+    _seen="${_seen}${_dir}|"
+    printf '%s\n' "${_dir%/}/$(basename -- "$_cand")"
+  done
+}
+
+_hy2_panel_path() {
+  local _cand
+  while IFS= read -r _cand; do
     [[ -n "$_cand" && -f "$_cand" ]] || continue
     grep -q '__HY2_JSON__' "$_cand" 2>/dev/null || continue
     printf '%s' "$_cand"
     return 0
-  done
+  done < <(_hy2_panel_candidates)
   return 1
 }
 
+# 找不到面板时的**准确**原因：列出真正找过的路径（去重后，一条不多），
+# 并给出补救方向（把发布版面板放到安装目录 / 用 HY2_PANEL_B 指过去），
+# 不再只丢一个变量名让用户猜。
+_hy2_panel_hint() {
+  local _c _list=""
+  while IFS= read -r _c; do
+    _list="${_list}${_list:+、}${_c}"
+  done < <(_hy2_panel_candidates)
+  [[ -n "$_list" ]] || _list="（没有候选：HY2_PANEL_B 与 _KCTL_SCRIPT_DIR 都为空）"
+  printf '%s' "缺少可用的 hy2-panel-b.sh（找过 ${_list}；需要含 __HY2_JSON__ 的 2.1.6+ 面板：把发布版面板放到安装目录，或用 HY2_PANEL_B 指过去）"
+}
+
 # 面板有没有某个机器子命令的实现（静态探测：只 grep，不执行）
-#   为什么要这条: PCC 只分发 kctl.sh（vendor/kctl/hysteria2/），**不分发面板**。
+#   为什么要这条: 面板与 kctl.sh 是**同一份发布产物里的两件东西**，但面板可能比
+#   kctl 旧（历史机器上装着老面板、kctl 已被 PCC 更新过）。
 #   机器上 kctl 新、面板旧时必须给出"面板太旧，请更新 hy2-panel-b.sh"，
 #   而不是让面板回 "未知机器子命令"（用户看不懂该改哪一半）。
 _hy2_panel_supports() {  # $1=函数名/机器子命令标记
@@ -5729,7 +5763,7 @@ _hy2_machine_call() {
   _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
 
   local panel; panel="$(_hy2_panel_path)" || {
-    _HY2_ERRLOG="缺少可用的 hy2-panel-b.sh（找过 ${_KCTL_SCRIPT_DIR:-.}/、/root/catmi/hy2/、INSTALL_DIR；需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
+    _HY2_ERRLOG="$(_hy2_panel_hint)"
     return 7
   }
   local errf out rc
