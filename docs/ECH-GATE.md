@@ -6,31 +6,31 @@
 >
 > ⚠️ 本文件 2026-12-06 更正过一条**错的结论**：早前把 xray 判成"不支持 HY2、恒 supported:false"，
 > 那其实是把协议名写成 `hysteria2` 得出的假结论。Xray 侧协议名是 `hysteria`，
-> 详见 `docs/XRAY-HY2-EXPORT.md`（CC 真机 xray 26.3.27 → 204，含 ECH 的负向实验）。
+> 详见 `docs/XRAY-HY2-EXPORT.md`（client-b 真机 xray 26.3.27 → 204，含 ECH 的负向实验）。
 
 ## 1. 环境（全部真机，非模拟）
 
 | 角色 | 机器 | 组件 | 版本 |
 |---|---|---|---|
-| 服务端 | RN `198.51.100.10` | hysteria（服务端） | `v2.12.3`（Go 1.26.8，linux/amd64，commit e1366b1） |
-| 客户端 A | RN 本机回环（同一用户态，排除网络抖动） | hysteria | `v2.12.3` |
-| 客户端 B | RN 本机回环 | mihomo | `v1.19.32`（linux/amd64） |
-| 客户端 C | RN 本机回环 | sing-box | `1.14.7`（linux/amd64） |
-| 客户端 D | CC `192.0.2.178`（用户点名要的真机） | mihomo | `v1.19.32`（linux/arm64） |
-| 客户端 E | CC | sing-box | `1.14.7`（linux/arm64） |
-| 客户端 F | CC（同上） | **xray** | `26.3.27`（d2758a0，go1.26.1 linux/arm64） |
+| 服务端 | server-a `198.51.100.10` | hysteria（服务端） | `v2.12.3`（Go 1.26.8，linux/amd64，commit e1366b1） |
+| 客户端 A | server-a 本机回环（同一用户态，排除网络抖动） | hysteria | `v2.12.3` |
+| 客户端 B | server-a 本机回环 | mihomo | `v1.19.32`（linux/amd64） |
+| 客户端 C | server-a 本机回环 | sing-box | `1.14.7`（linux/amd64） |
+| 客户端 D | client-b `192.0.2.20`（用户点名要的真机） | mihomo | `v1.19.32`（linux/arm64） |
+| 客户端 E | client-b | sing-box | `1.14.7`（linux/arm64） |
+| 客户端 F | client-b（同上） | **xray** | `26.3.27`（d2758a0，go1.26.1 linux/arm64） |
 
-测试节点（都是生产机 RN 上真实存在的）：
+测试节点（都是生产机 server-a 上真实存在的）：
 
 | 节点 | 端口 | obfs | ECH | 证书 | 用途 |
 |---|---|---|---|---|---|
-| `hnode2113` | 17528 | salamander | **开**（public_name=`bing.com`） | 公共 CA（`node-a.example.com`） | ECH 组 |
+| `hnode2113` | 17528 | salamander | **开**（public_name=`bing.com`） | 公共 CA（`example.com`） | ECH 组 |
 | `rnhy2-1` | **59860-59875**（跳跃） | salamander | **开**（public_name=`www.microsoft.com`） | 公共 CA | 导出+跳跃验证 |
 | `rnhy2no` | 59880-59895（跳跃） | 无 | **关** | 公共 CA | 对照组 |
 
 ## 2. 服务端到底会不会"只认 ECH 客户端"？不会
 
-RN 本机回环（排除网络因素），服务端 `hnode2113`（ECH 开）：
+server-a 本机回环（排除网络因素），服务端 `hnode2113`（ECH 开）：
 
 | 客户端配置 | 结果 | 证据 |
 |---|---|---|
@@ -50,7 +50,7 @@ RN 本机回环（排除网络因素），服务端 `hnode2113`（ECH 开）：
 差分测试是这里的关键手法：**"错的 ECH 配置必须失败"** 才能证明客户端真的把 ECH 带上了；
 只看"对的配置能连"分不清"用了 ECH"和"忽略 ECH 照样连"。
 
-## 3. 用 `server node export` 导出的配置，真客户端能连（RN 回环）
+## 3. 用 `server node export` 导出的配置，真客户端能连（server-a 回环）
 
 节点 `rnhy2-1`（ECH 开 + 端口跳跃 59860-59875）导出的片段，包装成完整配置后直接跑：
 
@@ -69,31 +69,31 @@ RN 本机回环（排除网络因素），服务端 `hnode2113`（ECH 开）：
    而 hysteria 的 `tls.ech` 反过来**只接受 base64 字符串**（给 map 会 `expected type 'string'`，给文件路径则静默不生效）。
    两家的格式要求相反，导出层必须分开处理——这就是 `formats.sing-box.ech.value` 与 `formats.hysteria.ech.value` 不同的原因。
 
-## 4. CC 真机验证（用户点名要的那台）
+## 4. client-b 真机验证（用户点名要的那台）
 
-CC 是家用宽带（中国移动 IPv4 `223.64.183.1`、IPv6 2409:...）后的 armbian 盒子，到 RN 的 RTT ≈ 215 ms。
+client-b 是家用宽带（中国移动 IPv4 `198.51.100.20`、IPv6 2001:db8::10）后的 armbian 盒子，到 server-a 的 RTT ≈ 215 ms。
 
 **先量了这条链路的 UDP 往返质量**（这点很重要，否则会把网络问题误判成客户端问题）：
 
 ```
-# CC → RN:41000 简单 UDP echo，发 10 个等回包
+# client-b → server-a:41000 简单 UDP echo，发 10 个等回包
 ok= 1 /10        # 只有 1 个往返成功
 ```
 
-- **去程**没问题：`tcpdump` 在 RN 上按大小统计，CC 发的 100/500/900/1100/1200/1400 字节 UDP 全部到齐（各 20/20）；
+- **去程**没问题：`tcpdump` 在 server-a 上按大小统计，client-b 发的 100/500/900/1100/1200/1400 字节 UDP 全部到齐（各 20/20）；
 - **回程/往返**极不稳定（≈10%），所以任何 QUIC 握手都可能超时 —— 与客户端配置无关。
 
-在这个前提下用**导出的配置片段**在 CC 上跑：
+在这个前提下用**导出的配置片段**在 client-b 上跑：
 
 | 场景 | 结果（含重试） | 说明 |
 |---|---|---|
 | mihomo v1.19.32（arm64）+ 导出片段，节点 `rnhy2-1`（ECH 开 + 跳跃） | ✅ **第 1 次就 204** | 证明导出片段在真机可用 |
 | mihomo + 导出片段，节点 `rnhy2no`（ECH 关 + 跳跃 59880-59895） | ✅ 第 5 次 204（前 4 次 502 `context deadline exceeded`） | 只放行了首端口 59880，跳跃到未放行端口就失败；这是**防火墙/云安全组**问题，不是配置问题 |
-| sing-box 1.14.7（arm64）+ 导出片段，两个节点 | ❌ 6/6 `http=000`，日志只有 `context deadline exceeded` | 受上面 ≈10% 往返成功率影响；同一份配置在 RN 回环 204、`check` 通过 |
+| sing-box 1.14.7（arm64）+ 导出片段，两个节点 | ❌ 6/6 `http=000`，日志只有 `context deadline exceeded` | 受上面 ≈10% 往返成功率影响；同一份配置在 server-a 回环 204、`check` 通过 |
 | xray 26.3.27（协议名 `hysteria`） | ✅ 第 3 次 204（前两次 `timeout: no recent network activity`，链路往返 ≈10% 的已知抖动，见本节开头） | 详见 `docs/XRAY-HY2-EXPORT.md`；**旧的"unknown config id: hysteria2"是因为协议名写错** |
 
-> CC 上的 q=000 不能当作"配置错"的证据：同一份 sing-box 配置在 RN 回环 204。
-> 结论以"RN 回环（确定性）+ CC 上 mihomo 真连成功 + 链路往返质量实测"三条一起看。
+> client-b 上的 q=000 不能当作"配置错"的证据：同一份 sing-box 配置在 server-a 回环 204。
+> 结论以"server-a 回环（确定性）+ client-b 上 mihomo 真连成功 + 链路往返质量实测"三条一起看。
 
 ## 5. ECH 闸门的最终语义（导出的实现口径）
 

@@ -4193,7 +4193,7 @@ def singbox_json():
 
 # ------------------------------------------------------------------ xray 客户端配置
 #
-# ★ 下面每个字段名都是 **CC 上真 xray 26.3.27 实测**出来的，不是照抄文档
+# ★ 下面每个字段名都是 **client-b 上真 xray 26.3.27 实测**出来的，不是照抄文档
 #   （早前把 xray 判成"不支持 HY2"，就是把协议名写成了 hysteria2 得出的假结论）。
 #   docs/XRAY-HY2-EXPORT.md 里有逐条证据（谁生效、谁被静默丢弃、谁会让实例起不来）：
 #
@@ -4415,7 +4415,7 @@ if want("xray"):
                 "field": "tlsSettings.echConfigList", "value": ech_b64 or None},
         "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
-        "min_version": "xray ≥26.3.27（CC 真机实测通过；finalmask/hysteria 传输是 26.x 才有）",
+        "min_version": "xray ≥26.3.27（client-b 真机实测通过；finalmask/hysteria 传输是 26.x 才有）",
         "contract": {
             "protocol": "hysteria",
             "settings": ["version", "address", "port"],
@@ -5377,7 +5377,7 @@ _kctl_cmd_client_lan_set() {
     esac
   done
   [[ -n "$listen" ]] || {
-    _json_fail INVALID_ARGUMENT "缺少 --listen <addr:port>（例: kctl.sh client lan --listen 192.0.2.178:26542 --proto both --allow-lan）" "null" 2
+    _json_fail INVALID_ARGUMENT "缺少 --listen <addr:port>（例: kctl.sh client lan --listen 192.0.2.20:26542 --proto both --allow-lan）" "null" 2
     return 2
   }
   proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
@@ -5691,7 +5691,7 @@ _kctl_require_installed() {
 }
 
 # 找面板脚本（**唯一**路径规则）: kctl.sh 与面板不一定在同一个目录。
-#   CC 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
+#   client-b 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
 #   (/root/catmi/hy2_client/)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
 #   **所有写命令**在客户端机器上直接 MISSING_DEPENDENCY（client.lan.open 就是这么假成功的）。
 #   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
@@ -5699,7 +5699,7 @@ _kctl_require_installed() {
 #   所以先静态确认机器入口存在，绝不把老面板拉起来。
 #
 #   候选表只有这一份（`_hy2_panel_candidates`）：找面板与"找不到时怎么报"共用它，
-#   否则报错与真实查找会飘。RN 2026-12-08 现场报的就是
+#   否则报错与真实查找会飘。server-a 2026-12-08 现场报的就是
 #   "找过 /root/catmi/hy2/、/root/catmi/hy2/、INSTALL_DIR"：
 #     * 同一目录被两条规则各命中一次 —— kctl.sh 自己就在 /root/catmi/hy2/，
 #       "自己旁边"与"服务端安装目录"其实是同一个目录；
@@ -6608,7 +6608,7 @@ _kctl_server() {
 # 为什么在 kctl 里实现，而不是转交面板：
 #   面板的「4.系统与内核 → 1.内核安装/升级」(hy2-panel-b.sh:update_hysteria()) 只有
 #   `bash <(curl get.hy2.sh)` + 无脑重启，**不备份、不校验、不回退** —— 新内核把节点
-#   弄挂了只能手工救。2026-12-07 在 RN 上手工做过一次 2.12.3→2.14.0（45s、单节点
+#   弄挂了只能手工救。2026-12-07 在 server-a 上手工做过一次 2.12.3→2.14.0（45s、单节点
 #   断流 ~2.5s、靠一份手写回滚脚本兜底），这套流程就是那次经验的固化。
 #   面板那条交互菜单**保留不动**（human 入口；它不会自动升级，也不会假装能回退）。
 #
@@ -6689,7 +6689,7 @@ _kctl_upgrade_add_error() {  # $1=一行错误 → 进 errors.json（多种失�
 }
 
 # ---- 受影响单元清单：hysteria-server.service(default) + hysteria-server@<name>.service ----
-#   `--all` 才能看到 inactive/dead 的实例（RN 上 rnhy2no 就是停着的）：
+#   `--all` 才能看到 inactive/dead 的实例（server-a 上 rnhy2no 就是停着的）：
 #   停着的**不重启**，但状态要记录 —— 回退后要能核对它仍然是停着的（升级不改用户意图）。
 _kctl_upgrade_units_list() {
   local u
@@ -7191,13 +7191,13 @@ try:
     restart_units = json.loads(sys.argv[4])
 except Exception:
     restart_units = []
-# 单节点断流按 2026-12-07 RN 实测（2.12.3→2.14.0）取 2.5s 上界：
+# 单节点断流按 2026-12-07 server-a 实测（2.12.3→2.14.0）取 2.5s 上界：
 # 判据是 is-active 稳定 1.5s + 端口在听，实测重启 + 握手在 1.2~2.5s 之间。
 per = 2500
 json.dump({"active_units": active, "units": total,
            "per_unit_ms": per, "sequential_ms": per * active,
            "mode": "serial", "restart_units": restart_units,
-           "note": ("逐个单元串行重启：单节点断流上界≈%dms（2026-12-07 RN 实测：restart+is-active 稳 1.5s "
+           "note": ("逐个单元串行重启：单节点断流上界≈%dms（2026-12-07 server-a 实测：restart+is-active 稳 1.5s "
                     "合计 1.8~2.2s，UDP 端口空窗 0.1~0.3s），全部单元累计≈%.1fs；"
                     "只重启**升级前是 active** 的 %d 个单元（停着的实例保持停着，不启动）")
                    % (per, per * active / 1000.0, active)},

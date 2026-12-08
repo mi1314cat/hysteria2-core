@@ -105,7 +105,7 @@ bash kctl.sh server node restart --name n1 --json
 # ⭐ 成功判据**不是 systemctl 的返回码**：start/restart 之后轮询 is-active（0.5s×10s），
 #    还要"稳得住"（ActiveState=active 且 SubState=running 且 MainPID≠0 持续 1.5s）才算成功。
 #    为什么：端口被占时 hysteria 起来立刻 FATAL 退出，`systemctl enable --now` 之后第一次采样
-#    读到的仍是 active —— 只看一次 is-active 会把"起来就死"报成成功（2026-12-05 RN 实测）。
+#    读到的仍是 active —— 只看一次 is-active 会把"起来就死"报成成功（2026-12-05 server-a 实测）。
 #    失败照样给内核 FATAL 原文（journalctl -u <unit> -n 20）+ final_state，code=START_FAILED/RESTART_FAILED。
 # 返回: data{ok,code,action,name,unit,file,changed,previous_state,final_state,enabled,kernel_error,log_tail[]}
 #   final_state=active/inactive/failed；enabled 用来区分「已停止」(enabled) 与「未启用」(disabled)
@@ -152,7 +152,7 @@ bash kctl.sh server shunt rule add --name n1 --match domain|keyword|ip|regexp \
 #   写 acl.rules 的 `auth.id == "<用户名>"`；老 inline 节点会自动把老规则迁进 rules 的 legacy 块
 #   （内核只允许 acl.file/inline/rules/rulesFile 四选一）。内核 <2.14.0 → UNSUPPORTED/exit 3：
 #   实测 2.12.3 会把 acl.rules **静默忽略**（配置照常启动，但一条规则都不生效），所以硬闸拒绝写。
-#   **RN 现役内核已升到 2.14.0**（2026-12-07，备份 /usr/local/bin/hysteria-2.12.3.bak）→ RN 上这条路
+#   **server-a 现役内核已升到 2.14.0**（2026-12-07，备份 /usr/local/bin/hysteria-2.12.3.bak）→ server-a 上这条路
 #   已真能生效；旧节点/新机器仍按 `hysteria version` 判，<2.14.0 照样拒绝写。
 #   面板入口：1 服务端 → 5 分流管理 → 7 按用户分流出站
 bash kctl.sh server shunt rule add --name n1 --match user --value alice --outbound socks01 --json
@@ -206,7 +206,7 @@ bash kctl.sh server upgrade --from-file /root/hysteria-linux-amd64 --sha256 <hex
 `server / auth / tls.sni / tls.insecure`，**漏了 obfs、ECH 和端口跳跃区间**。后果是决定性的：
 服务端开了 salamander 时客户端根本解不出包，真机表现就是
 `FATAL failed to initialize client {"error": "connect error: timeout: no recent network activity"}`
-（同一台机器、同一份节点，只把生成的配置换成带 obfs 的就 `connected to server` —— RN 真机实测）。
+（同一台机器、同一份节点，只把生成的配置换成带 obfs 的就 `connected to server` —— server-a 真机实测）。
 
 现在中继配置从**目标节点自己的 yaml** 抄全三样：
 `obfs{type,salamander.password}`、`ech.keyPath` → pem 里的 `ECH CONFIGS`（写成客户端 `tls.ech`）、

@@ -2745,7 +2745,7 @@ validate_client_cfg() {
     return $(( errs > 0 ? 1 : 0 ))
 }
 # =====================================================================
-# 客户端模块 (本机作 HY2 客户端, 适合 CC)
+# 客户端模块 (本机作 HY2 客户端, 适合 client-b)
 # 目录: /root/catmi/hy2_client/{nodes,current.yaml}; 内核: /usr/local/bin/hysteria
 # systemd: hysteria-client.service (由本脚本生成, 使用 current.yaml)
 # =====================================================================
@@ -3227,7 +3227,7 @@ client_ports_edit() {
     hp="${hp:-${cur_hp:-${lanip:-127.0.0.1}:26541}}"
     # 规范化: 只输入端口时补 LAN IP (默认, 其他设备可直接连); 端口必须 1-65535 数字
     _norm_listen() {   # $1 = 输入, $2 = 默认 host
-        local v="$1" h="${2:-192.0.2.1}" p
+        local v="$1" h="${2:-127.0.0.1}" p
         [[ "$v" == *:* ]] || v="${h}:${v}"          # 只有端口 -> 补 host
         h="${v%%:*}"; p="${v##*:}"
         [[ "$p" =~ ^[0-9]+$ && $p -ge 1 && $p -le 65535 ]] || { echo "INVALID:$v"; return 1; }
@@ -3268,7 +3268,7 @@ client_ports_edit() {
 # =====================================================================
 # 客户端「局域网监听」(socks5 / http 的 listen) —— 唯一实现
 #
-#   为什么有这一段：CC 上 HY2 客户端原来只听 127.0.0.1（socks5 26542 / http 26543），
+#   为什么有这一段：client-b 上 HY2 客户端原来只听 127.0.0.1（socks5 26542 / http 26543），
 #   局域网里的手机/电视连不上。PCC 的「开放到局域网」按钮因此只能"给出命令"
 #   （操作日志里 client.lan.open 返回 ok，界面却是黄色告警）——那是**假成功**。
 #   这里把"改 listen"收敛成一份实现：
@@ -3290,7 +3290,7 @@ CLIENT_UNIT="${CLIENT_UNIT:-hysteria-client.service}"
 CLIENT_LAN_BAK_DIR="${CLIENT_LAN_BAK_DIR:-/tmp/hy2-client-lan-bak}"
 CLIENT_LAN_VERIFY_URL="${CLIENT_LAN_VERIFY_URL:-https://api.ipify.org}"
 # 监听地址出现的等待上限（秒）。**为什么要等**：hysteria 客户端的 socks5/http 监听
-# 是**握手成功之后**才 bind 的（真机实测 CC: 17:02:05 重启 → 17:02:30 才出现
+# 是**握手成功之后**才 bind 的（真机实测 client-b: 17:02:05 重启 → 17:02:30 才出现
 # "SOCKS5 server listening"，中间 25s 都在连服务端）。只看 is-active 会立刻"成功"，
 # 然后 ss 里什么都没有 —— 那正是"PCC 说改了、ss 还是老地址"的另一半真相。
 CLIENT_LAN_SS_WAIT_SECS="${CLIENT_LAN_SS_WAIT_SECS:-30}"
@@ -3396,13 +3396,13 @@ client_lan_parse() {  # $1=listen 值
     local v="${1:-}" host port scope
     CLIENT_LAN_HOST=""; CLIENT_LAN_PORT=""; CLIENT_LAN_SCOPE=""; CLIENT_LAN_ERR=""
     if [[ -z "$v" ]]; then
-        CLIENT_LAN_ERR="缺少监听地址（形如 192.0.2.178:26542 或 127.0.0.1:26542）"; return 1
+        CLIENT_LAN_ERR="缺少监听地址（形如 192.0.2.20:26542 或 127.0.0.1:26542）"; return 1
     fi
     if [[ "$v" == \[* ]]; then
         CLIENT_LAN_ERR="只接受 IPv4 字面量（IPv6 监听请用面板手工改 current.yaml）: '$v'"; return 1
     fi
     if [[ "$v" != *:* ]]; then
-        CLIENT_LAN_ERR="监听地址必须带端口: '$v'（例: 192.0.2.178:26542）"; return 1
+        CLIENT_LAN_ERR="监听地址必须带端口: '$v'（例: 192.0.2.20:26542）"; return 1
     fi
     if [[ "$v" == *:*:* ]]; then
         CLIENT_LAN_ERR="监听地址格式非法（IPv4 只能有一个冒号）: '$v'"; return 1
@@ -6172,7 +6172,7 @@ else:
 #     名字里一旦出现 - . @ : 空格 / + 或中文, 内核直接
 #       FATAL failed to load server config
 #       {"error":"invalid config: acl.inline: invalid syntax at line N: TAG(domain:...)"}
-#     服务起不来。这正是 2026-12-05 RN 事件 (tag=pcc-ccs-s5) 的根因。
+#     服务起不来。这正是 2026-12-05 server-a 事件 (tag=pcc-ccs-s5) 的根因。
 #   所以出站名只接受 [A-Za-z0-9_], 长度 1-32 (32 是面板自限, 内核无长度限制)。
 #   direct / reject / default 是内核内建名 (extras/outbounds/acl.go: outboundsToMap):
 #   direct/reject 可以在规则里引用, 但都不允许作为新出站名(会覆盖内建语义)。
@@ -6231,7 +6231,7 @@ shunt_tag_prefix_of_rule() {
 #   写法: acl.rules 下的表达式 `match: auth.id == "alice"`；legacy 语法(2.14 之前)的地址
 #   类型里**没有** user: 这一类匹配器 (只有 IP/CIDR/域名/后缀/geoip/geosite/all)。
 #
-#   2026-12-06 真机实测 (RN, 两用户 + 两出站, 同一节点同一目标 http://127.0.0.1:39002):
+#   2026-12-06 真机实测 (server-a, 两用户 + 两出站, 同一节点同一目标 http://127.0.0.1:39002):
 #     hysteria 2.14.0: alice → socks5 出站(假 socks5 收到 CONNECT), bob → direct → 出口确实不同
 #     hysteria 2.12.3(生产机现役):
 #       ① 写 acl.rules + auth.id → **静默忽略**: 配置照常启动("server up and running"), 但
@@ -7259,7 +7259,7 @@ shunt_clear_core() {
 
 # =====================================================================
 # apply 状态机: 静态校验 → 内核预检 → 重启 → 轮询确认 → 失败回滚 → 回滚校验
-#   旧实现的缺陷 (2026-12-05 RN 事故): `systemctl restart` 返回 0 就报 restarted:true,
+#   旧实现的缺陷 (2026-12-05 server-a 事故): `systemctl restart` 返回 0 就报 restarted:true,
 #   但进程可能**立刻** FATAL 退出 → 调用方得到"成功", 真机上节点其实已经挂了。
 #   新判据: restart 之后必须轮询 `systemctl is-active`, 看到 active 才算成功;
 #           否则用**本次写前备份**回滚, 回滚后同样必须再看到 active 才算回滚成功。
@@ -7685,7 +7685,7 @@ node_unit() {  # $1=节点名 → 单元名 (default → hysteria-server.service
 _node_ctl_now_ms() { date +%s%N 2>/dev/null | cut -c1-13 || echo $(( $(date +%s) * 1000 )); }
 
 # 「真的 active」= ActiveState=active 且 SubState=running 且 MainPID≠0, 并且**稳得住**。
-#   ★ 真机实测 (2026-12-05 RN): 端口被占时 hysteria 进程起来立刻 FATAL 退出
+#   ★ 真机实测 (2026-12-05 server-a): 端口被占时 hysteria 进程起来立刻 FATAL 退出
 #     ("listen udp :59860: bind: address already in use"), 但 `systemctl enable --now`
 #     返回后第一次采样读到的仍是 active —— 只看一次 is-active 会把"起来就死"当成成功。
 #     所以看到 active 后还要连续观察到 NODE_CTL_SETTLE_SECS 仍是 running 才算成功。
@@ -9029,7 +9029,7 @@ hy2_machine_client_lan_set() {
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
         esac
     done
-    [[ -n "$listen" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --listen <addr:port>（例: 192.0.2.178:26542）" 2; return 2; }
+    [[ -n "$listen" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --listen <addr:port>（例: 192.0.2.20:26542）" 2; return 2; }
     _hy2_machine_require_root || return $?
     client_lan_apply_core "$listen" "$proto" "$allow_lan" "$verify" "$http_listen"
     local rc=$?

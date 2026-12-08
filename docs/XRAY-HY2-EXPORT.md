@@ -3,9 +3,9 @@
 > 上一轮的错误结论：把 xray 判成"不支持 HY2"，依据是 `run -test` 报 `unknown config id: hysteria2`。
 > **那个结论是把协议名写成了 `hysteria2` 得出的假结论。** Xray 侧协议名就是
 > `protocol: "hysteria"`（`version: 2` 即 HY2），传输是 `streamSettings.method/network = "hysteria"`。
-> 改名之后 **CC 真机 xray 26.3.27 一次连通、拿到 204**。
+> 改名之后 **client-b 真机 xray 26.3.27 一次连通、拿到 204**。
 >
-> 本文的每一条都是 CC（`192.0.2.178`，aarch64）上**真 xray 客户端 → RN 生产 HY2 节点**跑出来的，
+> 本文的每一条都是 client-b（`192.0.2.20`，aarch64）上**真 xray 客户端 → server-a 生产 HY2 节点**跑出来的，
 > 不是照抄文档；文档与旧注释在这一块有多处对不上（下面用 ❌ 标出）。
 > 证据目录：`/tmp/xray-hy2/`（每次运行的 `run.log` / `test.log` 都在其中）。
 
@@ -13,8 +13,8 @@
 
 | 角色 | 机器 | 组件 | 版本 |
 |---|---|---|---|
-| 服务端 | RN `198.51.100.10` | hysteria（`--config /etc/hysteria/rnhy2-1.yaml`，pid 3422112） | v2.12.3 |
-| 客户端 | CC `192.0.2.178`（armbian aarch64） | **xray**（`/opt/xray-browser-dialer/bin/xray`，只读调用） | `26.3.27` d2758a0 (go1.26.1) |
+| 服务端 | server-a `198.51.100.10` | hysteria（`--config /etc/hysteria/rnhy2-1.yaml`，pid 3422112） | v2.12.3 |
+| 客户端 | client-b `192.0.2.20`（armbian aarch64） | **xray**（`/opt/xray-browser-dialer/bin/xray`，只读调用） | `26.3.27` d2758a0 (go1.26.1) |
 | 回显 | `http://cp.cloudflare.com/generate_204` / `https://www.cloudflare.com/cdn-cgi/trace` | — | — |
 
 节点 `rnhy2-1` 的真实形态（决定了导出必须带哪些字段）：
@@ -22,7 +22,7 @@
 | 项 | 值 |
 |---|---|
 | listen | `:59860-59875`（**端口跳跃**，nft 把 59861-59875 redirect 到 59860） |
-| tls | Let's Encrypt 证书，SAN = `node-a.example.com` |
+| tls | Let's Encrypt 证书，SAN = `example.com` |
 | auth | `password`（`auth.type: password`） |
 | **obfs** | `salamander`（**开了混淆就必须客户端也跟着开**） |
 | **ech** | `keyPath: /etc/hysteria/ech-rnhy2-1.pem`（public_name = `www.microsoft.com`） |
@@ -44,7 +44,7 @@
       "method": "hysteria",
       "security": "tls",
       "tlsSettings": {
-        "serverName": "node-a.example.com",
+        "serverName": "example.com",
         "alpn": ["h3"],
         "echConfigList": "AET+…",
         "pinnedPeerCertSha256": "<叶子证书 DER 的 sha256 hex，仅自签/未知签发者时下发>"
@@ -90,10 +90,10 @@
 **版本要求**：`xray ≥ 26.3.27`（本文实测版本）。`finalmask` / `hysteria` 传输 / `pinnedPeerCertSha256`
 都是 26.x 的东西；更老的版本连 `hysteria` 协议都没有。
 
-## 3. CC 真机实测输出（本轮最重要的证据）
+## 3. client-b 真机实测输出（本轮最重要的证据）
 
 配置 = `kctl server node export --name rnhy2-1 --format xray --reveal` 的输出，
-**只把两个本地入站端口改成 18460/18461**（1080/8080 被 CC 上常驻的 xray-client 占用，
+**只把两个本地入站端口改成 18460/18461**（1080/8080 被 client-b 上常驻的 xray-client 占用，
 不能抢它的端口），其余字段一字未改。
 
 ```
@@ -119,14 +119,14 @@ panic_count=0
 cleanup: killed exact pid 3064950 (alive=no)
 ```
 
-* **204 + 出口 IP `198.51.100.10`（US）**：CC 本机直连出口是 `107.172.232.54`，
-  出口 IP 变成 RN 的地址 ⇒ 流量确实从 RN 出去。
+* **204 + 出口 IP `198.51.100.10`（US）**：client-b 本机直连出口是 `198.51.100.20`，
+  出口 IP 变成 server-a 的地址 ⇒ 流量确实从 server-a 出去。
 * 三次连测都是 204（QUIC 连接建立后同一条连接复用）。
-* `panic_count=0`，清理按**精确 PID**（没有 `pkill`、没碰 CC 上既有的 `xray-client.service`）。
+* `panic_count=0`，清理按**精确 PID**（没有 `pkill`、没碰 client-b 上既有的 `xray-client.service`）。
 
 ### 3.1 关于开头那两个 `000`
 
-CC → RN 的**首次** QUIC 握手经常 10s 超时（`timeout: no recent network activity`），重试即通；
+client-b → server-a 的**首次** QUIC 握手经常 10s 超时（`timeout: no recent network activity`），重试即通；
 这条与配置无关，已用对照实验确认：
 
 | 变体 | 首请求 | 后续 |
@@ -137,7 +137,7 @@ CC → RN 的**首次** QUIC 握手经常 10s 超时（`timeout: no recent netwo
 | `Z2`（kctl 导出 + 跳跃） | 第 3 次通 | 6/6 连测 5 次成功 |
 | `Z3`（同配置**去掉**跳跃） | 第 1 次 000 | 同样 5 次成功 |
 
-⇒ 跳跃开/关都出现"首握超时、重试即通"，所以判为 CC 家宽侧 UDP 首包/回程的环境抖动，
+⇒ 跳跃开/关都出现"首握超时、重试即通"，所以判为 client-b 家宽侧 UDP 首包/回程的环境抖动，
 **不是导出字段的问题**。生产上表现为"第一次连慢一下"，不影响可用性。
 
 ## 4. 否定实验（证明字段真的被读，而不是被静默丢弃）
@@ -186,7 +186,7 @@ ECH 仍然**不是访问控制**：不带 ECH 的 xray 客户端（变体 `A_ful
 ## 7. 复现步骤（只读，不上服务）
 
 ```bash
-# 1) 在 CC 上准备一份临时目录（不写系统任何地方）
+# 1) 在 client-b 上准备一份临时目录（不写系统任何地方）
 mkdir -p /tmp/xray-test && cd /tmp/xray-test
 
 # 2) 把 kctl 导出的配置落盘（把本地入站端口改成不冲突的）
