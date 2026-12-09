@@ -2,6 +2,10 @@
 
 Hysteria 2 服务端多节点面板 + 客户端面板 + 快速安装脚本。
 
+> 文档索引：**[`docs/PROJECT.md`](docs/PROJECT.md)**（定位 / 目录 / 安装更新 / 版本分支 / 能测什么）·
+> **[`docs/PCC-INTEGRATION.md`](docs/PCC-INTEGRATION.md)**（kctl 命令面与 JSON 契约 / 退出码 / PCC 侧现状 / vendor 分发）·
+> **[`docs/MAINTAINER.md`](docs/MAINTAINER.md)**（改代码 / 发版同步 vendor / RN 验证 / 已知坑）
+
 ## 两个面板版本（先看这个）
 
 | 文件 | 状态 | 说明 |
