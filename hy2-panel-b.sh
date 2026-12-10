@@ -1547,14 +1547,43 @@ CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"
 }
 
 # 创建快捷方式 (必须指向本脚本 hy2-panel-b.sh —— 旧版 hy2-panel.sh 已停止迭代)
+#
+# 2026-12-10 (P1)：面板**每次启动**都无条件重写 /usr/local/bin/catmihy2 —— 这是
+# 用户没要的副作用（真机验证报告 B-4 缺陷 2：开工前机器上只有 catmiup，跑一次面板
+# 就凭空多出 catmihy2）。现在的约定：
+#   * **只在不存在时创建**（幂等）：已存在就一个字节都不动，不刷 mtime；
+#   * **失败不阻断面板启动**：没有 root 写权限 / /usr/local/bin 只读 / mktemp 失败
+#     → 只 warn 一行，函数始终返回 0，面板照常进菜单。
+#: 快捷方式落点（只为自测可注入；生产不设 = /usr/local/bin/catmihy2）
+CATMIHY2_PATH="${CATMIHY2_PATH:-/usr/local/bin/catmihy2}"
+
 create_shortcut() {
-    cat > /usr/local/bin/catmihy2 << 'EOF'
+    local target="$CATMIHY2_PATH" tmp
+    if [[ -e "$target" ]]; then
+        return 0                      # 幂等：已有就别再碰它
+    fi
+    tmp=$(mktemp "${target}.XXXXXX" 2>/dev/null) || {
+        print_warning "跳过快捷方式创建：/usr/local/bin 不可写（不影响面板使用）"
+        return 0
+    }
+    if ! cat > "$tmp" << 'EOF'
 #!/bin/bash
 # 透传参数: catmihy2 server|client 直接进对应菜单 (无参数=主菜单)
 bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh) "$@"
 EOF
-    chmod +x /usr/local/bin/catmihy2
+    then
+        rm -f "$tmp" 2>/dev/null
+        print_warning "跳过快捷方式创建：写入临时文件失败（不影响面板使用）"
+        return 0
+    fi
+    # 先 chmod 再原子改名：中途失败不会留下半个可执行文件或覆盖掉别人的东西
+    if ! chmod +x "$tmp" 2>/dev/null || ! mv -f "$tmp" "$target" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null
+        print_warning "跳过快捷方式创建：落盘 $target 失败（不影响面板使用）"
+        return 0
+    fi
     print_info "快捷方式 'catmihy2' 已创建，可使用 'catmihy2' 命令运行脚本"
+    return 0
 }
 
 # 安装 Hysteria 2
@@ -8360,13 +8389,86 @@ modify_config() {
 
 
 # ============== 总状态页 (Server/Client/版本/特性一览 + 真实出站探测) ==============
+# =====================================================================
+# 服务端状态聚合 (2026-12-10, P0-2)
+# ---------------------------------------------------------------------
+# 真机是**多实例**: 每个节点一个 `hysteria-server@<node>.service`，只有 default
+# 节点才用裸单元 `hysteria-server.service`。旧状态行只查裸单元 →
+# 两个 @ 实例都 active 也恒显「● 未运行」（误报，用户以为全挂了）。
+#
+# 现在的口径（真机实测，见 handoff/verify-2026-12-10/PANEL-AND-GATE.md B-4）:
+#   任一实例 active          → 运行中 (n/m 实例)
+#   实例全部 inactive/failed → 未运行
+#   查询失败 / 读不到状态     → 判不了（显式写出来，不猜）
+# 查询用真实的 systemctl：
+#   `systemctl list-units 'hysteria-server*.service' --all` 拿单元清单（含裸单元），
+#   再对每个单元 `systemctl is-active`。
+# =====================================================================
+HY2_SRV_UNIT_GLOB="hysteria-server*.service"
+HY2_SERVER_STATE="unknown"    # active | inactive | unknown
+HY2_SERVER_TOTAL=0
+HY2_SERVER_ACTIVE=0
+
+hy2_server_units() {  # stdout: 一行一个服务端单元名（裸单元 + 全部 @ 实例，去重）
+    local raw rc
+    raw=$(systemctl list-units "$HY2_SRV_UNIT_GLOB" --type=service --all \
+              --no-legend --no-pager 2>/dev/null)
+    rc=$?
+    (( rc != 0 )) && return "$rc"
+    printf '%s\n' "$raw" | awk '
+        { for (i = 1; i <= NF; i++)
+              if ($i ~ /^hysteria-server(@[^.]+)?\.service$/) { print $i; break } }' \
+        | sort -u
+    return 0
+}
+
+hy2_server_state_text() {  # stdout = 彩色状态文本；副作用见 HY2_SERVER_*
+    local units total=0 active=0 unknown=0 u st
+    HY2_SERVER_STATE="unknown"; HY2_SERVER_TOTAL=0; HY2_SERVER_ACTIVE=0
+    if ! command -v systemctl >/dev/null 2>&1; then
+        printf '%s' "${YELLOW}● 判不了${PLAIN}"
+        return 0
+    fi
+    if ! units=$(hy2_server_units); then
+        printf '%s' "${YELLOW}● 判不了${PLAIN}"
+        return 0
+    fi
+    while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        total=$((total + 1))
+        st=$(systemctl is-active "$u" 2>/dev/null | head -n 1)
+        case "$st" in
+            active) active=$((active + 1)) ;;
+            inactive|failed) ;;                 # 明确"没在跑"
+            *) unknown=$((unknown + 1)) ;;      # 空 / unknown → 判不了
+        esac
+    done <<< "$units"
+    HY2_SERVER_TOTAL=$total
+    HY2_SERVER_ACTIVE=$active
+    if (( active > 0 )); then
+        HY2_SERVER_STATE="active"
+        printf '%s' "${GREEN}● 运行中${PLAIN} (${active}/${total} 实例)"
+    elif (( unknown > 0 )); then
+        HY2_SERVER_STATE="unknown"
+        printf '%s' "${YELLOW}● 判不了${PLAIN} (${unknown}/${total} 实例状态读不到)"
+    elif (( total == 0 )); then
+        HY2_SERVER_STATE="inactive"
+        printf '%s' "${RED}● 未运行${PLAIN} (没有 hysteria-server 单元)"
+    else
+        HY2_SERVER_STATE="inactive"
+        printf '%s' "${RED}● 未运行${PLAIN} (0/${total} 实例)"
+    fi
+    return 0
+}
+
 show_status_overview() {
     clear
     local hyv
     hyv=$(/usr/local/bin/hysteria version 2>/dev/null | grep -wm1 Version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
     [[ -z "$hyv" ]] && hyv="未安装"
-    local sst="● 停止" cct="● 未启动"
-    systemctl is-active --quiet hysteria-server.service 2>/dev/null && sst="${GREEN}● 运行中${PLAIN}" || sst="${RED}● 停止${PLAIN}"
+    local sst cct="● 未启动"
+    # 多实例聚合（旧代码查裸单元 hysteria-server.service，多节点机恒显"停止"）
+    sst=$(hy2_server_state_text)
     systemctl is-active --quiet hysteria-client.service 2>/dev/null && cct="${GREEN}● 运行中${PLAIN}" || cct="${RED}● 未启动${PLAIN}"
     # 服务端节点特性
     scan_nodes quiet 2>/dev/null
@@ -8476,9 +8578,9 @@ server_logs() {
 
 # 主菜单
 show_menu() {
-    # 获取服务状态
-    hysteria_server_status=$(systemctl is-active hysteria-server.service 2>/dev/null)
-    hysteria_server_status_text=$(if [[ "$hysteria_server_status" == "active" ]]; then echo -e "${GREEN}● 运行中${PLAIN}"; else echo -e "${RED}● 未运行${PLAIN}"; fi)
+    # 获取服务状态（多实例聚合：任一 @ 实例 active 就是运行中，见 hy2_server_state_text）
+    hysteria_server_status_text=$(hy2_server_state_text)
+    hysteria_server_status="$HY2_SERVER_STATE"
     local cct="● 未运行"
     systemctl is-active --quiet hysteria-client.service 2>/dev/null && cct="${GREEN}● 运行中${PLAIN}"
 
