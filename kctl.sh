@@ -262,9 +262,13 @@ PY
 # ------------------------------------------------------------------ capabilities
 _kctl_cmd_capabilities() {
   local reason="HY2 由 SSH 手工管理，PCC 仅只读"
-  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" <<'PY'
+  # 用量数据开关（server.stats）按**真实依赖**门控: 缺二进制/缺节点 yaml/缺 python3/缺 systemctl → false + reason
+  local _STATS_SUPPORTED="false" _STATS_SUPPORT_REASON=""
+  _kctl_stats_support
+  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" "$_STATS_SUPPORTED" "$_STATS_SUPPORT_REASON" <<'PY'
 import json, sys
 schema = int(sys.argv[1]); reason = sys.argv[2]
+stats_supported = sys.argv[3] == "true"; stats_reason = sys.argv[4]
 ro = {"supported": False, "reason": reason, "isolated": False}
 iso = "HY2 没有来源/订阅概念：节点就是 /etc/hysteria/<name>.yaml，不按来源隔离（isolated 恒为 false）"
 cmds = {
@@ -475,6 +479,34 @@ cmds = {
                 "退出码: 0 OK|NOOP / 2 参数 / 3 不支持(架构/无 systemd) / 4 版本不存在 / "
                 "5 冲突(降级被拒/预检拒/校验失败/并发升级) / 6 非 root / 7 缺依赖(含取不到上游) / "
                 "8 超时 / 1 ROLLED_BACK|ROLLBACK_FAILED。**绝不自动升级**: 只有显式调用才会动二进制。",
+    },
+    # ---- 写: 用量数据开关（hysteria2 的 trafficStats; 默认关闭）----
+    "server.stats": {
+        "supported": stats_supported, "since": 15, "isolated": False, "isolation": iso,
+        "options": ["enable", "disable", "status"],
+        "root_required": True, "restarts_service": True, "idempotent": True, "rollback": True,
+        "readonly": False, "network": False,
+        "defaults": {"enable": "关闭（默认）", "primary_port": "19002",
+                     "extra_port_base": "19020（第 2 个节点起, 19020-19099 内顺延）",
+                     "granularity": "aggregate", "format": "hy2-traffic",
+                     "secret": "32 hex, 写 $INSTALL_DIR/.traffic-stats.secret (0600)"},
+        "endpoint_format": "http://127.0.0.1:<port>（GET /traffic 与 /online 都要 Authorization: <secret_file 内容>）",
+        "note": ("默认关闭的用量数据开关: 给每个服务端节点 yaml 幂等加 "
+                 "`trafficStats: {listen: 127.0.0.1:<port>, secret: <32 hex>}`, 然后 daemon-reload + "
+                 "重启**所有**改前 active 的 hysteria-server@<node> 实例并逐个确认 active（模板实例, 不只一个）; "
+                 "任一实例起不来 → 回滚全部改动（yaml 用写前备份逐字节复原）并复核。"
+                 "**只加/只删 trafficStats 这一个键**, listen/tls/auth/masquerade/quic/acl… 一个字都不动; "
+                 "未 enable 时节点 yaml **逐字节不变**（回执给每节点 sha256 前后值）。"
+                 "secret 只写 0600 文件并只回文件路径, 绝不回显明文。"
+                 "端口只绑 127.0.0.1（契约红线）; 主节点用契约端口 19002, 其余节点从 19020 起顺延 —— "
+                 "hysteria 是每节点一个进程（app/cmd/server.go: fillTrafficLogger → go runTrafficStatsServer）, "
+                 "绑定失败走 logger.Fatal → 进程退出, 多节点共用同一端口会让后启动的节点起不来。"
+                 "★ 内核限制（如实标注, 不允许包装成 per-node）: auth.type=password 时 client id 恒为 user, "
+                 "/traffic 只有一个聚合计数桶 → granularity=aggregate, 没有 per-user / per-node 粒度。"
+                 "status 只读（非 root 可跑）: enabled=false 时给 reason 与每个节点的实况 + sha256; "
+                 "enable/disable 幂等; 失败终态 ROLLED_BACK / ROLLBACK_FAILED(exit 1), "
+                 "内核预检拒绝 → PREFLIGHT_FAILED(exit 5, 生产未动)。"
+                 "非 root → exit 6; 没节点 → exit 4; 端口找不到 → CONFLICT/exit 5。"),
     },
     # ---- 写: 节点启停 (systemd 单元; 状态机在面板 node_ctl_core, 唯一实现) ----
     "server.node.start": {
@@ -3551,7 +3583,7 @@ def ck_versions():
         "server.relay.mapping.remove", "server.relay.server.show", "server.relay.server.set",
         "server.auth.users.list", "server.shunt.show", "server.shunt.outbound.add",
         "server.shunt.rule.add", "server.shunt.rule.delete", "server.shunt.apply",
-        "server.shunt.clear", "server.doctor",
+        "server.shunt.clear", "server.doctor", "server.stats",
     )
     if not os.path.isfile(inst_kctl) and not (os.path.isdir(install) and os.access(install, os.R_OK)):
         return check("kctl.version", "unknown", "面板 / kctl 版本匹配",
@@ -6533,6 +6565,14 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart|export}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart|export)" "null" 2 ;;
       esac ;;
+    stats)  # 用量数据开关（hysteria2 的 trafficStats）: status 只读 / enable / disable
+      local sop="${1:-status}"; [[ $# -gt 0 ]] && shift || true
+      case "$sop" in
+        status|"") _kctl_cmd_server_stats_status "$@" ;;
+        enable)    _kctl_stats_enable "$@" ;;
+        disable)   _kctl_stats_disable "$@" ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server stats $sop（status 只读 / enable / disable）" "null" 2 ;;
+      esac ;;
     config)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
@@ -6592,8 +6632,8 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
       esac ;;
-    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {doctor|nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
-    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (doctor|nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {doctor|nodes|certs|firewall|ports free|node|config|stats|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (doctor|nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|stats[ status|enable|disable]|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
   esac
 }
 
@@ -7971,6 +8011,1672 @@ PY
   return 0
 }
 
+# ================================================================== server stats (trafficStats 开关)
+# R3-B2（契约 R3-CONTRACT §2.1 / §2.3）: 面板要读 hysteria2 的用量数据, 内核唯一出口是自带的
+#   trafficStats HTTP 端点:  `GET http://127.0.0.1:19002/traffic -H "Authorization: <secret>"`
+#   → {"user":{"tx":…,"rx":…}}；`/online` → {"user":1}。没配 trafficStats 的节点**根本没有**这个端点,
+#   所以这里给一个**默认关闭**的开关, 未 enable 时内核行为逐字节不变。
+#
+# 三条硬约束（违反任何一条都是真机事故）:
+#   1. **默认关闭**: 未 enable → 节点 yaml 一个字节都不改; status 纯只读（连临时文件都不进 etc 目录）。
+#   2. **只碰 trafficStats 这一个键**: 加的是紧跟一行标记注释的小块, 删的就是这一块;
+#      listen/tls/auth/masquerade/quic/acl… 一个字都不动 → 前后 sha256 可核对。
+#   3. **只绑 127.0.0.1**: 契约红线（这些端点没有强鉴权, 绝不能 0.0.0.0）。
+#
+# ★ 为什么是"每个节点一个端口", 而不是所有节点都写 19002:
+#   hy2 的节点是**每节点一个 systemd 实例**（hysteria-server@<node>）, trafficStats 监听在进程内
+#   （内核源码 app/cmd/server.go: fillTrafficLogger → go runTrafficStatsServer）,
+#   绑定失败走的是 logger.Fatal → **进程直接退出**: 同一台机第二个节点就起不来了。
+#   所以: 主节点（优先当前在跑的那个, 没有再取第一个）拿契约指定的 19002, 其余节点从 19020 起顺延;
+#   `endpoint` 给主节点, `endpoints[]` 给全部 —— 粒度仍然是 aggregate（见下）。
+#
+# ★ 内核限制（契约要求必须写进说明, 不许包装成 per-node）:
+#   auth.type=password 时客户端 id 恒为 "user", /traffic 只有**一个聚合计数桶**,
+#   没有 per-user、也没有 per-node 粒度（/online 同理只有 {"user":1}）。
+#
+# 回执形状（三条 B 线的共同契约）:
+#   data{enabled, endpoint, granularity:"aggregate", format:"hy2-traffic",
+#        secret_file, config_ref, reason}  + 本线的证据字段（nodes[]/units[]/verify[]/changes[]…）
+
+# ---- 小工具 --------------------------------------------------------
+_kctl_stats_secret_file() { printf '%s/.traffic-stats.secret' "$(_kctl_install_dir)"; }
+
+_kctl_stats_one_line() {  # $1=文本 → 单行化（结果行用 \x1f 分隔, 值里不能出现分隔符/换行）
+  printf '%s' "${1:-}" | tr '\n\r\t\037' '    '
+}
+
+_kctl_stats_read_secret() {  # $1=文件 → stdout 32 位 hex; 不存在/不合法 → 空 + rc=1
+  local s=""
+  [[ -f "$1" ]] || return 1
+  s="$(tr -d ' \t\r\n' <"$1" 2>/dev/null || true)"
+  [[ "$s" =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s' "$s"
+}
+
+_kctl_stats_new_secret() {
+  if command -v openssl >/dev/null 2>&1; then openssl rand -hex 16; return 0; fi
+  if command -v od >/dev/null 2>&1; then od -An -tx1 -N16 /dev/urandom | tr -d ' \n'; return 0; fi
+  python3 -c 'import secrets; print(secrets.token_hex(16))'
+}
+
+_kctl_stats_write_secret_file() {  # $1=路径 $2=secret（原子写, 0600 root）
+  local f="$1" s="$2" tmp
+  [[ -n "$s" ]] || return 1
+  mkdir -p -- "${f%/*}" 2>/dev/null || true
+  tmp="$(mktemp "${f%/*}/.traffic-stats.secret.XXXXXX" 2>/dev/null)" || return 1
+  if ! ( umask 077; printf '%s' "$s" >"$tmp" ); then rm -f -- "$tmp"; return 1; fi
+  chmod 600 -- "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+  chown root:root -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
+  return 0
+}
+
+_kctl_stats_file_mode() {  # $1=文件 → 八进制权限（读不到 → 空）
+  [[ -e "$1" ]] || return 1
+  stat -c '%a' -- "$1" 2>/dev/null || stat -f '%Lp' -- "$1" 2>/dev/null || true
+}
+
+_kctl_stats_unit_of() {  # $1=节点名 → systemd 单元（default 用裸单元, 其余用模板实例）
+  if [[ "$1" == "default" ]]; then printf 'hysteria-server.service'
+  else printf 'hysteria-server@%s.service' "$1"; fi
+}
+
+_kctl_stats_unit_state() {  # $1=单元 → active|inactive|failed|unknown
+  command -v systemctl >/dev/null 2>&1 || { printf 'unknown'; return 0; }
+  timeout 5 systemctl is-active "$1" 2>/dev/null | head -n1 | tr -d ' \r' || true
+}
+
+_kctl_stats_tcp_listening() {  # $1=端口 → 0 在听 / 1 没在听 / 2 判不了
+  local p="$1" out
+  [[ -n "$p" ]] || return 2
+  command -v ss >/dev/null 2>&1 || return 2
+  out="$(ss -lnt 2>/dev/null || true)"
+  [[ -n "$out" ]] || return 2
+  printf '%s\n' "$out" | awk '{print $4}' | grep -Eq "[:.]${p}\$" && return 0
+  return 1
+}
+
+_kctl_stats_listening_tri() {  # $1=端口 → true|false|unknown
+  _kctl_stats_tcp_listening "$1"
+  case $? in
+    0) printf 'true' ;;
+    1) printf 'false' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
+_kctl_stats_wait_active() {  # $1=单元 [$2=最多等几秒, 默认 20] → 0 active 稳定 1.5s
+  local u="$1" secs="${2:-20}" waited=0 stable=0 limit
+  limit=$(( secs * 10 ))
+  while (( waited < limit )); do
+    if [[ "$(_kctl_stats_unit_state "$u")" == "active" ]]; then
+      stable=$(( stable + 1 ))
+      (( stable >= 15 )) && return 0
+    else
+      stable=0
+    fi
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  return 1
+}
+
+_kctl_stats_jget() {  # $1=json $2=key → 值（bool 打印 True/False）
+  python3 - "$1" "$2" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except Exception:
+    raise SystemExit(0)
+v = doc.get(sys.argv[2]) if isinstance(doc, dict) else None
+if isinstance(v, bool):
+    sys.stdout.write("True" if v else "False")
+elif isinstance(v, (dict, list)):
+    sys.stdout.write(json.dumps(v, ensure_ascii=False))
+elif v is not None:
+    sys.stdout.write(str(v))
+PY
+}
+
+_kctl_stats_kv() {  # $1=结果行文件 $2=key $3=type(b|n|s|null) $4=value
+  printf 'K\x1f%s\x1f%s\x1f%s\n' "$2" "$3" "$(_kctl_stats_one_line "${4:-}")" >>"$1"
+}
+
+_kctl_stats_row() {  # $1=结果行文件; 其余=列（第一列是 kind）
+  local buf="$1"; shift
+  local out="" col first=1
+  for col in "$@"; do
+    if (( first )); then out="$(_kctl_stats_one_line "$col")"; first=0
+    else out="$out"$'\x1f'"$(_kctl_stats_one_line "$col")"; fi
+  done
+  printf '%s\n' "$out" >>"$buf"
+}
+
+_kctl_stats_fail() {  # $1=code $2=msg $3=data $4=rc  （顺手清临时目录）
+  [[ -n "${_STATS_TMP:-}" ]] && rm -rf -- "$_STATS_TMP" 2>/dev/null
+  _json_fail "$1" "$2" "${3:-null}" "${4:-1}"
+}
+
+# ---- python helper（每次命令生成一份临时文件; 里面没有任何密钥, secret 只走 stdin）----
+_kctl_stats_make_helper() {  # $1=落点 → 0 ok
+  local out="$1"
+  cat >"$out" <<'PYEOF'
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+MARKER_RE = re.compile(r"^#\s*pcc-traffic-stats:")
+LEAD_RE = re.compile(r"lead_nl=(\d)")
+TS_ANY = re.compile(r"^trafficStats:")
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
+MARKER_FMT = ('# pcc-traffic-stats: managed by kctl (lead_nl=%d); do not edit; '
+              'remove via "kctl server stats disable"\n')
+
+
+def jprint(doc):
+    sys.stdout.write(json.dumps(doc, ensure_ascii=False) + "\n")
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+    except Exception:
+        return ""
+    return h.hexdigest()
+
+
+def indent_of(line):
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def block_end(lines, idx):
+    end = idx + 1
+    j = idx + 1
+    while j < len(lines):
+        s = lines[j]
+        if s.strip() == "":
+            j += 1
+            continue
+        if indent_of(s) > 0:
+            end = j + 1
+            j += 1
+            continue
+        break
+    return end
+
+
+def parse_ts(lines):
+    out = {"listen": "", "secret": "", "listen_set": False, "secret_set": False,
+           "parse_ok": True, "block_idx": None, "marker_idx": None, "near": False}
+    for i, ln in enumerate(lines):
+        if TS_ANY.match(ln):
+            out["block_idx"] = i
+            break
+    for i, ln in enumerate(lines):
+        if MARKER_RE.match(ln):
+            out["marker_idx"] = i
+            break
+    bi = out["block_idx"]
+    if bi is None:
+        return out
+    mi = out["marker_idx"]
+    out["near"] = bool(mi is not None and mi < bi and bi - mi <= 3)
+    rest = lines[bi].split(":", 1)[1].strip() if ":" in lines[bi] else ""
+    rest = rest.split(" #", 1)[0].strip()
+    if rest.startswith("{"):
+        body = rest.strip()
+        if body.startswith("{"):
+            body = body[1:]
+        if body.rstrip().endswith("}"):
+            body = body.rstrip()[:-1]
+        for part in body.split(","):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            k = k.strip().strip("\"'")
+            v = v.strip().strip("\"'")
+            if k == "listen":
+                out["listen"], out["listen_set"] = v, bool(v)
+            elif k == "secret":
+                out["secret"], out["secret_set"] = v, bool(v)
+        return out
+    if rest and not rest.startswith("#"):
+        out["parse_ok"] = False
+        return out
+    end = block_end(lines, bi)
+    for ln in lines[bi + 1:end]:
+        m = re.match(r"^[ \t]+([A-Za-z0-9_.-]+):[ \t]*(.*)$", ln)
+        if not m:
+            continue
+        k = m.group(1)
+        v = m.group(2).split(" #", 1)[0].strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        if k == "listen":
+            out["listen"], out["listen_set"] = v, bool(v)
+        elif k == "secret":
+            out["secret"], out["secret_set"] = v, bool(v)
+    return out
+
+
+def is_loopback(listen):
+    if not listen:
+        return False
+    addr = listen.rsplit(":", 1)[0].strip().strip("[]")
+    return addr in ("127.0.0.1", "::1", "localhost")
+
+
+def port_of(listen):
+    if not listen:
+        return ""
+    p = listen.rsplit(":", 1)[-1].strip()
+    return p if re.match(r"^\d{1,5}$", p) else ""
+
+
+def yaml_ok_after(original, new):
+    try:
+        import yaml
+    except Exception:
+        return True
+    try:
+        yaml.safe_load(original)
+    except Exception:
+        return True          # 原本就解析不了: 不拿它当闸门（不替用户背锅）
+    try:
+        yaml.safe_load(new)
+        return True
+    except Exception:
+        return False
+
+
+def write_atomic(path, text):
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    st = os.stat(path)
+    fd, tmp = tempfile.mkstemp(prefix=".pcc-stats-", suffix=".yaml", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, st.st_mode & 0o7777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def node_name(path):
+    base = os.path.basename(path)
+    if base == "config.yaml":
+        return "default"
+    return base[:-5] if base.endswith(".yaml") else base
+
+
+# ---------------------------------------------------------------- facts（只读）
+def cmd_facts(secret_file, files):
+    try:
+        file_secret = read_text(secret_file).strip()
+    except Exception:
+        file_secret = ""
+    for path in files:
+        name = node_name(path)
+        try:
+            text = read_text(path)
+        except Exception:
+            print("\x1f".join([name, path, "0", "", "0", "0", "0", "0", "0", "", "", "", "0"]))
+            continue
+        lines = text.splitlines(keepends=True)
+        ts = parse_ts(lines)
+        present = 1 if ts["block_idx"] is not None else 0
+        marker = 1 if (present and ts["near"]) else 0
+        ours = 0
+        if present:
+            if marker:
+                ours = 1
+            elif (ts["secret_set"] and file_secret
+                  and ts["secret"] == file_secret and is_loopback(ts["listen"])):
+                ours = 1
+        lead = 0
+        if ts["marker_idx"] is not None:
+            m = LEAD_RE.search(lines[ts["marker_idx"]])
+            if m:
+                lead = int(m.group(1))
+        fp = hashlib.sha256(ts["secret"].encode()).hexdigest()[:8] if ts["secret_set"] else ""
+        row = [name, path, str(present), ts["listen"] or "",
+               "1" if is_loopback(ts["listen"]) else "0",
+               "1" if ts["secret_set"] else "0", str(ours), str(marker), str(lead),
+               sha256_file(path), fp, port_of(ts["listen"]),
+               "1" if ts["parse_ok"] else "0"]
+        print("\x1f".join(row))
+    return 0
+
+
+# ---------------------------------------------------------------- add（只加一个键）
+def cmd_add(path, listen, secret):
+    if not HEX32.match(secret or ""):
+        jprint({"ok": False, "err": "secret 不是 32 位十六进制"})
+        return 1
+    if not is_loopback(listen):
+        jprint({"ok": False, "err": "listen 必须是回环地址（契约红线）: %r" % listen})
+        return 1
+    try:
+        text = read_text(path)
+    except Exception as e:
+        jprint({"ok": False, "err": "读取失败: %s" % e})
+        return 1
+    lines = text.splitlines(keepends=True)
+    ts = parse_ts(lines)
+    if ts["block_idx"] is not None:
+        has_secret = bool(ts["secret"])
+        jprint({"ok": True, "changed": False, "reason": "already_present",
+                "listen": ts["listen"], "secret_set": has_secret,
+                "sha256": sha256_file(path)})
+        return 0
+
+    lead = 0 if (text == "" or text.endswith("\n")) else 1
+    marker = MARKER_FMT % lead
+    block = ["trafficStats:\n", "  listen: %s\n" % listen, "  secret: %s\n" % secret]
+    orphan = ts["marker_idx"]
+    if orphan is not None:
+        m = LEAD_RE.search(lines[orphan])
+        if m:
+            lead = int(m.group(1))
+        old = lines[orphan].rstrip("\n")
+        old = LEAD_RE.sub("lead_nl=%d" % lead, old)
+        marker = old + "\n"
+        new_text = "".join(lines[:orphan] + [marker] + block + lines[orphan + 1:])
+        how = "replaced_orphan_marker"
+    else:
+        new_text = text + ("\n" if lead else "") + marker + "".join(block)
+        how = "appended"
+    if not yaml_ok_after(text, new_text):
+        jprint({"ok": False, "err": "写入后 YAML 无法解析, 已放弃（原文件未改）"})
+        return 1
+    try:
+        write_atomic(path, new_text)
+    except Exception as e:
+        jprint({"ok": False, "err": "写入失败: %s" % e})
+        return 1
+    jprint({"ok": True, "changed": True, "reason": how, "lead_nl": lead,
+            "listen": listen, "sha256": sha256_file(path)})
+    return 0
+
+
+# ---------------------------------------------------------------- remove（只删这一个键）
+def cmd_remove(path, secret_file):
+    try:
+        text = read_text(path)
+    except Exception as e:
+        jprint({"ok": False, "err": "读取失败: %s" % e})
+        return 1
+    try:
+        file_secret = read_text(secret_file).strip()
+    except Exception:
+        file_secret = ""
+    lines = text.splitlines(keepends=True)
+    ts = parse_ts(lines)
+    if ts["block_idx"] is None:
+        if ts["marker_idx"] is not None:
+            new_text = "".join(lines[:ts["marker_idx"]] + lines[ts["marker_idx"] + 1:])
+            try:
+                write_atomic(path, new_text)
+            except Exception as e:
+                jprint({"ok": False, "err": "写入失败: %s" % e})
+                return 1
+            jprint({"ok": True, "changed": True, "reason": "removed_orphan_marker",
+                    "removed": 1, "sha256": sha256_file(path)})
+            return 0
+        jprint({"ok": True, "changed": False, "reason": "absent", "sha256": sha256_file(path)})
+        return 0
+
+    ours = ts["near"] or (ts["secret_set"] and file_secret
+                          and ts["secret"] == file_secret and is_loopback(ts["listen"]))
+    if not ours:
+        jprint({"ok": True, "changed": False, "reason": "foreign_block",
+                "listen": ts["listen"], "sha256": sha256_file(path)})
+        return 0
+
+    end = block_end(lines, ts["block_idx"])
+    start = ts["block_idx"]
+    lead = 0
+    if ts["near"]:
+        start = ts["marker_idx"]
+        m = LEAD_RE.search(lines[ts["marker_idx"]])
+        if m:
+            lead = int(m.group(1))
+    new_text = "".join(lines[:start] + lines[end:])
+    if lead == 1 and new_text.endswith("\n"):
+        new_text = new_text[:-1]
+    if not yaml_ok_after(text, new_text):
+        jprint({"ok": False, "err": "删除后 YAML 无法解析, 已放弃（原文件未改）"})
+        return 1
+    try:
+        write_atomic(path, new_text)
+    except Exception as e:
+        jprint({"ok": False, "err": "写入失败: %s" % e})
+        return 1
+    jprint({"ok": True, "changed": True, "reason": "removed", "removed": end - start,
+            "lead_nl": lead, "sha256": sha256_file(path)})
+    return 0
+
+
+# ------------------------------------------------ secret-from-blocks（只用来回收既有 secret）
+def cmd_secret_from_blocks(secret_file, files):
+    try:
+        cur = read_text(secret_file).strip()
+        if HEX32.match(cur):
+            jprint({"ok": True, "wrote": False, "reason": "already_present"})
+            return 0
+    except Exception:
+        pass
+    secrets = set()
+    for path in files:
+        try:
+            ts = parse_ts(read_text(path).splitlines(keepends=True))
+        except Exception:
+            continue
+        if ts["block_idx"] is not None and ts["secret_set"]:
+            secrets.add(ts["secret"])
+    if len(secrets) != 1:
+        jprint({"ok": True, "wrote": False,
+                "reason": "no_existing_secret" if not secrets else "conflict"})
+        return 0
+    secret = secrets.pop()
+    if not HEX32.match(secret):
+        jprint({"ok": True, "wrote": False, "reason": "existing_secret_not_hex"})
+        return 0
+    d = os.path.dirname(os.path.abspath(secret_file)) or "."
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".pcc-stats-secret-", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(secret)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, secret_file)
+    except Exception as e:
+        jprint({"ok": False, "err": "写 secret 文件失败: %s" % e})
+        return 1
+    jprint({"ok": True, "wrote": True, "reason": "recovered_from_yaml"})
+    return 0
+
+
+# ---------------------------------------------------------------- 端口挑选
+def tcp_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def udp_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def cmd_alloc_port(count, used_csv):
+    used = set()
+    for part in (used_csv or "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            used.add(int(part))
+    out = []
+    if count > 0 and 19002 not in used and tcp_free(19002):
+        out.append(19002)
+        used.add(19002)
+    p = 19020
+    while len(out) < count and p <= 19099:
+        if p not in used and tcp_free(p):
+            out.append(p)
+            used.add(p)
+        p += 1
+    print(",".join(str(x) for x in out))
+    return 0
+
+
+# ---------------------------------------------------------------- 预检候选（只改端口, 不碰生产文件）
+def cmd_candidate(src, dst):
+    text = read_text(src)
+    has_acme = bool(re.search(r"^acme:", text, flags=re.M))
+    m = re.search(r"^([ \t]*)listen:[ \t]*(.*)$", text, flags=re.M)
+    if not m:
+        jprint({"ok": False, "reason": "配置里没有 listen 行（占位配置, 无法预检）",
+                "has_acme": has_acme})
+        return 0
+    raw = m.group(2).split("#", 1)[0].strip()
+    quote = ""
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        quote, raw = raw[0], raw[1:-1]
+    portpart = raw.rsplit(":", 1)[-1]
+    rng = re.match(r"^(\d+)(?:-(\d+))?$", portpart)
+    if not rng:
+        jprint({"ok": False, "reason": "listen 端口形态无法解析: %r" % m.group(2)[:40],
+                "has_acme": has_acme})
+        return 0
+
+    def pick(span=0):
+        for _ in range(300):
+            p = 30000
+            import random
+            p = random.randint(30000, 60999 - span)
+            if tcp_free(p) and udp_free(p):
+                return p
+        raise SystemExit("找不到空闲端口")
+
+    start = int(rng.group(1))
+    end = int(rng.group(2) or rng.group(1))
+    span = end - start
+    newport = pick(span)
+    ports = str(newport) if span == 0 else "%d-%d" % (newport, newport + span)
+    newval = "%s:%s%s" % (quote, ports, quote)
+    text = text[:m.start(2)] + newval + text[m.end(2):]
+    lines = text.splitlines(keepends=True)
+    stats_listen = ""
+    ts = parse_ts(lines)
+    if ts["block_idx"] is not None:
+        sp = pick(0)
+        stats_listen = "127.0.0.1:%d" % sp
+        bi = ts["block_idx"]
+        rest = lines[bi].split(":", 1)[1].strip()
+        if rest.startswith("{"):
+            lines[bi] = re.sub(r"listen\s*:\s*[^,}]+",
+                               'listen: "%s"' % stats_listen, lines[bi], count=1)
+        else:
+            bend = block_end(lines, bi)
+            for j in range(bi + 1, bend):
+                if re.match(r"^[ \t]+listen:", lines[j]):
+                    pre = lines[j].split("listen:", 1)[0]
+                    tail = "\n" if lines[j].endswith("\n") else ""
+                    lines[j] = pre + "listen: " + stats_listen + tail
+                    break
+        text = "".join(lines)
+    d = os.path.dirname(os.path.abspath(dst)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".pcc-cand-", suffix=".yaml", dir=d)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+    jprint({"ok": True, "port": ports, "stats_listen": stats_listen,
+            "has_acme": has_acme, "sha256": sha256_file(dst)})
+    return 0
+
+
+# ---------------------------------------------------------------- 本机探测（不打印 secret）
+def http_get(url, secret, timeout=3):
+    req = urllib.request.Request(url, headers={"Authorization": secret})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.getcode(), r.read(8192).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception:
+        return None, ""
+
+
+def cmd_probe(base, secret):
+    code, body = http_get(base.rstrip("/") + "/traffic", secret)
+    parsed = None
+    try:
+        doc = json.loads(body) if body else None
+        if isinstance(doc, dict):
+            parsed = doc
+    except Exception:
+        parsed = None
+    ocode, obody = http_get(base.rstrip("/") + "/online", secret)
+    ok = code == 200 and parsed is not None
+    jprint({"ok": ok, "http_status": code, "body": body[:300],
+            "parsed": parsed, "online_status": ocode, "online_body": obody[:120]})
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        jprint({"ok": False, "err": "缺少 mode"})
+        return 2
+    mode = sys.argv[1]
+    if mode == "facts":
+        return cmd_facts(sys.argv[2], sys.argv[3:])
+    if mode == "add":
+        return cmd_add(sys.argv[2], sys.argv[3], sys.stdin.read().strip())
+    if mode == "remove":
+        return cmd_remove(sys.argv[2], sys.argv[3])
+    if mode == "secret-from-blocks":
+        return cmd_secret_from_blocks(sys.argv[2], sys.argv[3:])
+    if mode == "alloc-port":
+        return cmd_alloc_port(int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "")
+    if mode == "candidate":
+        return cmd_candidate(sys.argv[2], sys.argv[3])
+    if mode == "probe":
+        return cmd_probe(sys.argv[2], sys.stdin.read().strip())
+    jprint({"ok": False, "err": "未知 mode: %s" % mode})
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+  chmod 600 -- "$out" 2>/dev/null || true
+  [[ -s "$out" ]] || return 1
+  return 0
+}
+
+# ---- 节点表（active 优先 → 主节点拿 19002；再按文件名）----------------------
+_kctl_stats_order_files() {  # 设置 _ORD_FILES / _ORD_NAMES（调用方需先 local -a）
+  _ORD_FILES=(); _ORD_NAMES=()
+  local etc f n st pass
+  etc="$(_kctl_etc_dir)"
+  local -a all=()
+  for f in "$etc"/*.yaml; do
+    [[ -f "$f" ]] && all+=("$f")
+  done
+  for pass in 0 1; do
+    for f in ${all[@]+"${all[@]}"}; do
+      n="$(_kctl_stats_node_name "$f")"
+      st="$(_kctl_stats_unit_state "$(_kctl_stats_unit_of "$n")")"
+      if { [[ $pass -eq 0 && "$st" == "active" ]] || [[ $pass -eq 1 && "$st" != "active" ]]; }; then
+        _ORD_FILES+=("$f"); _ORD_NAMES+=("$n")
+      fi
+    done
+  done
+  (( ${#_ORD_FILES[@]} > 0 ))
+}
+
+_kctl_stats_node_name() {  # $1=yaml → 节点名（config.yaml = default）
+  local b
+  b="$(basename -- "$1" .yaml)"
+  [[ "$b" == "config" ]] && b="default"
+  printf '%s' "$b"
+}
+
+_kctl_stats_fill_facts() {  # $1=helper $2=secret_file ; 其余=files（顺序=优先级）
+  local helper="$1" secret_file="$2"; shift 2
+  local out="" a b c d e f g h i j k l m
+  out="$(python3 "$helper" facts "$secret_file" "$@" 2>/dev/null)" || return 1
+  while IFS=$'\x1f' read -r a b c d e f g h i j k l m; do
+    [[ -n "$a" ]] || continue
+    _S_NAME+=("$a"); _S_FILE+=("$b"); _S_PRESENT+=("$c"); _S_LISTEN+=("$d")
+    _S_LO+=("$e"); _S_SECRET+=("$f"); _S_OURS+=("$g"); _S_MARKER+=("$h")
+    _S_LEAD+=("$i"); _S_SHA+=("$j"); _S_FP+=("$k"); _S_PORT+=("$l")
+  done <<<"$out"
+  return 0
+}
+
+# ---- 备份 / 回滚 -----------------------------------------------------------
+_kctl_stats_restore_files() {  # $1=备份目录 ; 其余=要恢复的文件
+  local bdir="$1"; shift
+  local f rc=0
+  for f in "$@"; do
+    if [[ -f "$bdir/$(basename -- "$f")" ]]; then
+      cp -p -- "$bdir/$(basename -- "$f")" "$f" || rc=1
+    else
+      rc=1
+    fi
+  done
+  return $rc
+}
+
+_kctl_stats_unit_states_snapshot() {  # 填 _U_NAME/_U_UNIT/_U_STATE_BEFORE（调用方 local -a 三个数组）
+  local i u
+  for i in "${!_S_NAME[@]}"; do
+    u="$(_kctl_stats_unit_of "${_S_NAME[$i]}")"
+    _U_NAME+=("${_S_NAME[$i]}")
+    _U_UNIT+=("$u")
+    _U_STATE_BEFORE+=("$(_kctl_stats_unit_state "$u")")
+  done
+}
+
+_kctl_stats_restart_units() {  # 重启**所有**改前 active 的实例, 逐个确认 active 稳定 1.5s
+  local i u before
+  for i in "${!_U_NAME[@]}"; do
+    u="${_U_UNIT[$i]}"
+    before="${_U_STATE_BEFORE[$i]:-unknown}"
+    if [[ "$before" != "active" ]]; then
+      _U_STATE_AFTER[$i]="$before"
+      _U_RESTARTED[$i]="false"
+      _U_VERIFIED[$i]="true"      # 没在跑的不动它（不改用户意图）, 也不算失败
+      continue
+    fi
+    timeout 30 systemctl restart "$u" >/dev/null 2>&1 || true
+    _U_RESTARTED[$i]="true"
+    if _kctl_stats_wait_active "$u" 20; then
+      _U_STATE_AFTER[$i]="active"
+      _U_VERIFIED[$i]="true"
+    else
+      _U_STATE_AFTER[$i]="$(_kctl_stats_unit_state "$u")"
+      _U_VERIFIED[$i]="false"
+    fi
+  done
+}
+
+_kctl_stats_units_all_ok() {  # 0 = 每个改前 active 的实例都 active
+  local i
+  for i in "${!_U_NAME[@]}"; do
+    [[ "${_U_VERIFIED[$i]:-false}" == "true" ]] || return 1
+  done
+  return 0
+}
+
+_kctl_stats_unit_log_tail() {  # $1=unit → 最后 20 行（失败取证）
+  timeout 10 journalctl -u "$1" -n 20 --no-pager 2>/dev/null | tail -n 20 || true
+}
+
+# ---- 内核预检（候选副本: 只换端口, 用真内核解析一遍）------------------------
+_kctl_stats_preflight() {  # $1=helper $2=yaml $3=tmpdir $4=tag $5=名字
+  # 设置 _PF_RES_STATE(ok|warn|failed|skipped) _PF_RES_DETAIL _PF_RES_LOG
+  _PF_RES_STATE="skipped"; _PF_RES_DETAIL=""; _PF_RES_LOG=""
+  local helper="$1" src="$2" tmp="$3" tag="$4" name="$5"
+  local bin
+  bin="$(_kctl_bin_path)"
+  if [[ -z "$bin" ]]; then
+    _PF_RES_DETAIL="找不到 hysteria 二进制, 跳过内核预检（改完靠重启确认）"
+    return 0
+  fi
+  local cand="$tmp/cand-$tag.yaml" res=""
+  if ! python3 "$helper" candidate "$src" "$cand" >"$tmp/cand-$tag.json" 2>"$tmp/cand-$tag.err"; then
+    _PF_RES_DETAIL="预检候选生成失败: $(tail -n 1 "$tmp/cand-$tag.err" 2>/dev/null)"
+    return 0
+  fi
+  res="$(cat "$tmp/cand-$tag.json" 2>/dev/null || true)"
+  if [[ "$(_kctl_stats_jget "$res" ok)" != "True" ]]; then
+    _PF_RES_DETAIL="跳过内核预检: $(_kctl_stats_jget "$res" reason)"
+    return 0
+  fi
+  if [[ "$(_kctl_stats_jget "$res" has_acme)" == "True" ]]; then
+    _PF_RES_DETAIL="节点用 ACME 签证书: 预检会真去申请证书/占 80 端口, 跳过（靠重启确认）"
+    return 0
+  fi
+  local logf="$tmp/pf-$tag.log" pid waited=0 limit=100 verdict=""
+  : >"$logf" 2>/dev/null || true
+  "$bin" server --disable-update-check -c "$cand" >"$logf" 2>&1 &
+  pid=$!
+  while (( waited < limit )); do
+    if grep -aq "server up and running" "$logf" 2>/dev/null; then verdict="ok"; break; fi
+    if grep -aq "invalid config\|FATAL" "$logf" 2>/dev/null; then verdict="failed"; break; fi
+    if grep -aq "unknown flag\|flag provided but not defined" "$logf" 2>/dev/null; then
+      verdict="skip-flag"; break
+    fi
+    kill -0 "$pid" 2>/dev/null || { verdict="gone"; break; }
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  if [[ -n "$pid" ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  case "$verdict" in
+    ok)
+      if grep -aq "traffic stats server up and running" "$logf" 2>/dev/null; then
+        _PF_RES_STATE="ok"
+        _PF_RES_DETAIL="内核解析通过, 且真的起了 trafficStats 监听 $(_kctl_stats_jget "$res" stats_listen)"
+      else
+        _PF_RES_STATE="warn"
+        _PF_RES_DETAIL="内核解析通过（日志里没有 traffic stats 行, 该内核版本可能不认这个键; 生产仍会写入, 由重启后的 /traffic 探测判定）"
+      fi ;;
+    failed|gone)
+      if grep -aq "server up and running" "$logf" 2>/dev/null; then
+        _PF_RES_STATE="ok"; _PF_RES_DETAIL="内核解析通过"
+      else
+        _PF_RES_STATE="failed"
+        _PF_RES_LOG="$(tail -n 20 "$logf" 2>/dev/null)"
+        _PF_RES_DETAIL="内核拒绝候选配置（生产 yaml 将立即回滚, 不重启）"
+      fi ;;
+    skip-flag)
+      _PF_RES_DETAIL="内核版本不认 --disable-update-check, 跳过预检" ;;
+    *)
+      _PF_RES_DETAIL="预检超时（${limit}00ms 内没等到内核启动日志）, 跳过" ;;
+  esac
+  return 0
+}
+
+# ---- 结果行 → 单行 JSON ------------------------------------------------
+_kctl_stats_render() {  # $1=结果行文件
+  python3 - "$1" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+BOOL = {"present", "loopback", "secret_set", "ours", "restarted", "verified", "ok"}
+INT = {"http_status"}
+TRI = {"port_listening"}
+KIND_FIELDS = {
+    "node": ["name", "file", "present", "listen", "loopback", "secret_set", "ours",
+             "port_listening", "unit", "unit_state", "sha256", "port"],
+    "unit": ["name", "unit", "state_before", "state_after", "restarted", "verified",
+             "port", "port_listening"],
+    "preflight": ["name", "state", "detail"],
+    "verify": ["name", "url", "ok", "http_status", "body", "error", "online"],
+    "change": ["name", "action", "file", "sha256_before", "sha256_after"],
+    "endpoint": ["name", "url", "port"],
+    "warning": ["message"],
+    "error": ["message"],
+    "note": ["message"],
+}
+LIST_NAME = {"node": "nodes", "unit": "units", "preflight": "preflight",
+             "verify": "verify", "change": "changes", "endpoint": "endpoints",
+             "warning": "warnings", "error": "errors", "note": "notes"}
+
+
+def conv(field, raw):
+    raw = "" if raw is None else raw
+    if field in BOOL:
+        return raw == "true"
+    if field in TRI:
+        if raw in ("true", "false"):
+            return raw == "true"
+        return None
+    if field in INT:
+        try:
+            return int(raw)
+        except Exception:
+            return None
+    if raw == "" and field in ("http_status",):
+        return None
+    return raw
+
+
+data = {}
+lists = {}
+try:
+    fh = open(path, encoding="utf-8")
+except Exception:
+    print(json.dumps({}, ensure_ascii=False))
+    raise SystemExit(0)
+for line in fh:
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    parts = line.split("\x1f")
+    tag = parts[0]
+    if tag == "K" and len(parts) >= 3:
+        key, typ = parts[1], parts[2]
+        val = parts[3] if len(parts) > 3 else ""
+        if typ == "b":
+            data[key] = val == "true"
+        elif typ == "n":
+            try:
+                data[key] = int(val)
+            except Exception:
+                data[key] = None
+        elif typ == "null":
+            data[key] = None
+        elif typ == "j":
+            try:
+                data[key] = json.loads(val)
+            except Exception:
+                data[key] = val
+        else:
+            data[key] = val
+    elif tag in KIND_FIELDS:
+        fields = KIND_FIELDS[tag]
+        obj = {}
+        for i, name in enumerate(fields):
+            obj[name] = conv(name, parts[i + 1] if len(parts) > i + 1 else "")
+        lists.setdefault(LIST_NAME[tag], []).append(obj)
+for k, v in lists.items():
+    data[k] = v
+print(json.dumps(data, ensure_ascii=False))
+PY
+}
+
+# ---- 公共尾巴: 汇总 unit / verify / change 行 ---------------------------
+_kctl_stats_emit_units() {  # $1=buf
+  local buf="$1" i
+  [[ ${#_U_NAME[@]} -eq 0 ]] && return 0
+  for i in "${!_U_NAME[@]}"; do
+    _kctl_stats_row "$buf" unit "${_U_NAME[$i]}" "${_U_UNIT[$i]}" \
+      "${_U_STATE_BEFORE[$i]:-unknown}" "${_U_STATE_AFTER[$i]:-unknown}" \
+      "${_U_RESTARTED[$i]:-false}" "${_U_VERIFIED[$i]:-false}" \
+      "${_S_PORT[$i]:-}" "$(_kctl_stats_listening_tri "${_S_PORT[$i]:-}")"
+  done
+}
+
+_kctl_stats_emit_nodes() {  # $1=buf $2=secret_file
+  local buf="$1" secret_file="$2" i listen port
+  for i in "${!_S_NAME[@]}"; do
+    listen="${_S_LISTEN[$i]:-}"
+    port="${_S_PORT[$i]:-}"
+    _kctl_stats_row "$buf" node "${_S_NAME[$i]}" "${_S_FILE[$i]}" \
+      "$([[ "${_S_PRESENT[$i]}" == "1" ]] && printf true || printf false)" \
+      "$listen" \
+      "$([[ "${_S_LO[$i]}" == "1" ]] && printf true || printf false)" \
+      "$([[ "${_S_SECRET[$i]}" == "1" ]] && printf true || printf false)" \
+      "$([[ "${_S_OURS[$i]}" == "1" ]] && printf true || printf false)" \
+      "$(_kctl_stats_listening_tri "$port")" \
+      "$(_kctl_stats_unit_of "${_S_NAME[$i]}")" \
+      "$(_kctl_stats_unit_state "$(_kctl_stats_unit_of "${_S_NAME[$i]}")")" \
+      "${_S_SHA[$i]:-}" "$port"
+  done
+}
+
+# ---- 公共前置: 目录/临时区/helper/facts --------------------------------
+_kctl_stats_prelude() {  # 设置 _STATS_TMP/_STATS_HELPER/_STATS_BUF/_STATS_ETC/_STATS_INSTALL/_STATS_SECRET_FILE
+  _STATS_TMP=""; _STATS_HELPER=""; _STATS_BUF=""
+  _STATS_ETC="$(_kctl_etc_dir)"
+  _STATS_INSTALL="$(_kctl_install_dir)"
+  _STATS_SECRET_FILE="$_STATS_INSTALL/.traffic-stats.secret"
+  command -v python3 >/dev/null 2>&1 || return 7
+  _STATS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hy2-stats.XXXXXX" 2>/dev/null)" || return 1
+  _STATS_HELPER="$_STATS_TMP/helper.py"
+  _STATS_BUF="$_STATS_TMP/result.tsv"
+  : >"$_STATS_BUF" 2>/dev/null || true
+  _kctl_stats_make_helper "$_STATS_HELPER" || { rm -rf -- "$_STATS_TMP"; _STATS_TMP=""; return 1; }
+  return 0
+}
+
+# ---- status（只读）----------------------------------------------------
+_kctl_cmd_server_stats_status() {
+  local _STATS_TMP=""
+  [[ $# -eq 0 ]] || { _json_fail INVALID_ARGUMENT "status 不接受参数" "null" 2; return 2; }
+  _kctl_stats_prelude || {
+    if [[ $? -eq 7 ]]; then _json_fail MISSING_DEPENDENCY "缺少 python3（读节点 yaml 依赖它）" "null" 7; return 7; fi
+    _json_fail INTERNAL "无法准备临时工作区" "null" 1; return 1
+  }
+
+  local -a _ORD_FILES=() _ORD_NAMES=()
+  if ! _kctl_stats_order_files; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail NOT_FOUND "没有任何服务端节点 yaml（${_STATS_ETC}/*.yaml）" "null" 4; return 4
+  fi
+  local -a _S_NAME=() _S_FILE=() _S_PRESENT=() _S_LISTEN=() _S_LO=() _S_SECRET=() \
+            _S_OURS=() _S_MARKER=() _S_LEAD=() _S_SHA=() _S_FP=() _S_PORT=()
+  if ! _kctl_stats_fill_facts "$_STATS_HELPER" "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}"; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail INTERNAL "读取节点 yaml 失败" "null" 1; return 1
+  fi
+
+  local buf="$_STATS_BUF" i total=${#_S_NAME[@]} present=0 lo_bad=0 secret_missing=0
+  local primary=-1 p_port="" listen="" endpoint="" enabled=false reason="" cfg_ref="" cfg_files=""
+  for i in "${!_S_NAME[@]}"; do
+    if [[ "${_S_PRESENT[$i]}" == "1" ]]; then
+      present=$(( present + 1 ))
+      [[ "${_S_LO[$i]}" == "1" ]] || lo_bad=$(( lo_bad + 1 ))
+      [[ "${_S_SECRET[$i]}" == "1" ]] || secret_missing=$(( secret_missing + 1 ))
+    fi
+  done
+  # 主节点: 端口 19002 的持有者；否则第一个有 trafficStats 的节点；否则第一个节点
+  for i in "${!_S_NAME[@]}"; do
+    if [[ "${_S_PRESENT[$i]}" == "1" && "${_S_PORT[$i]}" == "19002" ]]; then primary=$i; break; fi
+  done
+  if (( primary < 0 )); then
+    for i in "${!_S_NAME[@]}"; do
+      [[ "${_S_PRESENT[$i]}" == "1" ]] && { primary=$i; break; }
+    done
+  fi
+  (( primary < 0 )) && primary=0
+  listen="${_S_LISTEN[$primary]:-}"
+  p_port="${_S_PORT[$primary]:-}"
+  cfg_ref="${_S_FILE[$primary]:-}"
+  for i in "${!_S_NAME[@]}"; do cfg_files+="${_S_FILE[$i]}"$'\n'; done
+  cfg_files="${cfg_files%$'\n'}"
+
+  local secret_file_val="null"
+  local secret_mode="" secret_len=0
+  local sk=""
+  if sk="$(_kctl_stats_read_secret "$_STATS_SECRET_FILE")"; then
+    secret_file_val="$_STATS_SECRET_FILE"
+    secret_len=${#sk}
+    secret_mode="$(_kctl_stats_file_mode "$_STATS_SECRET_FILE")"
+  fi
+
+  if (( total > 0 && present == total && lo_bad == 0 && secret_missing == 0 )); then
+    enabled=true
+    [[ -n "$listen" ]] && endpoint="http://${listen}"
+  else
+    if (( total == 0 )); then
+      reason="未启用（默认关闭）: 一个服务端节点 yaml 都没有"
+    elif (( present == 0 )); then
+      reason="未启用（默认关闭）: 节点 yaml 里没有 trafficStats 段（这是内核默认: 不配就没有 /traffic 端点）"
+    elif (( present < total )); then
+      local miss=""
+      for i in "${!_S_NAME[@]}"; do
+        [[ "${_S_PRESENT[$i]}" == "1" ]] || miss+="${_S_NAME[$i]} "
+      done
+      reason="只有 ${present}/${total} 个节点有 trafficStats（缺: ${miss% }）: 未完整启用"
+    elif (( lo_bad > 0 )); then
+      reason="有 trafficStats 但 listen 不是回环地址（契约红线只允许 127.0.0.1）: 不算启用"
+    else
+      reason="有 trafficStats 但没读到 secret: 不算启用（secret 只在节点 yaml 里, 面板需要的 secret_file 缺失）"
+    fi
+    if [[ -z "$secret_file_val" || "$secret_file_val" == "null" ]]; then
+      reason="$reason; secret_file 不存在（enable 会生成 0600 的 32 hex 文件）"
+    fi
+  fi
+
+  local limitation="auth.type=password 时 client id 恒为 user，只有聚合、没有 per-user/per-node 粒度"
+  local msg
+  if [[ "$enabled" == "true" ]]; then
+    msg="已启用: 主端点 ${endpoint}（granularity=aggregate, format=hy2-traffic）。粒度说明: ${limitation}"
+  else
+    msg="${reason}。默认关闭时节点 yaml 逐字节不变。粒度说明: ${limitation}"
+  fi
+
+  _kctl_stats_kv "$buf" enabled b "$enabled"
+  if [[ -n "$endpoint" ]]; then _kctl_stats_kv "$buf" endpoint s "$endpoint"
+  else _kctl_stats_kv "$buf" endpoint null ""; fi
+  _kctl_stats_kv "$buf" granularity s "aggregate"
+  _kctl_stats_kv "$buf" format s "hy2-traffic"
+  if [[ "$secret_file_val" != "null" ]]; then _kctl_stats_kv "$buf" secret_file s "$secret_file_val"
+  else _kctl_stats_kv "$buf" secret_file null ""; fi
+  _kctl_stats_kv "$buf" config_ref s "$cfg_ref"
+  _kctl_stats_kv "$buf" reason s "$reason"
+  _kctl_stats_kv "$buf" action s "status"
+  _kctl_stats_kv "$buf" changed b false
+  _kctl_stats_kv "$buf" node_count n "$total"
+  _kctl_stats_kv "$buf" node_with_traffic_stats n "$present"
+  _kctl_stats_kv "$buf" primary_node s "${_S_NAME[$primary]:-}"
+  _kctl_stats_kv "$buf" port s "$p_port"
+  _kctl_stats_kv "$buf" port_listening s "$(_kctl_stats_listening_tri "$p_port")"
+  _kctl_stats_kv "$buf" secret_file_present b "$([[ "$secret_file_val" != "null" ]] && printf true || printf false)"
+  _kctl_stats_kv "$buf" secret_file_mode s "$secret_mode"
+  _kctl_stats_kv "$buf" secret_length n "$secret_len"
+  _kctl_stats_kv "$buf" granularity_note s "$limitation"
+  _kctl_stats_kv "$buf" endpoint_hint s "GET /traffic 与 /online 都要带 Authorization: <secret_file 内容>"
+  _kctl_stats_kv "$buf" config_files j "$(python3 - "$cfg_files" <<'PY'
+import json, sys
+print(json.dumps([x for x in sys.argv[1].split("\n") if x], ensure_ascii=False))
+PY
+)"
+  _kctl_stats_kv "$buf" readonly b true
+  _kctl_stats_kv "$buf" root_required b false
+
+  if [[ "$enabled" == "true" ]] && [[ "$(_kctl_stats_listening_tri "$p_port")" != "true" ]]; then
+    _kctl_stats_row "$buf" warning "配置已在, 但本机 ${p_port:-?} 端口没有监听: 节点当前没在跑（没进程就没有 /traffic）; 启动节点后再读"
+  fi
+  if (( present > 0 )); then
+    local multi=""
+    for i in "${!_S_NAME[@]}"; do
+      [[ "${_S_PRESENT[$i]}" == "1" ]] && multi+="${_S_NAME[$i]}=${_S_LISTEN[$i]} "
+    done
+    if (( present > 1 )); then
+      _kctl_stats_row "$buf" warning "每个节点各自一个回环监听（hysteria 是每节点一个进程, 共用端口会让后启动的节点 FATAL 退出）: ${multi% }"
+    fi
+  fi
+  if [[ "${_S_OURS[$primary]:-0}" == "0" && "${_S_PRESENT[$primary]:-0}" == "1" ]]; then
+    _kctl_stats_row "$buf" warning "主节点的 trafficStats 不是 kctl 加的（无标记, secret 也对不上）: disable 不会删它"
+  fi
+  _kctl_stats_row "$buf" endpoint "${_S_NAME[$primary]:-}" "$endpoint" "$p_port"
+  for i in "${!_S_NAME[@]}"; do
+    [[ "${_S_PRESENT[$i]}" == "1" ]] || continue
+    local u="http://${_S_LISTEN[$i]}"
+    _kctl_stats_row "$buf" endpoint "${_S_NAME[$i]}" "$u" "${_S_PORT[$i]:-}"
+  done
+  _kctl_stats_emit_nodes "$buf" "$_STATS_SECRET_FILE"
+  local payload
+  payload="$(_kctl_stats_render "$buf" 2>/dev/null || printf '{}')"
+  rm -rf -- "$_STATS_TMP"
+  _kctl_emit "$payload" "$msg"
+  return 0
+}
+
+# ---- enable（默认关闭 → 打开）------------------------------------------
+_kctl_stats_enable() {
+  local _t0=$SECONDS
+  local _STATS_TMP=""
+  [[ $# -eq 0 ]] || { _json_fail INVALID_ARGUMENT "enable 不接受参数（端口与 secret 自动分配, 见 capabilities.server.stats）" "null" 2; return 2; }
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  if ! command -v systemctl >/dev/null 2>&1; then
+    _json_fail MISSING_DEPENDENCY "缺 systemctl: 无法 daemon-reload / 重启节点实例" "null" 7; return 7
+  fi
+  _kctl_stats_prelude
+  case $? in
+    0) : ;;
+    7) _json_fail MISSING_DEPENDENCY "缺少 python3（写节点 yaml 依赖它）" "null" 7; return 7 ;;
+    *) _json_fail INTERNAL "无法准备临时工作区" "null" 1; return 1 ;;
+  esac
+
+  local -a _ORD_FILES=() _ORD_NAMES=()
+  if ! _kctl_stats_order_files; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail NOT_FOUND "没有任何服务端节点 yaml（${_STATS_ETC}/*.yaml）" "null" 4; return 4
+  fi
+  local -a _S_NAME=() _S_FILE=() _S_PRESENT=() _S_LISTEN=() _S_LO=() _S_SECRET=() \
+            _S_OURS=() _S_MARKER=() _S_LEAD=() _S_SHA=() _S_FP=() _S_PORT=()
+  if ! _kctl_stats_fill_facts "$_STATS_HELPER" "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}"; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail INTERNAL "读取节点 yaml 失败" "null" 1; return 1
+  fi
+
+  local i k need_n
+  local -a _need=() _warn=()
+  for i in "${!_S_NAME[@]}"; do
+    [[ "${_S_PRESENT[$i]}" == "1" ]] || _need+=("$i")
+  done
+
+  # ---- secret: 已有文件 > 从既有 trafficStats 回收 > 新生成 32 hex ----
+  local secret="" secret_created=false
+  secret="$(_kctl_stats_read_secret "$_STATS_SECRET_FILE" || true)"
+  if [[ -z "$secret" ]]; then
+    python3 "$_STATS_HELPER" secret-from-blocks "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}" >/dev/null 2>&1 || true
+    secret="$(_kctl_stats_read_secret "$_STATS_SECRET_FILE" || true)"
+  fi
+  if [[ -z "$secret" ]]; then
+    secret="$(_kctl_stats_new_secret | tr -d ' \r\n')"
+    if ! [[ "$secret" =~ ^[0-9a-f]{32}$ ]]; then
+      rm -rf -- "$_STATS_TMP"
+      _json_fail INTERNAL "随机 secret 生成失败（openssl/od/python3 都不可用?）" "null" 1; return 1
+    fi
+    if ! _kctl_stats_write_secret_file "$_STATS_SECRET_FILE" "$secret"; then
+      rm -rf -- "$_STATS_TMP"
+      _json_fail BACKUP_FAILED "写 secret 文件失败: ${_STATS_SECRET_FILE}（拒绝继续写节点 yaml）" "null" 1; return 1
+    fi
+    secret_created=true
+  fi
+
+  # ---- 端口规划: 主节点 19002（契约端口）, 其余 19020 起顺延 ----
+  local used="" alloc=""
+  for i in "${!_S_PORT[@]}"; do
+    [[ -n "${_S_PORT[$i]:-}" ]] && used+="${_S_PORT[$i]},"
+  done
+  if (( ${#_need[@]} > 0 )); then
+    alloc="$(python3 "$_STATS_HELPER" alloc-port "${#_need[@]}" "$used" 2>/dev/null || true)"
+    if [[ -z "$alloc" ]]; then
+      rm -rf -- "$_STATS_TMP"
+      _json_fail CONFLICT "找不到可用回环端口（19002 与 19020-19099 都被占用）: 先释放端口再试" "null" 5; return 5
+    fi
+    case ",$alloc," in
+      *,19002,*) : ;;
+      *) _warn+=("契约端口 19002 被别的进程占用, 主节点改用 $alloc（端点见 endpoints[]）") ;;
+    esac
+  fi
+
+  # ---- 备份（只备份要改的文件）----
+  local backdir="/tmp/hy2-stats-bak/$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || date +%s)-enable-$$"
+  local changed=0
+  local -a _changed_files=()
+  if (( ${#_need[@]} > 0 )); then
+    mkdir -p -- "$backdir" 2>/dev/null || {
+      rm -rf -- "$_STATS_TMP"
+      _json_fail BACKUP_FAILED "无法创建备份目录 ${backdir}（拒绝继续写）" "null" 1; return 1
+    }
+    for i in "${_need[@]}"; do
+      if ! cp -p -- "${_S_FILE[$i]}" "$backdir/$(basename -- "${_S_FILE[$i]}")"; then
+        rm -rf -- "$_STATS_TMP"
+        _json_fail BACKUP_FAILED "备份节点 yaml 失败: ${_S_FILE[$i]}（拒绝继续写, 生产未动）" "null" 1; return 1
+      fi
+    done
+  fi
+
+  # ---- 写 trafficStats（幂等: 已存在的键不动）----
+  local out="" rc=0 port="" why=""
+  k=0
+  for i in "${_need[@]}"; do
+    port="$(printf '%s' "$alloc" | cut -d, -f$(( k + 1 )))"
+    out="$(printf '%s' "$secret" | python3 "$_STATS_HELPER" add "${_S_FILE[$i]}" "127.0.0.1:${port}" 2>/dev/null)"
+    rc=$?
+    if (( rc != 0 )) || [[ "$(_kctl_stats_jget "$out" changed)" != "True" ]]; then
+      _kctl_stats_restore_files "$backdir" ${_changed_files[@]+"${_changed_files[@]}"} || true
+      [[ "$secret_created" == "true" ]] && rm -f -- "$_STATS_SECRET_FILE"
+      why="$(_kctl_stats_jget "$out" err)"
+      [[ -n "$why" ]] || why="$(_kctl_stats_jget "$out" reason)"
+      rm -rf -- "$_STATS_TMP"
+      _json_fail APPLY_FAILED "写节点 yaml 失败（已把已写的文件回滚）: ${_S_NAME[$i]}: ${why:-未知原因}" "null" 1
+      return 1
+    fi
+    _changed_files+=("${_S_FILE[$i]}")
+    changed=$(( changed + 1 ))
+    k=$(( k + 1 ))
+  done
+
+  # ---- 内核预检（候选副本, 只换端口; 不通过 → 回滚, 不重启）----
+  local -a _PF_NAME=() _PF_STATE=() _PF_DETAIL=() _PF_LOG=()
+  local pf_bad=0
+  for i in "${!_S_NAME[@]}"; do
+    _kctl_stats_preflight "$_STATS_HELPER" "${_S_FILE[$i]}" "$_STATS_TMP" "$i" "${_S_NAME[$i]}"
+    _PF_NAME+=("${_S_NAME[$i]}")
+    _PF_STATE+=("$_PF_RES_STATE")
+    _PF_DETAIL+=("$_PF_RES_DETAIL")
+    if [[ "$_PF_RES_STATE" == "failed" ]]; then pf_bad=1; _PF_LOG+=("$_PF_RES_LOG"); else _PF_LOG+=(""); fi
+  done
+
+  local buf="$_STATS_BUF" limitation="auth.type=password 时 client id 恒为 user，只有聚合、没有 per-user/per-node 粒度"
+  if (( pf_bad )); then
+    _kctl_stats_restore_files "$backdir" ${_changed_files[@]+"${_changed_files[@]}"} || true
+    [[ "$secret_created" == "true" ]] && rm -f -- "$_STATS_SECRET_FILE"
+    local j=0
+    for j in "${!_PF_NAME[@]}"; do _kctl_stats_row "$buf" preflight "${_PF_NAME[$j]}" "${_PF_STATE[$j]}" "${_PF_DETAIL[$j]}"; done
+    for j in "${!_PF_NAME[@]}"; do
+      [[ "${_PF_STATE[$j]}" == "failed" ]] || continue
+      _kctl_stats_row "$buf" error "${_PF_NAME[$j]}: 内核拒绝新配置（已回滚, 未重启任何实例）"
+      [[ -n "${_PF_LOG[$j]}" ]] && _kctl_stats_row "$buf" error "$(printf '%s' "${_PF_LOG[$j]}" | tail -n 3 | tr '\n' ' ')"
+    done
+    _kctl_stats_kv "$buf" enabled b false
+    _kctl_stats_kv "$buf" endpoint null ""
+    _kctl_stats_kv "$buf" granularity s "aggregate"
+    _kctl_stats_kv "$buf" format s "hy2-traffic"
+    _kctl_stats_kv "$buf" secret_file null ""
+    _kctl_stats_kv "$buf" config_ref s "${_S_FILE[0]:-}"
+    _kctl_stats_kv "$buf" reason s "内核预检不通过, 已回滚: 生产 yaml 与 enable 前逐字节一致, 实例未被重启"
+    _kctl_stats_kv "$buf" action s "enable"
+    _kctl_stats_kv "$buf" changed b false
+    _kctl_stats_kv "$buf" rolled_back b true
+    _kctl_stats_kv "$buf" backup_dir s "$backdir"
+    _kctl_stats_kv "$buf" granularity_note s "$limitation"
+    local payload; payload="$(_kctl_stats_render "$buf" 2>/dev/null || printf '{}')"
+    rm -rf -- "$_STATS_TMP"
+    _json_fail PREFLIGHT_FAILED "内核预检失败: 已回滚全部改动, 未重启任何实例（生产 yaml 与 enable 前一致）" "$payload" 5
+    return 5
+  fi
+
+  # ---- daemon-reload + 重启所有改前 active 的模板实例, 逐个确认 active ----
+  local dr="ok"
+  timeout 15 systemctl daemon-reload >/dev/null 2>&1 || dr="failed"
+  local -a _U_NAME=() _U_UNIT=() _U_STATE_BEFORE=() _U_STATE_AFTER=() _U_RESTARTED=() _U_VERIFIED=()
+  _kctl_stats_unit_states_snapshot
+  if (( changed > 0 )); then
+    _kctl_stats_restart_units
+  else
+    for i in "${!_U_NAME[@]}"; do
+      _U_STATE_AFTER[$i]="${_U_STATE_BEFORE[$i]}"
+      _U_RESTARTED[$i]="false"
+      _U_VERIFIED[$i]="true"
+    done
+  fi
+
+  local rolled=false rb_verified=false fail_detail=""
+  if ! _kctl_stats_units_all_ok; then
+    for i in "${!_U_NAME[@]}"; do
+      [[ "${_U_VERIFIED[$i]}" == "true" ]] && continue
+      fail_detail+="${_U_UNIT[$i]} 未 active（最后状态: ${_U_STATE_AFTER[$i]:-unknown}）: $(_kctl_stats_unit_log_tail "${_U_UNIT[$i]}" | grep -a 'FATAL\|error\|invalid' | tail -n 2 | tr '\n' ' ')"$'\n'
+    done
+    _kctl_stats_restore_files "$backdir" ${_changed_files[@]+"${_changed_files[@]}"} || true
+    timeout 15 systemctl daemon-reload >/dev/null 2>&1 || true
+    _kctl_stats_restart_units
+    _kctl_stats_units_all_ok && rb_verified=true
+    [[ "$secret_created" == "true" ]] && rm -f -- "$_STATS_SECRET_FILE"
+    rolled=true
+  fi
+
+  # ---- 回收最终事实（sha / 幂等都要能核对）----
+  _S_NAME=(); _S_FILE=(); _S_PRESENT=(); _S_LISTEN=(); _S_LO=(); _S_SECRET=()
+  _S_OURS=(); _S_MARKER=(); _S_LEAD=(); _S_SHA=(); _S_FP=(); _S_PORT=()
+  _kctl_stats_fill_facts "$_STATS_HELPER" "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}" || true
+
+  # ---- 本机真读一次 /traffic + /online（read-only 证据; 只对在跑的节点）----
+  local -a _V_NAME=() _V_URL=() _V_OK=() _V_CODE=() _V_BODY=() _V_ERR=() _V_ONLINE=()
+  local probes=0 probe_bad=0 active_with_stats=0 pres=""
+  if [[ "$rolled" == "false" && -n "$secret" ]]; then
+    for i in "${!_S_NAME[@]}"; do
+      [[ "${_S_PRESENT[$i]}" == "1" ]] || continue
+      [[ "$(_kctl_stats_unit_state "$(_kctl_stats_unit_of "${_S_NAME[$i]}")")" == "active" ]] || continue
+      active_with_stats=$(( active_with_stats + 1 ))
+      local vurl="http://${_S_LISTEN[$i]}"
+      pres="$(printf '%s' "$secret" | python3 "$_STATS_HELPER" probe "$vurl" 2>/dev/null || true)"
+      probes=$(( probes + 1 ))
+      local vok vcode vbody verr vonline
+      vok="$(_kctl_stats_jget "$pres" ok)"
+      vcode="$(_kctl_stats_jget "$pres" http_status)"
+      vbody="$(_kctl_stats_jget "$pres" body)"
+      verr="$(_kctl_stats_jget "$pres" error)"
+      vonline="$(_kctl_stats_jget "$pres" online_body)"
+      _V_NAME+=("${_S_NAME[$i]}"); _V_URL+=("$vurl/traffic")
+      _V_OK+=("$([[ "$vok" == "True" ]] && printf true || printf false)")
+      _V_CODE+=("$vcode"); _V_BODY+=("$vbody"); _V_ERR+=("$verr"); _V_ONLINE+=("$vonline")
+      [[ "$vok" == "True" ]] || probe_bad=$(( probe_bad + 1 ))
+    done
+  fi
+
+  local enabled=false endpoint="" prepared=""
+  for i in "${!_S_NAME[@]}"; do
+    if [[ "${_S_PRESENT[$i]}" == "1" ]]; then prepared=true; break; fi
+  done
+  if [[ "$rolled" == "false" && "$prepared" == "true" && ${#_S_NAME[@]} -gt 0 ]]; then enabled=true; fi
+  for i in "${!_S_NAME[@]}"; do
+    if [[ "${_S_PRESENT[$i]}" == "1" && "${_S_PORT[$i]}" == "19002" ]]; then
+      endpoint="http://${_S_LISTEN[$i]}"; break
+    fi
+  done
+  if [[ -z "$endpoint" && "$prepared" == "true" ]]; then
+    for i in "${!_S_NAME[@]}"; do
+      [[ "${_S_PRESENT[$i]}" == "1" ]] && { endpoint="http://${_S_LISTEN[$i]}"; break; }
+    done
+  fi
+
+  local ready="null" msg="" code="OK"
+  if [[ "$rolled" == "true" ]]; then
+    code="ROLLED_BACK"
+    if [[ "$rb_verified" == "true" ]]; then
+      msg="启用失败: 有实例重启后没进入 active, 已回滚全部改动并复核回到 enable 前状态"
+    else
+      code="ROLLBACK_FAILED"
+      msg="启用失败且回滚后仍有实例不是 active: 需要人工; 备份: ${backdir}"
+    fi
+  else
+    if (( probes > 0 )); then
+      if (( probe_bad == 0 )); then ready="true"; else ready="false"; fi
+    fi
+    if [[ "$changed" == "0" ]]; then
+      msg="已是启用状态（幂等 no-op, 未改任何 yaml、未重启实例）; 主端点 ${endpoint:-null}。粒度说明: ${limitation}"
+    else
+      msg="已启用 trafficStats: 主端点 ${endpoint:-null}（granularity=aggregate, format=hy2-traffic）; 改了 ${changed} 个节点 yaml, 重启 $(printf '%s' "${_U_RESTARTED[*]:-}" | grep -o 'true' | wc -l) 个实例。粒度说明: ${limitation}"
+    fi
+    if (( active_with_stats == 0 )); then
+      msg="$msg 当前没有任何节点在跑: 配置已写, 启动节点后才有 /traffic 监听。"
+    elif [[ "$ready" == "false" ]]; then
+      msg="$msg ⚠ 配置已生效, 但本机 /traffic 探测没通过（见 verify[]）: 端点可能被别的进程占着, 或 secret 不一致。"
+    fi
+  fi
+
+  # ---- 组装 ----
+  _kctl_stats_kv "$buf" enabled b "$enabled"
+  if [[ -n "$endpoint" && "$rolled" == "false" ]]; then _kctl_stats_kv "$buf" endpoint s "$endpoint"
+  else _kctl_stats_kv "$buf" endpoint null ""; fi
+  _kctl_stats_kv "$buf" granularity s "aggregate"
+  _kctl_stats_kv "$buf" format s "hy2-traffic"
+  if [[ -f "$_STATS_SECRET_FILE" ]]; then _kctl_stats_kv "$buf" secret_file s "$_STATS_SECRET_FILE"
+  else _kctl_stats_kv "$buf" secret_file null ""; fi
+  _kctl_stats_kv "$buf" config_ref s "${_S_FILE[0]:-}"
+  local reason=""
+  [[ "$rolled" == "true" ]] && reason="启用失败已回滚（$code）: 生产 yaml 回到 enable 前逐字节状态"
+  _kctl_stats_kv "$buf" reason s "$reason"
+  _kctl_stats_kv "$buf" action s "enable"
+  _kctl_stats_kv "$buf" changed b "$([[ "$changed" -gt 0 ]] && printf true || printf false)"
+  _kctl_stats_kv "$buf" rolled_back b "$rolled"
+  _kctl_stats_kv "$buf" rollback_verified b "$rb_verified"
+  _kctl_stats_kv "$buf" backup_dir s "$backdir"
+  _kctl_stats_kv "$buf" daemon_reload s "$dr"
+  _kctl_stats_kv "$buf" ready s "$ready"
+  _kctl_stats_kv "$buf" probes n "$probes"
+  _kctl_stats_kv "$buf" probes_failed n "$probe_bad"
+  _kctl_stats_kv "$buf" active_nodes_with_stats n "$active_with_stats"
+  _kctl_stats_kv "$buf" secret_file_created b "$secret_created"
+  _kctl_stats_kv "$buf" secret_file_mode s "$(_kctl_stats_file_mode "$_STATS_SECRET_FILE")"
+  _kctl_stats_kv "$buf" secret_length n "${#secret}"
+  _kctl_stats_kv "$buf" granularity_note s "$limitation"
+  _kctl_stats_kv "$buf" endpoint_hint s "GET /traffic 与 /online 都要带 Authorization: <secret_file 内容>"
+  _kctl_stats_kv "$buf" elapsed_ms n "$(( (SECONDS - _t0) * 1000 ))"
+  local j=0
+  for j in "${!_PF_NAME[@]}"; do
+    _kctl_stats_row "$buf" preflight "${_PF_NAME[$j]}" "${_PF_STATE[$j]}" "${_PF_DETAIL[$j]}"
+  done
+  for j in "${!_V_NAME[@]}"; do
+    _kctl_stats_row "$buf" verify "${_V_NAME[$j]}" "${_V_URL[$j]}" "${_V_OK[$j]}" \
+      "${_V_CODE[$j]}" "${_V_BODY[$j]}" "${_V_ERR[$j]}" "${_V_ONLINE[$j]}"
+  done
+  local sk2
+  if sk2="$(_kctl_stats_read_secret "$_STATS_SECRET_FILE")"; then
+    for i in "${!_S_NAME[@]}"; do
+      [[ "${_S_PRESENT[$i]}" == "1" ]] || continue
+      _kctl_stats_row "$buf" endpoint "${_S_NAME[$i]}" "http://${_S_LISTEN[$i]}" "${_S_PORT[$i]:-}"
+    done
+  fi
+  for i in "${!_S_NAME[@]}"; do
+    local act="skipped" sha_after="${_S_SHA[$i]:-}"
+    if [[ "${_S_PRESENT[$i]}" == "1" ]]; then
+      if [[ "${_S_OURS[$i]}" == "1" ]]; then act="trafficstats_present"; else act="foreign_trafficstats_kept"; fi
+    else
+      act="not_configured"
+    fi
+    local sha_before="${_S_SHA[$i]:-}"
+    for j in "${!_changed_files[@]}"; do
+      if [[ "${_changed_files[$j]}" == "${_S_FILE[$i]}" && -f "$backdir/$(basename -- "${_S_FILE[$i]}")" ]]; then
+        sha_before="$(sha256sum "$backdir/$(basename -- "${_S_FILE[$i]}")" 2>/dev/null | awk '{print $1}')"
+        [[ "${_S_PRESENT[$i]}" == "1" ]] && act="trafficstats_added"
+        break
+      fi
+    done
+    _kctl_stats_row "$buf" change "${_S_NAME[$i]}" "$act" "${_S_FILE[$i]}" "$sha_before" "$sha_after"
+  done
+  _kctl_stats_emit_units "$buf"
+  _kctl_stats_emit_nodes "$buf" "$_STATS_SECRET_FILE"
+  for i in "${!_warn[@]}"; do _kctl_stats_row "$buf" warning "${_warn[$i]}"; done
+  if (( pf_bad == 0 )); then :; fi
+  if [[ -n "$fail_detail" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && _kctl_stats_row "$buf" error "$line"
+    done <<<"$fail_detail"
+  fi
+  if (( probe_bad > 0 )); then
+    _kctl_stats_row "$buf" warning "有 ${probe_bad} 个节点的 /traffic 探测失败: 配置已写, 但读数不通（见 verify[]）"
+  fi
+  _kctl_stats_row "$buf" note "所有节点各自一个回环监听: 主节点 19002（契约端口）, 其余 19020 起顺延 —— hysteria 每节点一个进程, 端口重复会让后启动的节点 FATAL 退出"
+
+  local payload
+  payload="$(_kctl_stats_render "$buf" 2>/dev/null || printf '{}')"
+  rm -rf -- "$_STATS_TMP"
+  if [[ "$rolled" == "true" ]]; then
+    _json_fail "$code" "$msg" "$payload" 1
+    return 1
+  fi
+  _kctl_emit "$payload" "$msg"
+  return 0
+}
+
+# ---- disable（删掉自己加的那一段）--------------------------------------
+_kctl_stats_disable() {
+  local _t0=$SECONDS
+  local _STATS_TMP=""
+  [[ $# -eq 0 ]] || { _json_fail INVALID_ARGUMENT "disable 不接受参数" "null" 2; return 2; }
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  if ! command -v systemctl >/dev/null 2>&1; then
+    _json_fail MISSING_DEPENDENCY "缺 systemctl: 无法 daemon-reload / 重启节点实例" "null" 7; return 7
+  fi
+  _kctl_stats_prelude
+  case $? in
+    0) : ;;
+    7) _json_fail MISSING_DEPENDENCY "缺少 python3（改节点 yaml 依赖它）" "null" 7; return 7 ;;
+    *) _json_fail INTERNAL "无法准备临时工作区" "null" 1; return 1 ;;
+  esac
+  local -a _ORD_FILES=() _ORD_NAMES=()
+  if ! _kctl_stats_order_files; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail NOT_FOUND "没有任何服务端节点 yaml（${_STATS_ETC}/*.yaml）" "null" 4; return 4
+  fi
+  local -a _S_NAME=() _S_FILE=() _S_PRESENT=() _S_LISTEN=() _S_LO=() _S_SECRET=() \
+            _S_OURS=() _S_MARKER=() _S_LEAD=() _S_SHA=() _S_FP=() _S_PORT=()
+  if ! _kctl_stats_fill_facts "$_STATS_HELPER" "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}"; then
+    rm -rf -- "$_STATS_TMP"
+    _json_fail INTERNAL "读取节点 yaml 失败" "null" 1; return 1
+  fi
+
+  local i j
+  local -a _targets=() _warn=()
+  for i in "${!_S_NAME[@]}"; do
+    if [[ "${_S_PRESENT[$i]}" == "1" && "${_S_OURS[$i]}" == "1" ]]; then
+      _targets+=("$i")
+    elif [[ "${_S_PRESENT[$i]}" == "1" && "${_S_OURS[$i]}" != "1" ]]; then
+      _warn+=("${_S_NAME[$i]} 的 trafficStats 不是 kctl 加的（无标记且 secret 对不上）: 保留不动")
+    fi
+  done
+
+  local backdir="/tmp/hy2-stats-bak/$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || date +%s)-disable-$$"
+  local changed=0
+  local -a _changed_files=()
+  if (( ${#_targets[@]} > 0 )); then
+    mkdir -p -- "$backdir" 2>/dev/null || {
+      rm -rf -- "$_STATS_TMP"
+      _json_fail BACKUP_FAILED "无法创建备份目录 ${backdir}（拒绝继续写）" "null" 1; return 1
+    }
+    for i in "${_targets[@]}"; do
+      if ! cp -p -- "${_S_FILE[$i]}" "$backdir/$(basename -- "${_S_FILE[$i]}")"; then
+        rm -rf -- "$_STATS_TMP"
+        _json_fail BACKUP_FAILED "备份节点 yaml 失败: ${_S_FILE[$i]}（拒绝继续写）" "null" 1; return 1
+      fi
+    done
+  fi
+
+  local out="" rc=0 why=""
+  for i in "${_targets[@]}"; do
+    out="$(python3 "$_STATS_HELPER" remove "${_S_FILE[$i]}" "$_STATS_SECRET_FILE" 2>/dev/null)"
+    rc=$?
+    if (( rc != 0 )) || [[ "$(_kctl_stats_jget "$out" changed)" != "True" && "$(_kctl_stats_jget "$out" reason)" != "absent" ]]; then
+      _kctl_stats_restore_files "$backdir" ${_changed_files[@]+"${_changed_files[@]}"} || true
+      why="$(_kctl_stats_jget "$out" err)"
+      [[ -n "$why" ]] || why="$(_kctl_stats_jget "$out" reason)"
+      rm -rf -- "$_STATS_TMP"
+      _json_fail APPLY_FAILED "删 trafficStats 失败（已回滚已删的文件）: ${_S_NAME[$i]}: ${why:-未知原因}" "null" 1
+      return 1
+    fi
+    [[ "$(_kctl_stats_jget "$out" changed)" == "True" ]] || continue
+    _changed_files+=("${_S_FILE[$i]}")
+    changed=$(( changed + 1 ))
+  done
+
+  local dr="ok"
+  timeout 15 systemctl daemon-reload >/dev/null 2>&1 || dr="failed"
+  local -a _U_NAME=() _U_UNIT=() _U_STATE_BEFORE=() _U_STATE_AFTER=() _U_RESTARTED=() _U_VERIFIED=()
+  _kctl_stats_unit_states_snapshot
+  if (( changed > 0 )); then
+    _kctl_stats_restart_units
+  else
+    for i in "${!_U_NAME[@]}"; do
+      _U_STATE_AFTER[$i]="${_U_STATE_BEFORE[$i]}"
+      _U_RESTARTED[$i]="false"
+      _U_VERIFIED[$i]="true"
+    done
+  fi
+
+  local rolled=false rb_verified=false fail_detail=""
+  if ! _kctl_stats_units_all_ok; then
+    for i in "${!_U_NAME[@]}"; do
+      [[ "${_U_VERIFIED[$i]}" == "true" ]] && continue
+      fail_detail+="${_U_UNIT[$i]} 未 active（最后状态: ${_U_STATE_AFTER[$i]:-unknown}）: $(_kctl_stats_unit_log_tail "${_U_UNIT[$i]}" | grep -a 'FATAL\|error\|invalid' | tail -n 2 | tr '\n' ' ')"$'\n'
+    done
+    _kctl_stats_restore_files "$backdir" ${_changed_files[@]+"${_changed_files[@]}"} || true
+    timeout 15 systemctl daemon-reload >/dev/null 2>&1 || true
+    _kctl_stats_restart_units
+    _kctl_stats_units_all_ok && rb_verified=true
+    rolled=true
+  fi
+
+  # 全部删干净才回收 secret / 备份里的标记文件
+  local still=0
+  _S_NAME=(); _S_FILE=(); _S_PRESENT=(); _S_LISTEN=(); _S_LO=(); _S_SECRET=()
+  _S_OURS=(); _S_MARKER=(); _S_LEAD=(); _S_SHA=(); _S_FP=(); _S_PORT=()
+  _kctl_stats_fill_facts "$_STATS_HELPER" "$_STATS_SECRET_FILE" "${_ORD_FILES[@]}" || true
+  for i in "${!_S_NAME[@]}"; do [[ "${_S_PRESENT[$i]}" == "1" ]] && still=$(( still + 1 )); done
+  local secret_removed=false
+  if [[ "$rolled" == "false" && "$still" == "0" && -f "$_STATS_SECRET_FILE" ]]; then
+    rm -f -- "$_STATS_SECRET_FILE" && secret_removed=true
+  fi
+
+  local limitation="auth.type=password 时 client id 恒为 user，只有聚合、没有 per-user/per-node 粒度"
+  local code="OK" msg="" enabled=false
+  [[ "$still" -gt 0 ]] && enabled=true
+  if [[ "$rolled" == "true" ]]; then
+    code="ROLLED_BACK"
+    [[ "$rb_verified" == "true" ]] || code="ROLLBACK_FAILED"
+    msg="关闭失败: 有实例重启后没进入 active, 已回滚（$code）"
+  elif (( changed == 0 )); then
+    msg="本来就是关闭状态（幂等 no-op, 未改任何 yaml、未重启实例）; secret_file $([[ "$secret_removed" == "true" ]] && printf '已清理' || printf '不存在')。粒度说明: ${limitation}"
+  else
+    msg="已关闭 trafficStats: 删了 ${changed} 个节点里的 trafficStats 段（只删这个键, 其它字段未动）, 重启 $(printf '%s' "${_U_RESTARTED[*]:-}" | grep -o 'true' | wc -l) 个实例; secret_file $([[ "$secret_removed" == "true" ]] && printf '已删除' || printf '保留（仍有不是 kctl 加的同名块）')。粒度说明: ${limitation}"
+  fi
+
+  local buf="$_STATS_BUF"
+  _kctl_stats_kv "$buf" enabled b "$enabled"
+  _kctl_stats_kv "$buf" endpoint null ""
+  _kctl_stats_kv "$buf" granularity s "aggregate"
+  _kctl_stats_kv "$buf" format s "hy2-traffic"
+  if [[ -f "$_STATS_SECRET_FILE" ]]; then _kctl_stats_kv "$buf" secret_file s "$_STATS_SECRET_FILE"
+  else _kctl_stats_kv "$buf" secret_file null ""; fi
+  _kctl_stats_kv "$buf" config_ref s "${_S_FILE[0]:-}"
+  _kctl_stats_kv "$buf" reason s "$([[ "$enabled" == "true" ]] && printf '仍有节点带 trafficStats（不是 kctl 加的）' || printf '')"
+  _kctl_stats_kv "$buf" action s "disable"
+  _kctl_stats_kv "$buf" changed b "$([[ "$changed" -gt 0 ]] && printf true || printf false)"
+  _kctl_stats_kv "$buf" rolled_back b "$rolled"
+  _kctl_stats_kv "$buf" rollback_verified b "$rb_verified"
+  _kctl_stats_kv "$buf" backup_dir s "$backdir"
+  _kctl_stats_kv "$buf" daemon_reload s "$dr"
+  _kctl_stats_kv "$buf" secret_file_removed b "$secret_removed"
+  _kctl_stats_kv "$buf" nodes_with_traffic_stats n "$still"
+  _kctl_stats_kv "$buf" granularity_note s "$limitation"
+  _kctl_stats_kv "$buf" elapsed_ms n "$(( (SECONDS - _t0) * 1000 ))"
+  for i in "${!_S_NAME[@]}"; do
+    local act="absent" sha_before="${_S_SHA[$i]:-}" f="${_S_FILE[$i]}" t=0
+    for j in "${!_changed_files[@]}"; do [[ "${_changed_files[$j]}" == "$f" ]] && t=1; done
+    if (( t )); then
+      act="trafficstats_removed"
+      [[ -f "$backdir/$(basename -- "$f")" ]] && sha_before="$(sha256sum "$backdir/$(basename -- "$f")" 2>/dev/null | awk '{print $1}')"
+    elif [[ "${_S_PRESENT[$i]}" == "1" ]]; then
+      act="foreign_trafficstats_kept"
+    fi
+    _kctl_stats_row "$buf" change "${_S_NAME[$i]}" "$act" "$f" "$sha_before" "${_S_SHA[$i]:-}"
+  done
+  _kctl_stats_emit_units "$buf"
+  _kctl_stats_emit_nodes "$buf" "$_STATS_SECRET_FILE"
+  for i in "${!_warn[@]}"; do _kctl_stats_row "$buf" warning "${_warn[$i]}"; done
+  if [[ -n "$fail_detail" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && _kctl_stats_row "$buf" error "$line"
+    done <<<"$fail_detail"
+  fi
+
+  local payload
+  payload="$(_kctl_stats_render "$buf" 2>/dev/null || printf '{}')"
+  rm -rf -- "$_STATS_TMP"
+  if [[ "$rolled" == "true" ]]; then
+    _json_fail "$code" "$msg" "$payload" 1
+    return 1
+  fi
+  _kctl_emit "$payload" "$msg"
+  return 0
+}
+
+# ---- 分发（_kctl_server 的 stats 分支指向这里）--------------------------
+_kctl_cmd_server_stats() {
+  local op="${1:-status}"
+  [[ $# -gt 0 ]] && shift || true
+  case "$op" in
+    status)  _kctl_cmd_server_stats_status "$@" ;;
+    enable)  _kctl_stats_enable "$@" ;;
+    disable) _kctl_stats_disable "$@" ;;
+    "") _json_fail INVALID_ARGUMENT "缺少操作: server stats {status|enable|disable}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知操作: server stats $op（status 只读 / enable / disable）" "null" 2 ;;
+  esac
+}
+
+# ---- capabilities 门控（按真实依赖: 二进制 / 节点 yaml / python3 / systemctl）----
+_kctl_stats_support() {  # 设置 _STATS_SUPPORTED(true|false) _STATS_SUPPORT_REASON
+  local -a miss=()
+  [[ -n "$(_kctl_bin_path)" ]] || miss+=("hysteria 二进制")
+  local etc; etc="$(_kctl_etc_dir)"
+  local have=0 f
+  for f in "$etc"/*.yaml; do [[ -f "$f" ]] && have=1; done
+  (( have )) || miss+=("节点 yaml")
+  command -v python3 >/dev/null 2>&1 || miss+=("python3")
+  command -v systemctl >/dev/null 2>&1 || miss+=("systemctl")
+  if (( ${#miss[@]} == 0 )); then
+    _STATS_SUPPORTED="true"; _STATS_SUPPORT_REASON=""
+  else
+    _STATS_SUPPORTED="false"
+    _STATS_SUPPORT_REASON="缺少依赖: $(printf '%s、' "${miss[@]}")（trafficStats 开关要写节点 yaml 并重启实例）"
+  fi
+}
+
 # ------------------------------------------------------------------ 参数入口
 _kctl_cmd_server_upgrade() {
   local to="" allow_dg=0 dry=0 reinstall=0 from_file="" sha_arg="" progress=""
@@ -8032,7 +9738,8 @@ main() {
   #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
   local _KCTL_SCHEMA=1
   # 能力修订号（capabilities 里最大的 since）：server upgrade(内核升级状态机) = 13；12 = node export --user。
-  local _KCTL_REV=13
+  # 15 = server.stats（trafficStats 开关, R3-B2）; 14 = client.lan（此前漏改此常量, 一并校正）
+  local _KCTL_REV=15
   local _KCTL_PROJECT="hysteria2"
   local JSON=0
   local _KCTL_SCRIPT_DIR
