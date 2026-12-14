@@ -38,6 +38,19 @@ command -v python3 >/dev/null 2>&1 || { printf '缺少 python3\n' >&2; exit 3; }
 
 mkdir -p "$WORK" || { printf '无法创建工作目录 %s\n' "$WORK" >&2; exit 3; }
 
+# 上一次被 Ctrl-C / 超时打断可能留下同名节点：先清掉，免得污染 ⑥ 的幂等断言
+preclean() {
+  local t n=0
+  for t in $(node_tags); do
+    case "$t" in
+      "$CHK"-*|"$CHK_C"-*)
+        "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1))
+        ;;
+    esac
+  done
+  ((n > 0)) && printf '预清理：删掉上次遗留的 %d 个测试节点\n' "$n"
+}
+
 # ---------------------------------------------------------------- 工具
 nodes_json() { "$KCTL" server nodes --json 2>/dev/null; }
 node_count() { nodes_json | python3 -c '
@@ -78,10 +91,18 @@ PY
 }
 
 cleanup_nodes() {
-  local t
+  local t left
   for t in "${MADE_TAGS[@]:-}"; do
     [[ -n "$t" ]] || continue
     "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1
+    if node_tags | tr ' ' '\n' | grep -qx "$t"; then
+      # 删不掉就再试一次；仍失败要让人看见（按契约「不许假装成功」）
+      sleep 1
+      "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1
+      if node_tags | tr ' ' '\n' | grep -qx "$t"; then
+        printf '警告: 节点 %s 没删掉（kctl server node delete 失败），请人工清理\n' "$t" >&2
+      fi
+    fi
   done
   MADE_TAGS=()
 }
@@ -100,6 +121,8 @@ cleanup_all() {
   exit "$rc"
 }
 trap cleanup_all EXIT INT TERM
+
+preclean
 
 # ---------------------------------------------------------------- ① --help
 sec '① --help 退 0 且写明「本内核没有字段表」'

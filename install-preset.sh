@@ -618,9 +618,11 @@ _node_port_of()  { printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $2; ex
 _node_file_of()  { printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $3; exit}'; }
 _node_listen_of(){ printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $4; exit}'; }
 
-_pick_free_port() {  # → 端口；失败返回 kctl rc
-  local out rc
-  out="$(_kctl_json server ports free --count 1 --min "$(V PORT_MIN)" --max "$(V PORT_MAX)" --proto both)"; rc=$?
+_pick_free_port_from() {  # $1=区间下界 → 打印一个空闲端口；失败返回 kctl rc
+  local lo="${1:-$(V PORT_MIN)}" out rc
+  (( lo < $(V PORT_MIN) )) && lo="$(V PORT_MIN)"
+  (( lo > $(V PORT_MAX) )) && return 5
+  out="$(_kctl_json server ports free --count 1 --min "$lo" --max "$(V PORT_MAX)" --proto both)"; rc=$?
   ((rc != 0)) && return "$rc"
   printf '%s' "$out" | python3 -c '
 import json, sys
@@ -970,6 +972,7 @@ main() {
   fi
 
   local snap="" i tag port action hop_start="" created=0 reused=0 fail=0 first_rc=0
+  local AUTO_MIN; AUTO_MIN="$(V PORT_MIN)"
   snap="$(_nodes_snapshot)" || snap=""
   if [[ -n "$(V HOP)" ]]; then
     local _h; _h="$(V HOP)"; hop_start="${_h%%-*}"
@@ -1012,7 +1015,7 @@ main() {
       fi
     else
       local prc=0
-      port="$(_pick_free_port)" || prc=$?
+      port="$(_pick_free_port_from "$AUTO_MIN")" || prc=$?
       if ((prc != 0)) || [[ -z "$port" ]]; then
         log "[$i/$(V COUNT)] $tag 自动挑端口失败（kctl server ports free rc=$prc）"
         _add_result "$tag" "0" "$action" "false" "自动挑空闲端口失败（rc=$prc）" "" "" "false" "" "" "" "" "" "[]"
@@ -1020,6 +1023,8 @@ main() {
         [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "${prc:-1}")"
         continue
       fi
+      # 下一个节点从这个端口之后开始找：一批节点端口不重样（否则 dry-run 会重复报同一个端口）
+      AUTO_MIN=$((port + 1))
     fi
 
     # 显式端口：kctl 的 create 只写配置不查占用（占用要到 start 才炸），
