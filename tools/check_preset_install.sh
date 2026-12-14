@@ -344,7 +344,7 @@ v="$(jget "$WORK/pf2.out" '[x["presets"] for x in d["data"]["profiles"] if x["na
 [[ "$v" == "['default', 'obfs']" ]] \
   && c_ok "recommended 组合 = ['default', 'obfs']（直连 + 公网抗探测，不含回源档）" \
   || c_no "recommended 组合不对: $v"
-v="$(jget "$WORK/pf2.out" '[x["presets"] for x in d["data"]["profiles"] if x["name"]=="full"]]')"
+v="$(jget "$WORK/pf2.out" '[x["presets"] for x in d["data"]["profiles"] if x["name"]=="full"][0]')"
 case "$v" in
   *"cdn-friendly"*"high-bandwidth"*) c_ok "full 组合含回源档与高带宽档: $v" ;;
   *) c_no "full 组合不对: $v" ;;
