@@ -2,15 +2,32 @@
 # ============================================================================
 # tools/check_preset_install.sh — install-preset.sh 的验收门禁（hysteria2 版）
 #
-#   契约 §8 的 8 条 + §9.4 的 4 条（hy2 版：nginx/argo 必须「明确拒绝并退 3」）。
+#   契约 §8 的 8 条 + §9.4 的 4 条（hy2 版：nginx/argo 必须「明确拒绝并退 3」）
+#   + §10.5 的 5 条（--profile 一整套：互斥/列举/条数/逐节点核对/幂等）。
 #   必须在**测试机/生产机**上以 root 跑（要真建节点、真起 systemd 实例）：
 #       bash tools/check_preset_install.sh
 #   跑完会删掉本次建的节点；跑的过程中只在 out/preset-check/ 下写临时文件，结束即删。
+#
+#   真机会被别的内核线占用 → 本脚本自己抢 /var/lock/pcc-preset-gate.lock：
+#   抢不到（--wait-timeout 秒）就退出码 3，不乱建节点。
 #
 #   非 root 或内核没装 → 退出码 3（不假装跑过）。
 #   断言失败 → 退出码 1。
 # ============================================================================
 set -uo pipefail
+
+# ---------------------------------------------------------------- 真机门闩
+GATE_LOCK="${PCC_GATE_LOCK:-/var/lock/pcc-preset-gate.lock}"
+GATE_WAIT="${PCC_GATE_WAIT:-600}"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$GATE_LOCK" || { printf '无法打开门闩 %s\n' "$GATE_LOCK" >&2; exit 3; }
+  if ! flock -w "$GATE_WAIT" 9; then
+    printf '门闩 %s 在 %ss 内没抢到（别的内核线正在用真机）→ 本次不跑\n' "$GATE_LOCK" "$GATE_WAIT" >&2
+    exit 3
+  fi
+else
+  printf '本机没有 flock，无法与其它内核线互斥；仍继续但请自行确认没人在用真机\n' >&2
+fi
 
 REPO_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO_DIR/install-preset.sh"
@@ -18,6 +35,7 @@ KCTL="$REPO_DIR/kctl.sh"
 WORK="${PRESET_CHECK_DIR:-$REPO_DIR/out/preset-check}"
 CHK="pccchk"            # 本次建的节点名前缀
 CHK_C="${CHK}c"         # 冲突用例的前缀
+CHK_P="${CHK}p"          # --profile 用例的前缀
 DOMAIN="example.com"     # 占位域名（AGENTS 要求示例一律用占位符）
 
 PASS=0; FAIL=0
@@ -38,12 +56,17 @@ command -v python3 >/dev/null 2>&1 || { printf '缺少 python3\n' >&2; exit 3; }
 
 mkdir -p "$WORK" || { printf '无法创建工作目录 %s\n' "$WORK" >&2; exit 3; }
 
+YAML_DIR="${HY2_ETC:-/etc/hysteria}"
+BASELINE_YAML="$(ls -1 "$YAML_DIR"/*.yaml 2>/dev/null | wc -l)"
+BASELINE_TAGS="$(node_tags)"
+printf '门闩已持有 ｜ 基线: %s 个 yaml（%s）\n' "$BASELINE_YAML" "$BASELINE_TAGS"
+
 # 上一次被 Ctrl-C / 超时打断可能留下同名节点：先清掉，免得污染 ⑥ 的幂等断言
 preclean() {
   local t n=0
   for t in $(node_tags); do
     case "$t" in
-      "$CHK"-*|"$CHK_C"-*)
+      "$CHK"-*|"$CHK_C"-*|"$CHK_P"-*)
         "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1))
         ;;
     esac
@@ -107,16 +130,22 @@ cleanup_nodes() {
   MADE_TAGS=()
 }
 
+cleanup_prefixes() {  # 把本次所有前缀（含中断遗留）的节点删掉
+  local t n=0
+  for t in $(node_tags); do
+    case "$t" in
+      "$CHK"-*|"$CHK_C"-*|"$CHK_P"-*)
+        "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1)) ;;
+    esac
+  done
+  ((n > 0)) && printf '清理：删掉 %d 个测试节点\n' "$n"
+  return 0
+}
+
 cleanup_all() {
   local rc=$?
   cleanup_nodes
-  # 兜底：把本次前缀残留的节点也删掉（避免上一次中断留下的垃圾）
-  local t
-  for t in $(node_tags); do
-    case "$t" in
-      "$CHK"-*|"$CHK_C"-*) "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 ;;
-    esac
-  done
+  cleanup_prefixes
   rm -rf "$WORK" 2>/dev/null
   exit "$rc"
 }
@@ -296,18 +325,120 @@ if [[ -d /opt/argo || -d /root/.cloudflared ]]; then
   c_ok '本机有 argo 状态目录，但脚本没有写它的代码（grep cloudflared 为 0 命中）'
 fi
 
+# ---------------------------------------------------------------- §10.5 --profile（5 条）
+sec '⑮ 契约 §10.5-①：--profile 与 --preset 同时给 → 退 2'
+bash "$INSTALL" --preset default --profile full --json >"$WORK/pf1.out" 2>"$WORK/pf1.err"; rcp1=$?
+((rcp1 == 2)) && c_ok '--profile + --preset 退出码 2' || c_no "--profile + --preset 应退 2，实际 $rcp1"
+[[ "$(jget "$WORK/pf1.out" 'd["ok"]')" == "False" ]] && c_ok '互斥时回执 ok:false' \
+  || c_no '互斥时回执应为 ok:false'
+grep -q '互斥' "$WORK/pf1.err" && c_ok 'stderr 说明是互斥（不猜意图）' || c_no 'stderr 没说明互斥'
+
+sec '⑯ 契约 §10.5-②：--list-profiles 列出 minimal/recommended/loopback/full 及组合'
+bash "$INSTALL" --list-profiles --json >"$WORK/pf2.out" 2>/dev/null; rcp2=$?
+((rcp2 == 0)) && c_ok '--list-profiles 退出码 0' || c_no "--list-profiles 应退 0，实际 $rcp2"
+for name in minimal recommended loopback full; do
+  v="$(jget "$WORK/pf2.out" "'$name' in [x['name'] for x in d['data']['profiles']]")"
+  [[ "$v" == "True" ]] && c_ok "档位列表含 $name" || c_no "档位列表缺 $name"
+done
+v="$(jget "$WORK/pf2.out" '[x["presets"] for x in d["data"]["profiles"] if x["name"]=="recommended"][0]')"
+[[ "$v" == "['default', 'obfs']" ]] \
+  && c_ok "recommended 组合 = ['default', 'obfs']（直连 + 公网抗探测，不含回源档）" \
+  || c_no "recommended 组合不对: $v"
+v="$(jget "$WORK/pf2.out" '[x["presets"] for x in d["data"]["profiles"] if x["name"]=="full"]]')"
+case "$v" in
+  *"cdn-friendly"*"high-bandwidth"*) c_ok "full 组合含回源档与高带宽档: $v" ;;
+  *) c_no "full 组合不对: $v" ;;
+esac
+v="$(jget "$WORK/pf2.out" 'd["data"]["profiles"][0]["count"] > 0')"
+[[ "$v" == "True" ]] && c_ok '每个档位都带条数(count)' || c_no '档位缺条数'
+
+sec '⑰ 契约 §10.5-③：--profile recommended --dry-run 节点数 == 组合条数（内部档不在其中）'
+bash "$INSTALL" --profile recommended --tier loopback --domain "$DOMAIN" --dry-run --json \
+  >"$WORK/pf3.out" 2>/dev/null; rcp3=$?
+((rcp3 == 0)) && c_ok '--profile recommended --dry-run 退出码 0' || c_no "dry-run 应退 0，实际 $rcp3"
+n_plan="$(jget "$WORK/pf3.out" 'd["data"]["count"]')"
+[[ "$n_plan" == "2" ]] && c_ok "planned 节点数 = 2（= recommended 组合条数）" \
+  || c_no "planned 节点数应为 2，实际 $n_plan"
+v="$(jget "$WORK/pf3.out" 'd["data"]["profile"]')"
+[[ "$v" == "recommended" ]] && c_ok '回执 data.profile=recommended' || c_no "data.profile 应为 recommended（实际 $v）"
+v="$(jget "$WORK/pf3.out" 'd["data"]["preset"] is None')"
+[[ "$v" == "True" ]] && c_ok 'profile 模式下 data.preset=null（契约 §10.2）' || c_no 'data.preset 应为 null'
+v="$(jget "$WORK/pf3.out" 'sorted(set(n["preset"] for n in d["data"]["nodes"]))')"
+[[ "$v" == "['default', 'obfs']" ]] && c_ok "planned 的预设 = ['default', 'obfs']" \
+  || c_no "planned 预设不对: $v"
+v="$(jget "$WORK/pf3.out" 'all(n["proto"]=="hysteria2" for n in d["data"]["nodes"])')"
+[[ "$v" == "True" ]] && c_ok '每个节点 proto 恒为 hysteria2（单协议）' || c_no '节点 proto 不对'
+v="$(jget "$WORK/pf3.out" 'len(set(n["port"] for n in d["data"]["nodes"])) == d["data"]["count"]')"
+[[ "$v" == "True" ]] && c_ok 'planned 端口互不相同' || c_no 'planned 端口有重复'
+v="$(jget "$WORK/pf3.out" 'd["data"]["skipped_count"] >= 0 and isinstance(d["data"]["skipped"], list)')"
+[[ "$v" == "True" ]] && c_ok '回执带 data.skipped[]（契约 §10.2）' || c_no '回执缺 data.skipped[]'
+
+sec '⑱ 契约 §10.5-④：真装 recommended → 逐节点核对（tag/preset/端口/监听地址）'
+n_before="$(node_count)"
+bash "$INSTALL" --profile recommended --tier loopback --domain "$DOMAIN" \
+  --tag-prefix "$CHK_P" --json >"$WORK/pf4.out" 2>"$WORK/pf4.err"; rcp4=$?
+((rcp4 == 0)) && c_ok '真装 recommended 退出码 0' || c_no "真装应退 0，实际 $rcp4（$(tail -2 "$WORK/pf4.err" | tr '\n' '|')）"
+v="$(jget "$WORK/pf4.out" 'd["ok"]')"
+[[ "$v" == "True" ]] && c_ok '真装回执 ok:true' || c_no '真装回执应为 ok:true'
+v="$(jget "$WORK/pf4.out" 'd["data"]["fail_count"]')"
+[[ "$v" == "0" ]] && c_ok 'fail_count=0（失败节点会进 err/skipped，不会报成功）' || c_no "fail_count 应为 0（实际 $v）"
+n_after="$(node_count)"
+((n_after == n_before + 2)) && c_ok "节点数 +2（$n_before → $n_after）" \
+  || c_no "节点数应 +2（$n_before → $n_after）"
+# 逐节点：把回执里的 tag/preset/port/listen 与真机 server nodes 对账
+python3 - "$WORK/pf4.out" "$(nodes_json)" >"$WORK/pf4.chk" 2>&1 <<'PY'
+import json, sys
+rec = json.load(open(sys.argv[1], encoding="utf-8"))
+live = json.loads(sys.argv[2])
+ln = {n.get("name"): n for n in ((live.get("data") or {}).get("nodes") or [])}
+bad = []
+for n in rec["data"]["nodes"]:
+    tag, pset = n.get("tag"), n.get("preset")
+    if tag not in ln:
+        bad.append("%s 不在机器上" % tag); continue
+    m = ln[tag]
+    if m.get("listen") != n.get("listen"):
+        bad.append("%s listen 不一致 rec=%r live=%r" % (tag, n.get("listen"), m.get("listen")))
+    if m.get("protocol") != "hysteria2":
+        bad.append("%s protocol=%r" % (tag, m.get("protocol")))
+    if str(n.get("port")) not in str(m.get("listen") or ""):
+        bad.append("%s port 与 listen 不符" % tag)
+    if pset not in ("default", "obfs"):
+        bad.append("%s preset=%r 不在 recommended 里" % (tag, pset))
+    if not n.get("config"):
+        bad.append("%s 回执缺 config 路径" % tag)
+print("OK" if not bad else "BAD: " + "; ".join(bad))
+PY
+v="$(cat "$WORK/pf4.chk")"
+[[ "$v" == "OK" ]] && c_ok '逐节点核对通过（tag/preset/port/listen/config 与真机一致）' || c_no "逐节点核对失败: $v"
+sec '⑲ 契约 §10.5-⑤：同 profile 连跑两次 → 第二次全部 reused=true 且节点数不变'
+n_mid="$(node_count)"
+bash "$INSTALL" --profile recommended --tier loopback --domain "$DOMAIN" \
+  --tag-prefix "$CHK_P" --json >"$WORK/pf5.out" 2>/dev/null; rcp5=$?
+((rcp5 == 0)) && c_ok '第二次（复用）退出码 0' || c_no "第二次应退 0，实际 $rcp5"
+n_end="$(node_count)"
+((n_end == n_mid)) && c_ok "第二次节点数不变（$n_mid → $n_end）" || c_no "第二次节点数变了（$n_mid → $n_end）"
+v="$(jget "$WORK/pf5.out" 'all(n["reused"] for n in d["data"]["nodes"])')"
+[[ "$v" == "True" ]] && c_ok '第二次回执全部 reused=true' || c_no '第二次应全部 reused=true'
+v="$(jget "$WORK/pf5.out" 'd["data"]["service"]')"
+[[ "$v" == "unchanged" ]] && c_ok '第二次 service=unchanged（没有重建/重启）' || c_no "第二次 service 应为 unchanged（实际 $v）"
+
 # ---------------------------------------------------------------- ⑬ bash -n
-sec '⑬ bash -n 语法检查'
+sec '⑬ bash -n 语法检查' 
 bash -n "$INSTALL" && c_ok 'bash -n install-preset.sh 通过' || c_no 'bash -n 失败'
 bash -n "$0" && c_ok 'bash -n tools/check_preset_install.sh 通过' || c_no '本脚本 bash -n 失败'
 
 # ---------------------------------------------------------------- ⑭ 收尾对账
 sec '⑭ 收尾：删掉本次节点，原有服务仍 active'
 cleanup_nodes
+cleanup_prefixes
 sleep 1
+yaml_now="$(ls -1 "$YAML_DIR"/*.yaml 2>/dev/null | wc -l)"
+((yaml_now == BASELINE_YAML)) && c_ok "yaml 数回到基线（$BASELINE_YAML 个）" \
+  || c_no "yaml 数没回到基线（基线 $BASELINE_YAML，现在 $yaml_now）"
 left="$(node_tags)"
 case " $left " in
-  *" $CHK"-*|*" $CHK_C"-*) c_no "本次建的节点没删干净: $left" ;;
+  *" $CHK"-*|*" $CHK_C"-*|*" $CHK_P"-*) c_no "本次建的节点没删干净: $left" ;;
   *) c_ok "本次建的节点已删干净（现存: $left）" ;;
 esac
 still_bad=""

@@ -22,6 +22,15 @@
 #   6 需要人工介入(证书/域名缺失、备份失败) ｜ 1 内部错误/超时
 #   kctl 原生: 2→2 ｜ 5(冲突)→4 ｜ 6(权限)/7(缺依赖)/3(不支持)→3 ｜ 8(超时)/1→1
 #
+# 契约 §10「一整套」模式（hy2 只有 4 套预设，档位最简单）：
+#   --profile minimal      = default
+#   --profile recommended  = default,obfs              （默认档：直连 + 公网抗探测）
+#   --profile loopback     = cdn-friendly              （回源档：只听 127.0.0.1）
+#   --profile full         = default,obfs,cdn-friendly,high-bandwidth（全量 4 套）
+#   组合表在 presets/profiles.conf（PCC 只读；--list-profiles 输出同一份）；
+#   --profile 与 --preset 互斥（同时给退 2）；逐档串行、逐节点 ok/err、失败进 skipped/err。
+#   本内核没有"内部用途档"（INTERNAL=""），--include-internal 是空操作。
+#
 # 不接管系统（契约 §6.3）：不装 nginx、不改主机防火墙规则、不写 shell 启动脚本、不起隧道。
 # ============================================================================
 set -uo pipefail
@@ -42,6 +51,7 @@ fi
 SELF_DIR="$(cd -P "$(dirname "$_self")" && pwd)"
 KCTL="${KCTL:-$SELF_DIR/kctl.sh}"
 DEF_CONF="$SELF_DIR/presets/defaults.conf"
+PROFILE_FILE="$SELF_DIR/presets/profiles.conf"
 HY2_ROOT="${HY2_ROOT:-}"
 if [[ -z "$HY2_ROOT" ]]; then
   if [[ -d /root/catmi/hy2 ]]; then HY2_ROOT=/root/catmi/hy2; else HY2_ROOT="$SELF_DIR"; fi
@@ -83,10 +93,20 @@ _preset_params() {  # $1=name → 打印该预设改动的 KEY=VALUE 行
 _preset_desc() {
   case "${1:-}" in
     default)        printf '端口自动 + 自签/复用证书 + 不锁带宽（内核默认 BBR）' ;;
-    cdn-friendly)   printf '回源友好：只听 127.0.0.1、不混淆、BBR 稳妥档、证书直引续期目录' ;;
+    cdn-friendly)   printf '回源档：只听 127.0.0.1、不混淆、BBR 稳妥档、证书直引续期目录（hy2 过不了 CDN）' ;;
     high-bandwidth) printf '锁带宽 1000:1000 Mbps（内核走 Brutal），适合高带宽直连' ;;
     obfs)           printf 'salamander 混淆 + BBR 标准档，适合公网直连抗探测' ;;
     *) printf '' ;;
+  esac
+}
+
+_profile_desc() {
+  case "${1:-}" in
+    minimal)     printf '最少能用：一套直连默认（default）' ;;
+    recommended) printf '默认档：直连默认 + 公网抗探测混淆（default,obfs）' ;;
+    loopback)    printf '回源档：只听 127.0.0.1，给本机 nginx/隧道回源（cdn-friendly）' ;;
+    full)        printf '全量：直连/抗探测/回源/高带宽 4 套全装' ;;
+    *)           printf '自定义档（来自 -f 或 presets/profiles.conf）' ;;
   esac
 }
 
@@ -112,17 +132,34 @@ install-preset.sh — hysteria2 内核无交互预设安装（PCC / 终端 / CI 
   PCC 侧只能走自绘表单。因此这里的「预设」= **几套推荐的参数组合**（端口/上下行带宽/
   拥塞控制/obfs 混淆/证书模式/masquerade 来源），不是多协议矩阵。
   data.nodes[].proto 恒为 "hysteria2"，预设名放在 data.preset / data.profile。
-  预设清单与取值由**本脚本 + presets/defaults.conf** 维护，不从内核字段表生成。
+  预设清单与取值由**本脚本 + presets/defaults.conf** 维护；档位(profile)组合表在
+  **presets/profiles.conf**；都不从内核字段表生成。
 
 用法:
+  # 单档
   install-preset.sh [-f FILE] [--preset NAME] [--proto P] [--port N] [--domain D]
                     [--tag-prefix S] [--tier loopback|public] [--count N]
                     [--cdn off|nginx|argo] [--on-exist reuse|recreate]
                     [--dry-run] [--json] [--force] [-h|--help]
+  # 一整套（与 --preset 互斥）
+  install-preset.sh --profile minimal|recommended|loopback|full [--dry-run] [--json] [-f FILE]
+                    [--count N] [--tier loopback|public] [--domain D]
+                    [--on-exist reuse|recreate] [--include-internal]
 
 契约参数:
   -f FILE            额外的默认值文件（优先级高于 presets/defaults.conf）
-  --preset NAME      预设名，见 --list-presets（留空 = default）
+  --preset NAME      单档预设名，见 --list-presets（留空 = default；cdn-friendly 是回源档）
+  --profile NAME     一整套组合，见 --list-profiles（minimal|recommended|loopback|full，或用 -f 自定义）
+                     **与 --preset 互斥**：同时给 → 退 2。组合表在 presets/profiles.conf。
+                     hy2 是单协议内核，档位就是 4 套预设的不同子集：
+                       minimal     = default
+                       recommended = default,obfs     （默认档：直连 + 公网抗探测）
+                       loopback    = cdn-friendly     （回源档：只听 127.0.0.1）
+                       full        = default,obfs,cdn-friendly,high-bandwidth（全量 4 套）
+                     注意 cdn-friendly 名字里的 CDN 是历史叫法：hy2 走 UDP/QUIC，
+                     过不了 nginx 也过不了 Cloudflare/Argo，这一档只是 loopback 回源。
+  --list-profiles    列出内置档位及每档组合（退出码 0；PCC 只读这份，不另维护组合表）
+  --include-internal 内部用途档开关；本内核没有内部档（INTERNAL 为空）→ 空操作
   --proto P          本内核只有 hysteria2 一种协议；只接受空/hysteria2/hy2，其它退 2
   --port N           监听端口；留空 = 自动挑空闲端口（kctl server ports free，只读探测）
   --domain D         自签证书用的域名（kctl --domain）；与 --cert/--key 二选一
@@ -153,7 +190,6 @@ install-preset.sh — hysteria2 内核无交互预设安装（PCC / 终端 / CI 
   --listen-host IP              覆盖 --tier 推出的监听地址
   --hop A-B          端口跳跃区间（起点即主端口，给了它就忽略 --port）
   --port-min N --port-max N     自动挑端口的区间，默认 10000-65000
-  --list-presets     列出内置预设（退出码 0）
   --cdn-remove SLUG  本内核从不落地 nginx 片段 → 明确退 3（没有可移除的 pcc-managed 片段）
 
 默认值文件（presets/defaults.conf，可被 -f 覆盖）只允许大写 KEY=VALUE 与注释：
@@ -165,6 +201,10 @@ install-preset.sh — hysteria2 内核无交互预设安装（PCC / 终端 / CI 
 
 退出码: 0 成功 | 2 参数错误 | 3 不支持/缺依赖/非 root | 4 冲突(端口/重名)
         6 需要人工介入(证书/域名缺失、备份失败) | 1 内部错误/超时
+
+--profile 的跳过语义（契约 §10.1）：某一档缺条件时只跳过那一档并记进 data.skipped[]，
+不整单失败。但本内核是 TLS-only 单协议，**证书是整单前置**：一档证书都没有时按
+NEED_MANUAL/退 6 报（逐档写进 skipped），绝不"什么都没装却退 0"。
 
 示例:
   # 只看看会干什么（不落任何文件）
@@ -196,6 +236,8 @@ list_presets() {
     printf '%-16s %-10s %-9s %-12s %-11s %-13s %s\n' \
            "$p" "$t" "$c" "$o" "$b" "$g" "$(_preset_desc "$p")"
   done
+  printf '\n%s\n' '注: cdn-friendly 是【回源档】——只听 127.0.0.1，给本机 nginx/隧道回源用。'
+  printf '%s\n' '    hy2 走 UDP/QUIC，过不了 nginx 也过不了 Cloudflare/Argo；名字里的 CDN 是历史叫法。'
   printf '\n注意: presets/defaults.conf 里的 TIER 比预设建议值优先级高；\n'
   printf '      若想让 high-bandwidth/obfs 走公网，加 --tier public 或注释掉该文件的 TIER。\n'
   printf '入口: hy2 是 UDP/QUIC，--cdn nginx|argo 在本内核一律退 3（协议层不支持，不是配置问题）。\n'
@@ -253,12 +295,12 @@ _fail() {  # $1=code $2=message $3=rc [$4=data-json]
 }
 
 # ---------------------------------------------------------------- 参数表格
-TRACKED=(PRESET PROTO TIER PORT DOMAIN TAG_PREFIX COUNT CDN_MODE ON_EXIST
+TRACKED=(PRESET PROFILE PROTO TIER PORT DOMAIN TAG_PREFIX COUNT CDN_MODE ON_EXIST
          CERT KEY CERT_MODE OBFS BANDWIDTH CONGESTION BBR_PROFILE HOP
          ECH_MODE ECH_DOMAIN LISTEN_HOST PORT_MIN PORT_MAX)
 
 declare -A BUILTIN=(
-  [PRESET]="" [PROTO]="" [TIER]="loopback" [PORT]="" [DOMAIN]="" [TAG_PREFIX]="pcc"
+  [PRESET]="" [PROFILE]="" [PROTO]="" [TIER]="loopback" [PORT]="" [DOMAIN]="" [TAG_PREFIX]="pcc"
   [COUNT]="1" [CDN_MODE]="off" [ON_EXIST]="reuse"
   [CERT]="" [KEY]="" [CERT_MODE]="" [OBFS]="" [BANDWIDTH]="" [CONGESTION]=""
   [BBR_PROFILE]="" [HOP]="" [ECH_MODE]="" [ECH_DOMAIN]="" [LISTEN_HOST]=""
@@ -318,10 +360,80 @@ _read_layer() {  # $1=file $2=label $3=assoc-name → 回填该层，来源记�
   return 0
 }
 
+# ---------------------------------------------------------------- 档位（profile）表
+# presets/profiles.conf：PROFILE_<NAME>="a,b,c"；另可写 INTERNAL="..."（内部用途档，本内核为空）
+declare -A PROFILES=() PROF_SRC=()
+PROFILE_ORDER=()
+INTERNAL_LIST=""
+INTERNAL_SRC=""
+
+_load_profile_file() {  # $1=file $2=label → 按文件行序收进 PROFILES/PROFILE_ORDER（后写覆盖先写）
+  local f="$1" label="$2" line k v name
+  [[ -f "$f" ]] || return 0
+  _validate_kv_file "$f" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+    k="${BASH_REMATCH[1]}"
+    v="${BASH_REMATCH[2]}"
+    v="${v%\"}"; v="${v#\"}"
+    case "$k" in
+      INTERNAL) INTERNAL_LIST="$v"; INTERNAL_SRC="$label" ;;
+      PROFILE_*)
+        name="$(printf '%s' "${k#PROFILE_}" | tr 'A-Z' 'a-z' | tr '_' '-')"
+        [[ -z "$name" ]] && continue
+        PROFILES["$name"]="$v"; PROF_SRC["$name"]="$label"
+        case " ${PROFILE_ORDER[*]:-} " in
+          *" $name "*) ;;
+          *) PROFILE_ORDER+=("$name") ;;
+        esac
+        ;;
+    esac
+  done < "$f"
+  return 0
+}
+
+list_profiles() {
+  local p m
+  printf 'hysteria2 单协议内核：档位 = 一次装一整套预设组合（组合表在 presets/profiles.conf）\n\n'
+  printf '%-14s %-6s %-50s %s\n' "PROFILE" "档数" "组合" "说明"
+  for p in "${PROFILE_ORDER[@]}"; do
+    m="${PROFILES[$p]//,/ }"
+    printf '%-14s %-6s %-50s %s\n' "$p" "$(wc -w <<< "$m")" "$m" "$(_profile_desc "$p")"
+  done
+  printf '\n%s\n' "内部用途档(INTERNAL): ${INTERNAL_LIST:-<空>}（本内核没有内部档，--include-internal 是空操作）"
+  printf '%s\n' "--profile 与 --preset 互斥；组合来源: $PROFILE_FILE"
+}
+
+_profiles_json() {
+  local p
+  for p in "${PROFILE_ORDER[@]}"; do
+    printf '%s\t%s\t%s\t%s\n' "$p" "${PROFILES[$p]}" "${PROF_SRC[$p]}" "$(_profile_desc "$p")"
+  done | python3 -c '
+import json, sys
+out = []
+for line in sys.stdin:
+    q = line.rstrip("\n").split("\t")
+    if len(q) < 4: continue
+    members = [x for x in q[1].replace(",", " ").split() if x]
+    out.append({"name": q[0], "presets": members, "count": len(members), "source": q[2], "desc": q[3]})
+print(json.dumps({
+    "project": "hysteria2", "field_schema": False,
+    "profile_source": "script:presets/profiles.conf",
+    "internal": [], "internal_note": "本内核没有内部用途档（INTERNAL 为空）",
+    "note": "本内核是单协议内核：一个档位 = 若干套参数预设的组合，不是多协议矩阵",
+    "profiles": out,
+}, ensure_ascii=False))'
+}
+
 # ---------------------------------------------------------------- 命令行解析
 USER_FILE=""
 HELP=0
 LIST=0
+LIST_PROFILES=0
+INCLUDE_INTERNAL=0
 CDN_REMOVE=""
 
 for _a in "$@"; do [[ "$_a" == "--json" ]] && JSON=1; done
@@ -336,6 +448,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -f|--file)       _need_val "$1" "$#" "${2:-}"; USER_FILE="$2"; shift 2 ;;
     --preset)        _need_val "$1" "$#" "${2:-}"; CLI[PRESET]="$2"; shift 2 ;;
+    --profile)       _need_val "$1" "$#" "${2:-}"; CLI[PROFILE]="$2"; shift 2 ;;
+    --include-internal) INCLUDE_INTERNAL=1; shift ;;
     --proto)         _need_val "$1" "$#" "${2:-}"; CLI[PROTO]="$2"; shift 2 ;;
     --port)          _need_val "$1" "$#" "${2:-}"; CLI[PORT]="$2"; shift 2 ;;
     --domain)        _need_val "$1" "$#" "${2:-}"; CLI[DOMAIN]="$2"; shift 2 ;;
@@ -359,6 +473,7 @@ while [[ $# -gt 0 ]]; do
     --json)          JSON=1; shift ;;
     --force)         CLI[ON_EXIST]="recreate"; shift ;;
     --list-presets)  LIST=1; shift ;;
+    --list-profiles) LIST_PROFILES=1; shift ;;
     --cdn-remove)    _need_val "$1" "$#" "${2:-}"; CDN_REMOVE="$2"; shift 2 ;;
     -h|--help)       HELP=1; shift ;;
     *)
@@ -400,6 +515,19 @@ if [[ -n "$USER_FILE" ]]; then
     _fail "INVALID_ARGUMENT" "-f 文件有问题: $_KV_ERR" 2 "{\"step\":\"-f\"}"
 fi
 
+# 档位组合表（presets/profiles.conf；可被 -f 追加/覆盖自定义档 PROFILE_MINE=...）
+_load_profile_file "$PROFILE_FILE" "profiles.conf" || \
+  _fail "INVALID_ARGUMENT" "presets/profiles.conf 有问题: $_KV_ERR" 2 '{"step":"profiles.conf"}'
+if [[ -n "$USER_FILE" ]]; then
+  _load_profile_file "$USER_FILE" "-f" || \
+    _fail "INVALID_ARGUMENT" "-f 文件里的档位定义有问题: $_KV_ERR" 2 '{"step":"-f"}'
+fi
+
+if [[ "$LIST_PROFILES" == "1" ]]; then
+  if [[ "$JSON" == "1" ]]; then _emit 1 "OK" "profiles" "$(_profiles_json)"; else list_profiles; fi
+  exit 0
+fi
+
 # ------------------------------------------------------- 层叠: 内建 → 预设 → defaults.conf → -f → CLI
 _pick_raw() {  # $1=key → 优先级取值
   local k="$1"
@@ -416,30 +544,86 @@ _pick_src() {
   else printf '内建'; fi
 }
 
-PRESET="$(_pick_raw PRESET)"
-[[ -z "$PRESET" ]] && PRESET="default"
-case " $PRESETS " in
-  *" $PRESET "*) ;;
-  *) _fail "INVALID_ARGUMENT" "未知预设: '$PRESET'（可用: $PRESETS；看全部用 --list-presets）" 2 \
-           "{\"step\":\"args\",\"preset\":\"$PRESET\"}" ;;
-esac
+# ---- 预设 / 档位：二选一（契约 §10：--profile 与 --preset 互斥）----
+PRESET_RAW="$(_pick_raw PRESET)"
+PROFILE="$(_pick_raw PROFILE)"
+if [[ -n "$PRESET_RAW" && -n "$PROFILE" ]]; then
+  _fail "INVALID_ARGUMENT" "--profile 与 --preset 互斥：要么装一整套（--profile），要么装单档（--preset）；同时给不猜意图" 2 \
+        "{\"step\":\"args\",\"preset\":\"$PRESET_RAW\",\"profile\":\"$PROFILE\"}"
+fi
+PROFILE_MODE=0
+RUN_PRESETS=()
+_w=()
 
-for k in "${!BUILTIN[@]}"; do VAL[$k]="${BUILTIN[$k]}"; SRC[$k]="内建"; done
-while IFS='=' read -r k v; do
-  [[ -z "${k:-}" ]] && continue
-  VAL[$k]="$v"; SRC[$k]="预设:$PRESET"
-done < <(_preset_params "$PRESET")
-for k in "${TRACKED[@]}"; do
-  [[ -n "${FDEF[$k]+set}" ]] && { VAL[$k]="${FDEF[$k]}"; SRC[$k]="defaults.conf"; }
-done
-for k in "${TRACKED[@]}"; do
-  [[ -n "${FUSR[$k]+set}" ]] && { VAL[$k]="${FUSR[$k]}"; SRC[$k]="-f"; }
-done
-for k in "${TRACKED[@]}"; do
-  [[ -n "${CLI[$k]+set}" ]] && { VAL[$k]="${CLI[$k]}"; SRC[$k]="命令行"; }
-done
-SRC[PRESET]="$(_pick_src PRESET)"
-[[ "${SRC[PRESET]:-}" == "内建" && "$PRESET" != "${BUILTIN[PRESET]:-}" ]] && SRC[PRESET]="内建(默认 default)"
+if [[ -n "$PROFILE" ]]; then
+  [[ -n "${PROFILES[$PROFILE]+set}" ]] || \
+    _fail "INVALID_ARGUMENT" "未知档位: '$PROFILE'（可用: ${PROFILE_ORDER[*]:-无}；看全部用 --list-profiles）" 2 \
+          "{\"step\":\"args\",\"profile\":\"$PROFILE\"}"
+  PROFILE_MODE=1
+  for _w in ${PROFILES[$PROFILE]//,/ }; do RUN_PRESETS+=("$_w"); done
+  if [[ "$INCLUDE_INTERNAL" == "1" ]]; then
+    if [[ -n "$INTERNAL_LIST" ]]; then
+      for _w in ${INTERNAL_LIST//,/ }; do RUN_PRESETS+=("$_w"); done
+    else
+      err "注意: 本内核没有内部用途档（INTERNAL 为空），--include-internal 是空操作"
+    fi
+  fi
+  if ((${#RUN_PRESETS[@]} == 0)); then
+    _fail "INVALID_ARGUMENT" "档位 '$PROFILE' 是空的（presets/profiles.conf 里没有成员）" 2 \
+          "{\"step\":\"args\",\"profile\":\"$PROFILE\"}"
+  fi
+  for _w in "${RUN_PRESETS[@]}"; do
+    case " $PRESETS " in
+      *" $_w "*) ;;
+      *) _fail "INVALID_ARGUMENT" "档位 '$PROFILE' 里引用了未知预设: '$_w'（可用: $PRESETS）" 2 \
+               "{\"step\":\"args\",\"profile\":\"$PROFILE\",\"preset\":\"$_w\"}" ;;
+    esac
+  done
+else
+  PRESET="${PRESET_RAW:-default}"
+  case " $PRESETS " in
+    *" $PRESET "*) ;;
+    *) _fail "INVALID_ARGUMENT" "未知预设: '$PRESET'（可用: $PRESETS；看全部用 --list-presets）" 2 \
+             "{\"step\":\"args\",\"preset\":\"$PRESET\"}" ;;
+  esac
+  RUN_PRESETS=("$PRESET")
+fi
+
+# ---- 层叠: 内建 → 预设 → defaults.conf → -f → CLI（每套预设各算一遍，无副作用）----
+PRESET=""
+_apply_layers() {  # $1=预设名 → 重建 VAL/SRC（含 LISTEN_HOST 推导）
+  local k kv
+  PRESET="$1"
+  for k in "${!BUILTIN[@]}"; do VAL[$k]="${BUILTIN[$k]}"; SRC[$k]="内建"; done
+  while IFS='=' read -r k kv; do
+    [[ -z "${k:-}" ]] && continue
+    VAL[$k]="$kv"; SRC[$k]="预设:$PRESET"
+  done < <(_preset_params "$PRESET")
+  for k in "${TRACKED[@]}"; do
+    [[ -n "${FDEF[$k]+set}" ]] && { VAL[$k]="${FDEF[$k]}"; SRC[$k]="defaults.conf"; }
+  done
+  for k in "${TRACKED[@]}"; do
+    [[ -n "${FUSR[$k]+set}" ]] && { VAL[$k]="${FUSR[$k]}"; SRC[$k]="-f"; }
+  done
+  for k in "${TRACKED[@]}"; do
+    [[ -n "${CLI[$k]+set}" ]] && { VAL[$k]="${CLI[$k]}"; SRC[$k]="命令行"; }
+  done
+  SRC[PRESET]="$(_pick_src PRESET)"
+  if [[ -z "$(V LISTEN_HOST)" ]]; then
+    case "$(V TIER)" in
+      loopback) VAL[LISTEN_HOST]="127.0.0.1"; SRC[LISTEN_HOST]="tier=loopback" ;;
+      public)   VAL[LISTEN_HOST]="";         SRC[LISTEN_HOST]="tier=public(双栈 wildcard :端口)" ;;
+    esac
+  fi
+}
+
+_gen_obfs_for_preset() {  # 只在需要时生成 obfs 密码（obfs 预设用 auto）
+  OBFS_PW=""
+  if [[ "$(V OBFS)" == "auto" ]]; then
+    OBFS_PW="$(_gen_obfs_pw)"
+    [[ -n "$OBFS_PW" ]] || _fail "INTERNAL" "生成 obfs 密码失败" 1 '{"step":"obfs"}'
+  fi
+}
 
 # ------------------------------------------------------- 校验
 _mk_tag() {  # $1=index → <prefix>-<preset>-<i>（小写，非法字符转 -）
@@ -651,7 +835,8 @@ _gen_obfs_pw() {
 }
 
 # 证书来源: domain(自签) | cert(复用/自动)
-resolve_cert() {
+resolve_cert() {  # 设 CERT_*；失败 return 1 并留 CERT_ERR（由调用方决定退 6 还是记 skipped）
+  CERT_ERR=""
   local d c k out pick
   d="$(V DOMAIN)"; c="$(V CERT)"; k="$(V KEY)"
   CERT_KIND=""; CERT_PATH=""; CERT_KEY=""; CERT_SRC_DESC=""
@@ -674,11 +859,11 @@ except Exception: raise SystemExit(1)
 certs = ((d.get("data") or {}).get("certs") or [])
 pairs = {}
 for it in certs:
-    p = it.get("path") or ""
+    pth = it.get("path") or ""
     if it.get("stale") is True or it.get("source_missing") is True: continue
     kind = it.get("kind")
     if kind not in ("cert", "key"): continue
-    base = os.path.basename(p)
+    base = os.path.basename(pth)
     for pre in ("cert-", "key-"):
         if base.startswith(pre): base = base[len(pre):]
     for suf in (".crt", ".pem", ".key"):
@@ -697,13 +882,11 @@ if len(ok) == 1:
       CERT_PATH="$(printf '%s' "$pick" | python3 -c 'import json,sys;print(json.load(sys.stdin)["cert"])')"
       CERT_KEY="$(printf '%s' "$pick" | python3 -c 'import json,sys;print(json.load(sys.stdin)["key"])')"
       CERT_SRC_DESC="复用(机器上唯一一对可用证书: $(printf '%s' "$pick" | python3 -c 'import json,sys;print(json.load(sys.stdin)["domain"])'))"
-      [[ -z "$(V CERT_MODE)" ]] && { VAL[CERT_MODE]="auto"; SRC[CERT_MODE]="自动"; }
       return 0
     fi
   fi
-  _fail "NEED_MANUAL" "需要人工指定证书：本机没有唯一可复用的证书对，也没给 --domain / --cert / --key。
-  自签：--domain example.com （kctl 生成自签证书）
-  复用：--cert /path/to/cert.pem --key /path/to/key.pem" 6 '{"step":"cert"}'
+  CERT_ERR="需要人工指定证书：本机没有唯一可复用的证书对，也没给 --domain / --cert / --key（自签: --domain example.com；复用: --cert/--key）"
+  return 1
 }
 
 # ------------------------------------------------------- argv
@@ -777,7 +960,9 @@ _argv_display() {  # 人读：obfs 打码后拼成可粘贴命令
 # ------------------------------------------------------- 结果收集
 declare -a RT_TAG=() RT_PORT=() RT_ACTION=() RT_OK=() RT_ERR=() RT_FILE=()
 declare -a RT_LISTEN=() RT_OBFS=() RT_CONG=() RT_BBRP=() RT_BW=() RT_CMODE=()
-declare -a RT_CERTDESC=() RT_ARGVJSON=() RT_PLAN_CMD=() RT_PLAN_SRC=()
+declare -a RT_CERTDESC=() RT_ARGVJSON=() RT_PLAN_CMD=() RT_PLAN_SRC=() RT_PRESET=()
+declare -a SKIPPED=()   # "preset<TAB>reason" → data.skipped[]（契约 §10.2）
+CUR_PRESET=""
 PLAN_CMD_CUR=""; PLAN_SRC_CUR=""
 
 _add_result() {  # tag port action ok err file listen obfs cong bbrp bw cmode certdesc argvjson
@@ -786,29 +971,30 @@ _add_result() {  # tag port action ok err file listen obfs cong bbrp bw cmode ce
   RT_CONG+=("${9:-}"); RT_BBRP+=("${10:-}"); RT_BW+=("${11:-}")
   RT_CMODE+=("${12:-}"); RT_CERTDESC+=("${13:-}"); RT_ARGVJSON+=("${14:-[]}")
   RT_PLAN_CMD+=("${PLAN_CMD_CUR:-}"); RT_PLAN_SRC+=("${PLAN_SRC_CUR:-}")
+  RT_PRESET+=("${CUR_PRESET:-}")
   PLAN_CMD_CUR=""; PLAN_SRC_CUR=""
 }
 
 _nodes_json() {
   local i
   for ((i = 0; i < ${#RT_TAG[@]}; i++)); do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${RT_TAG[i]}" "${RT_PORT[i]}" "${RT_ACTION[i]}" "${RT_OK[i]}" \
       "$(printf '%s' "${RT_ERR[i]}" | tr -d '\t\n')" "${RT_FILE[i]}" "${RT_LISTEN[i]}" \
       "${RT_OBFS[i]}" "${RT_CONG[i]}" "${RT_BBRP[i]}" "${RT_BW[i]}" \
-      "${RT_CMODE[i]}" "${RT_CERTDESC[i]}" "${RT_ARGVJSON[i]}"
+      "${RT_CMODE[i]}" "${RT_CERTDESC[i]}" "${RT_ARGVJSON[i]}" "${RT_PRESET[i]}"
   done | python3 -c '
 import json, sys
 rows = []
 for line in sys.stdin:
     line = line.rstrip("\n")
     if not line: continue
-    p = line.split("\t"); p += [""] * (14 - len(p))
-    tag, port, action, ok, err, cfg, listen, obfs, cong, bbrp, bw, cmode, certdesc, argvs = p[:14]
+    p = line.split("\t"); p += [""] * (15 - len(p))
+    tag, port, action, ok, err, cfg, listen, obfs, cong, bbrp, bw, cmode, certdesc, argvs, pset = p[:15]
     try: argv = json.loads(argvs)
     except Exception: argv = []
     rows.append({
-        "tag": tag, "proto": "hysteria2",
+        "tag": tag, "preset": pset, "proto": "hysteria2",
         "port": int(port) if port.isdigit() else port,
         "transport": "", "security": "tls", "enc": False,
         "reused": action == "reused", "ok": ok == "true",
@@ -837,28 +1023,36 @@ for line in sys.stdin:
 print(json.dumps(out, ensure_ascii=False))'
 }
 
-_data_json() {  # $1=cdn-json $2=created $3=fail $4=service
+_data_json() {  # $1=cdn-json $2=created $3=fail $4=service [$5=skipped-json]
+  local skipped_json="${5:-[]}"
   python3 - "$PRESET" "$(V TIER)" "$DRY_RUN" "$(V ON_EXIST)" "$(_nodes_json)" \
-           "$(_params_json)" "$1" "$2" "$3" "$4" "$(_preset_wants_tier "$PRESET")" <<'PY'
+           "$(_params_json)" "$1" "$2" "$3" "$4" "$(_preset_wants_tier "$PRESET")" \
+           "$PROFILE" "$PROFILE_MODE" "$skipped_json" "${RUN_PRESETS[*]}" <<'PY'
 import json, sys
-(preset, tier, dry, on_exist, nodes, params,
- cdn, created, fail, service, tier_hint) = sys.argv[1:12]
+(preset, tier, dry, on_exist, nodes, params, cdn, created, fail, service,
+ tier_hint, profile, profile_mode, skipped_json, presets_csv) = sys.argv[1:16]
 d = json.loads(nodes)
+try:
+    skipped = json.loads(skipped_json) if skipped_json else []
+except Exception:
+    skipped = []
 first_error = None
 for n in d:
     if not n.get("ok"):
-        first_error = {"tag": n.get("tag"), "message": n.get("err")}
+        first_error = {"tag": n.get("tag"), "preset": n.get("preset"), "message": n.get("err")}
         break
 cdn_d = json.loads(cdn)
 if cdn_d.get("mode") == "off" and tier == "loopback" and d:
     p0 = d[0].get("port")
     if isinstance(p0, int):
         cdn_d["upstream"] = "127.0.0.1:%d" % p0
+is_profile = profile_mode == "1" and bool(profile)
 data = {
     "project": "hysteria2",
-    "preset": preset,
-    "profile": preset,
-    "proto": "hysteria2",
+    # 契约 §10.2：profile 模式给 profile 并把 preset 置 null；单档模式反过来
+    "profile": profile if is_profile else None,
+    "preset": None if is_profile else preset,
+    "presets": [x for x in presets_csv.split() if x],
     "tier": tier,
     "dry_run": dry == "1",
     "on_exist": on_exist,
@@ -866,11 +1060,13 @@ data = {
     "count": len(d),
     "ok_count": sum(1 for n in d if n.get("ok")) if dry == "1" else int(created),
     "fail_count": int(fail),
+    "skipped": skipped,
+    "skipped_count": len(skipped),
     "service": service,
     "cdn": cdn_d,
     "preset_tier_hint": tier_hint,
     "field_schema": False,
-    "preset_source": "script:install-preset.sh + presets/defaults.conf",
+    "preset_source": "script:install-preset.sh + presets/profiles.conf + presets/defaults.conf",
     "params": json.loads(params),
 }
 if first_error:
@@ -886,43 +1082,59 @@ _dry_head() {
   log "=============================================================="
   log " [dry-run] 不会建节点 / 不改文件 / 不重启任何服务"
   log " 内核: hysteria2（单协议，无字段表；预设由本脚本维护）"
-  log " 预设: $PRESET — $(_preset_desc "$PRESET")"
-  log " tier: $(V TIER) ｜ cdn: $(V CDN_MODE) ｜ on-exist: $(V ON_EXIST) ｜ 计划节点: $(V COUNT)"
+  if [[ "$PROFILE_MODE" == "1" ]]; then
+    log " 档位: $PROFILE = ${RUN_PRESETS[*]}（${#RUN_PRESETS[@]} 套预设 × $(V COUNT) 个）"
+  else
+    log " 预设: $PRESET — $(_preset_desc "$PRESET")"
+  fi
+  log " tier: $(V TIER) ｜ cdn: $(V CDN_MODE) ｜ on-exist: $(V ON_EXIST)"
   local hint; hint="$(_preset_wants_tier "$PRESET")"
   if [[ -n "$hint" && "$hint" != "$(V TIER)" ]]; then
-    log " 提示: 预设 $PRESET 建议 tier=$hint，但当前 tier=$(V TIER)（来源: ${SRC[TIER]}）；要公网监听请加 --tier $hint"
+    log " 提示: 当前预设建议 tier=$hint，但 tier=$(V TIER)（来源: ${SRC[TIER]}）；要公网监听请加 --tier $hint"
   fi
   log "=============================================================="
 }
 
 _dry_node() {  # $1=序号 $2=tag $3=port $4=action
-  local i="$1" tag="$2" port="$3" action="$4" a
+  local i="$1" tag="$2" port="$3" action="$4" a idx
+  idx=$((${#RT_TAG[@]} - 1))
   log ""
-  log "[$i/$(V COUNT)] tag=$tag  action=$action  port=$port"
+  log "[$i/$(V COUNT)] preset=${CUR_PRESET:-$PRESET}  tag=$tag  action=$action  port=$port"
   if [[ "$action" == "reuse" ]]; then
     log "  已存在 → 复用：不重建、不重新生成凭据（客户端配置不失效）"
     return 0
   fi
   log "  将要执行:"
-  log "    $KCTL $(printf '%s' "${RT_PLAN_CMD[$((${#RT_TAG[@]} - 1))]}")"
+  log "    $KCTL $(printf '%s' "${RT_PLAN_CMD[idx]}")"
   log "  逐参数（= 最终传给 kctl 的每一项）:"
   while IFS= read -r a; do
     [[ -n "$a" ]] && log "    $a"
-  done <<< "${RT_PLAN_SRC[$((${#RT_TAG[@]} - 1))]}"
+  done <<< "${RT_PLAN_SRC[idx]}"
 }
 
 _human_summary() {  # $1=service $2=created $3=reused [$4=fail]
   local service="$1" created="$2" reused="$3" fail="${4:-0}" i n
   n=${#RT_TAG[@]}
-  printf '== hysteria2 预设安装 ==\n'
-  printf 'preset : %s — %s\n' "$PRESET" "$(_preset_desc "$PRESET")"
+  if [[ "$PROFILE_MODE" == "1" ]]; then
+    printf '== hysteria2 整套(profile) 安装 ==\n'
+    printf 'profile: %s = %s\n' "$PROFILE" "${RUN_PRESETS[*]}"
+  else
+    printf '== hysteria2 预设安装 ==\n'
+    printf 'preset : %s — %s\n' "$PRESET" "$(_preset_desc "$PRESET")"
+  fi
   printf 'tier   : %s ｜ cdn: %s ｜ on-exist: %s\n' "$(V TIER)" "$(V CDN_MODE)" "$(V ON_EXIST)"
   printf 'nodes  :\n'
   for ((i = 0; i < n; i++)); do
-    printf '  %d) %-22s %-10s %-22s %-10s %s\n' "$((i + 1))" "${RT_TAG[i]}" "hysteria2" \
-      "${RT_LISTEN[i]:-:${RT_PORT[i]}}" "${RT_ACTION[i]}" \
+    printf '  %d) %-24s %-15s %-22s %-10s %s\n' "$((i + 1))" "${RT_TAG[i]}" \
+      "${RT_PRESET[i]:-$PRESET}" "${RT_LISTEN[i]:-:${RT_PORT[i]}}" "${RT_ACTION[i]}" \
       "$([[ "${RT_OK[i]}" == "true" ]] && echo "" || echo "✗ ${RT_ERR[i]}")"
   done
+  if [[ ${#SKIPPED[@]} -gt 0 ]]; then
+    printf 'skipped:\n'
+    for ((i = 0; i < ${#SKIPPED[@]}; i++)); do
+      printf '  - %s\n' "${SKIPPED[i]//$'\t'/: }"
+    done
+  fi
   printf 'service: %s ｜ 新建 %d，复用 %d，失败 %d\n' "$service" "$created" "$reused" "$fail"
 }
 
@@ -952,233 +1164,275 @@ _backup_node() {  # $1=tag → 打印备份目录；失败非 0
   printf '%s' "$d"
 }
 
+# ------------------------------------------------------- kctl 回执解析（顶层，避免内嵌 python 受缩进影响）
+_payload_fields() {  # $1=JSON → 只留白名单字段的 JSON
+  python3 - "$1" <<'PY'
+import json, sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+try:
+    d = json.loads(raw)
+except Exception:
+    print("{}"); raise SystemExit(0)
+data = d.get("data") or {}
+keep = {k: data[k] for k in ("file", "listen", "listen_host", "unit", "cert_mode",
+                             "congestion", "bbr_profile", "bandwidth", "obfs", "port")
+        if k in data}
+print(json.dumps(keep, ensure_ascii=False))
+PY
+}
+
+_payload_get() {  # $1=fields-JSON $2=key → 值（去掉 kctl 多包的一层引号）
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+key = sys.argv[2] if len(sys.argv) > 2 else ""
+try:
+    d = json.loads(raw)
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(key)
+if v is None:
+    v = ""
+elif v is True:
+    v = "true"
+elif v is False:
+    v = "false"
+else:
+    v = str(v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("\"", "'"):
+        v = v[1:-1]
+print(v)
+PY
+}
+
+_payload_msg() {  # $1=JSON → message（压成一行，给日志/回执用）
+  python3 - "$1" <<'PY'
+import json, sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+try:
+    d = json.loads(raw)
+except Exception:
+    print(""); raise SystemExit(0)
+print((d.get("message") or "").replace("\t", " ").replace("\n", " "))
+PY
+}
+
 main() {
-  _validate
+  # ---- 阶段 A：逐预设"解析 + 校验"（零副作用）；任一档不合法 → 整体退 2，一个节点都不建 ----
+  local p i tag port action hop_start="" created=0 reused=0 fail=0 first_rc=0 snap=""
+  local skipped_json="[]"
+  for p in "${RUN_PRESETS[@]}"; do
+    _apply_layers "$p"
+    _validate
+  done
   _cdn_gate
   preflight
-  resolve_cert
 
-  if [[ -z "$(V LISTEN_HOST)" ]]; then
-    case "$(V TIER)" in
-      loopback) VAL[LISTEN_HOST]="127.0.0.1"; SRC[LISTEN_HOST]="tier=loopback" ;;
-      public)   VAL[LISTEN_HOST]="";         SRC[LISTEN_HOST]="tier=public(双栈 wildcard :端口)" ;;
-    esac
+  # ---- 证书：hy2 是 TLS-only 单协议 → 证书是**整单前置**，不是逐档条件 ----
+  if ! resolve_cert; then
+    local sj="[" _why="缺证书/域名：本内核每一档都走 TLS，没有证书一档也装不了"
+    for p in "${RUN_PRESETS[@]}"; do
+      sj+="{\"preset\":\"$p\",\"proto\":\"hysteria2\",\"reason\":\"$_why\"},"
+    done
+    skipped_json="${sj%,}]"
+    err "错误[NEED_MANUAL]: ${CERT_ERR:-$_why}"
+    if [[ "$PROFILE_MODE" == "1" ]]; then
+      err "（--profile $PROFILE 的每一档都已记进 data.skipped，整单未安装）"
+    fi
+    _emit 0 "NEED_MANUAL" "缺证书/域名：本内核所有预设都需证书，整单未安装" \
+          "$(_data_json "$_CDN_JSON" 0 0 "none" "$skipped_json")"
+    exit 6
   fi
 
-  OBFS_PW=""
-  if [[ "$(V OBFS)" == "auto" ]]; then
-    OBFS_PW="$(_gen_obfs_pw)"
-    [[ -n "$OBFS_PW" ]] || _fail "INTERNAL" "生成 obfs 密码失败" 1 '{"step":"obfs"}'
-  fi
-
-  local snap="" i tag port action hop_start="" created=0 reused=0 fail=0 first_rc=0
   local AUTO_MIN; AUTO_MIN="$(V PORT_MIN)"
   snap="$(_nodes_snapshot)" || snap=""
-  if [[ -n "$(V HOP)" ]]; then
-    local _h; _h="$(V HOP)"; hop_start="${_h%%-*}"
-  fi
 
   [[ "$DRY_RUN" == "1" ]] && _dry_head
 
-  for ((i = 1; i <= $(V COUNT); i++)); do
-    tag="$(_mk_tag "$i")"
-    action="create"
-    port=""
+  for p in "${RUN_PRESETS[@]}"; do
+    _apply_layers "$p"
+    CUR_PRESET="$p"
+    _gen_obfs_for_preset
+    hop_start=""
+    if [[ -n "$(V HOP)" ]]; then
+      local _h; _h="$(V HOP)"; hop_start="${_h%%-*}"
+    fi
+    if (( ${#RUN_PRESETS[@]} > 1 )); then
+      log ""
+      log "---- [$p] tier=$(V TIER) ｜ $(_preset_desc "$p") ----"
+    fi
+    for ((i = 1; i <= $(V COUNT); i++)); do
+      tag="$(_mk_tag "$i")"
+      action="create"
+      port=""
 
-    # ---- 幂等：同 tag 已存在 ----
-    if [[ -n "$snap" ]] && _node_exists "$snap" "$tag"; then
-      if [[ "$(V ON_EXIST)" == "reuse" ]]; then
-        port="$(_node_port_of "$snap" "$tag")"
-        local efile elisten; efile="$(_node_file_of "$snap" "$tag")"; elisten="$(_node_listen_of "$snap" "$tag")"
-        log "[$i/$(V COUNT)] $tag 已存在 → 复用（不重建、不重新生成凭据）端口=${port:-?}"
-        _add_result "$tag" "${port:-0}" "reused" "true" "" "$efile" "$elisten" "false" \
+      # ---- 幂等：同 tag 已存在 ----
+      if [[ -n "$snap" ]] && _node_exists "$snap" "$tag"; then
+        if [[ "$(V ON_EXIST)" == "reuse" ]]; then
+          port="$(_node_port_of "$snap" "$tag")"
+          local efile elisten; efile="$(_node_file_of "$snap" "$tag")"; elisten="$(_node_listen_of "$snap" "$tag")"
+          log "[$i/$(V COUNT)] $tag 已存在 → 复用（不重建、不重新生成凭据）端口=${port:-?}"
+          _add_result "$tag" "${port:-0}" "reused" "true" "" "$efile" "$elisten" "false" \
+            "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" \
+            "复用: 保持原凭据（未改动任何配置）" "[]"
+          reused=$((reused + 1))
+          [[ "$DRY_RUN" == "1" ]] && _dry_node "$i" "$tag" "${port:-?}" "reuse"
+          continue
+        fi
+        action="recreate"
+      fi
+
+      # ---- 端口 ----
+      if [[ -n "$hop_start" ]]; then
+        port="$hop_start"
+        [[ -n "$(V PORT)" ]] && port="$(V PORT)"
+      elif [[ -n "$(V PORT)" ]]; then
+        port="$(V PORT)"
+        (( $(V COUNT) > 1 )) && port=$((port + i - 1))
+        if (( port > 65535 )); then
+          _add_result "$tag" "0" "$action" "false" "端口超出 65535（--port 加序号溢出）" "" "" "false" "" "" "" "" "" "[]"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=2
+          continue
+        fi
+      else
+        local prc=0
+        port="$(_pick_free_port_from "$AUTO_MIN")" || prc=$?
+        if ((prc != 0)) || [[ -z "$port" ]]; then
+          log "[$i/$(V COUNT)] $tag 自动挑端口失败（kctl server ports free rc=$prc）"
+          _add_result "$tag" "0" "$action" "false" "自动挑空闲端口失败（rc=$prc）" "" "" "false" "" "" "" "" "" "[]"
+          fail=$((fail + 1))
+          [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "${prc:-1}")"
+          continue
+        fi
+        # 下一个节点从这个端口之后开始找：一批节点端口不重样（否则 dry-run 会重复报同一个端口）
+        AUTO_MIN=$((port + 1))
+      fi
+
+      # 显式端口：kctl 的 create 只写配置不查占用（占用要到 start 才炸），
+      # 所以先用它的只读探测（server ports free）挡一道 → 契约 §8 ⑦ 的「占用端口退 4」
+      if [[ -n "$hop_start" || -n "$(V PORT)" ]]; then
+        local _probe_port _prc
+        if [[ -n "$hop_start" ]]; then _probe_port="$hop_start"; else _probe_port="$(V PORT)"; fi
+        (( $(V COUNT) > 1 )) && [[ -z "$hop_start" ]] && _probe_port=$((_probe_port + i - 1))
+        (( _probe_port <= 65535 )) && _probe_port_free "$_probe_port"; _prc=$?
+        if ((_prc == 5)); then
+          log "[$i/$(V COUNT)] $tag 端口 $_probe_port 已被占用 → 冲突，未创建任何文件"
+          _add_result "$tag" "$_probe_port" "create" "false" "端口 $_probe_port 已被占用（kctl server ports free 探测为 CONFLICT）" "" "" "false" \
+            "" "" "" "" "" "[]"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=4
+          continue
+        elif ((_prc != 0)); then
+          log "[$i/$(V COUNT)] $tag 端口探测失败（rc=$_prc）"
+          _add_result "$tag" "$_probe_port" "create" "false" "端口占用探测失败（rc=$_prc）" "" "" "false" \
+            "" "" "" "" "" "[]"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$_prc")"
+          continue
+        fi
+      fi
+
+      if [[ -n "$hop_start" ]]; then
+        PORT_SRC_DESC="端口跳跃起点（--hop）"
+      elif [[ -n "$(V PORT)" ]]; then
+        PORT_SRC_DESC="显式端口（来源:${SRC[PORT]}）"
+      else
+        PORT_SRC_DESC="自动挑空闲端口（kctl server ports free）"
+      fi
+      _build_argv "$tag" "$port"
+      local argvjson; argvjson="$(_obfs_masked)"
+
+      # ---- dry-run ----
+      if [[ "$DRY_RUN" == "1" ]]; then
+        PLAN_CMD_CUR="$(_argv_display "${ARGV[@]}")"
+        PLAN_SRC_CUR="$(printf '%s\n' "${AV_SRC[@]}")"
+        _add_result "$tag" "$port" "$action" "true" "" "" "" \
+          "$([[ -n "$(V OBFS)" ]] && echo true || echo false)" \
           "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" \
-          "复用: 保持原凭据（未改动任何配置）" "[]"
-        reused=$((reused + 1))
-        [[ "$DRY_RUN" == "1" ]] && _dry_node "$i" "$tag" "${port:-?}" "reuse"
+          "$CERT_SRC_DESC" "$argvjson"
+        _dry_node "$i" "$tag" "$port" "$action"
         continue
       fi
-      action="recreate"
-    fi
 
-    # ---- 端口 ----
-    if [[ -n "$hop_start" ]]; then
-      port="$hop_start"
-      [[ -n "$(V PORT)" ]] && port="$(V PORT)"
-    elif [[ -n "$(V PORT)" ]]; then
-      port="$(V PORT)"
-      (( $(V COUNT) > 1 )) && port=$((port + i - 1))
-      if (( port > 65535 )); then
-        _add_result "$tag" "0" "$action" "false" "端口超出 65535（--port 加序号溢出）" "" "" "false" "" "" "" "" "" "[]"
-        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=2
+      # ---- recreate：先备份再删（删前必须能回滚）----
+      if [[ "$action" == "recreate" ]]; then
+        local backup_dir
+        if ! backup_dir="$(_backup_node "$tag")"; then
+          log "[$i/$(V COUNT)] $tag 备份失败 → 拒绝删除重建"
+          _add_result "$tag" "$port" "$action" "false" "备份失败，拒绝删除重建（节点未动）" "" "" "false" \
+            "" "" "" "" "" "$argvjson"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=6
+          continue
+        fi
+        log "[$i/$(V COUNT)] $tag 已备份: $backup_dir → 删除重建"
+        local del_out del_rc
+        del_out="$(_kctl_json server node delete --name "$tag")"; del_rc=$?
+        if ((del_rc != 0)); then
+          log "[$i/$(V COUNT)] $tag 删除旧节点失败（rc=$del_rc）"
+          _add_result "$tag" "$port" "$action" "false" "recreate 删除旧节点失败（rc=$del_rc）" "" "" "false" \
+            "" "" "" "" "" "$argvjson"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$del_rc")"
+          continue
+        fi
+      fi
+
+      # ---- 建节点：唯一真源 kctl server node create ----
+      log "[$i/$(V COUNT)] $tag 创建中: port=$port"
+      local out rc
+      out="$(_kctl_json "${ARGV[@]}")"; rc=$?
+      if ((rc != 0)); then
+        local pmsg ours
+        pmsg="$(_payload_msg "$out")"
+        ours="$(_kctl_rc_to_ours "$rc")"
+        [[ -z "$pmsg" ]] && pmsg="kctl server node create 失败（rc=$rc）"
+        log "[$i/$(V COUNT)] $tag 失败: $pmsg（kctl rc=$rc → 契约码 $ours）"
+        _add_result "$tag" "$port" "$action" "false" "$pmsg" "" "" \
+          "$([[ -n "$(V OBFS)" ]] && echo true || echo false)" \
+          "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" "$CERT_SRC_DESC" "$argvjson"
+        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$ours"
         continue
       fi
-    else
-      local prc=0
-      port="$(_pick_free_port_from "$AUTO_MIN")" || prc=$?
-      if ((prc != 0)) || [[ -z "$port" ]]; then
-        log "[$i/$(V COUNT)] $tag 自动挑端口失败（kctl server ports free rc=$prc）"
-        _add_result "$tag" "0" "$action" "false" "自动挑空闲端口失败（rc=$prc）" "" "" "false" "" "" "" "" "" "[]"
-        fail=$((fail + 1))
-        [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "${prc:-1}")"
+
+      # ---- 只取白名单字段（回执里绝不含 client_yaml/凭据/证书路径）----
+      local fields; fields="$(_payload_fields "$out")"
+      _jget() { _payload_get "$fields" "$1"; }
+      local f_file f_listen f_lh f_cmode f_cong f_bbrp f_bw f_obfs f_port
+      f_file="$(_jget file)"; f_listen="$(_jget listen)"; f_lh="$(_jget listen_host)"
+      f_cmode="$(_jget cert_mode)"
+      f_cong="$(_jget congestion)"; f_bbrp="$(_jget bbr_profile)"; f_bw="$(_jget bandwidth)"
+      f_obfs="$(_jget obfs)"; f_port="$(_jget port)"
+      [[ -n "$f_port" ]] && port="$f_port"
+      # listen 兜底：kctl 回执里 listen 有时被多包一层引号，取不到就用 listen_host + port 拼
+      [[ -z "$f_listen" && -n "$f_lh" ]] && f_listen="$f_lh:$port"
+      [[ -z "$f_listen" ]] && f_listen=":$port"
+
+      # ---- 启起来：kctl server node start（面板 node_ctl_core 唯一实现，幂等且复核 active）----
+      local sout src2
+      sout="$(_kctl_json server node start --name "$tag")"; src2=$?
+      if ((src2 != 0)); then
+        local smsg bind_conflict=0 ours
+        smsg="$(_payload_msg "$sout")"
+        case "$smsg" in
+          *"address already in use"*|*"已被占用"*) bind_conflict=1 ;;
+        esac
+        ours="$(_kctl_rc_to_ours "${src2:-1}")"
+        ((bind_conflict == 1)) && ours=4
+        # 本次新建却起不来：删掉，别把半死节点留在机器上
+        local cleaned="回滚失败，节点仍在" bnote=""
+        if _kctl_json server node delete --name "$tag" >/dev/null 2>&1; then cleaned="已删除本次新建的半成品节点"; fi
+        ((bind_conflict == 1)) && bnote="（端口冲突）"
+        log "[$i/$(V COUNT)] $tag 启动失败${bnote}，$cleaned: ${smsg:-rc=$src2}"
+        _add_result "$tag" "$port" "rolled-back" "false" \
+          "启动失败${bnote}: ${smsg:-rc=$src2}；$cleaned" \
+          "" "" "${f_obfs:-false}" "$f_cong" "$f_bbrp" "$f_bw" "$f_cmode" \
+          "$CERT_SRC_DESC" "$argvjson"
+        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$ours"
         continue
       fi
-      # 下一个节点从这个端口之后开始找：一批节点端口不重样（否则 dry-run 会重复报同一个端口）
-      AUTO_MIN=$((port + 1))
-    fi
 
-    # 显式端口：kctl 的 create 只写配置不查占用（占用要到 start 才炸），
-    # 所以先用它的只读探测（server ports free）挡一道 → 契约 §8 ⑦ 的「占用端口退 4」
-    if [[ -n "$hop_start" || -n "$(V PORT)" ]]; then
-      local _probe_port _prc
-      if [[ -n "$hop_start" ]]; then _probe_port="$hop_start"; else _probe_port="$(V PORT)"; fi
-      (( $(V COUNT) > 1 )) && [[ -z "$hop_start" ]] && _probe_port=$((_probe_port + i - 1))
-      (( _probe_port <= 65535 )) && _probe_port_free "$_probe_port"; _prc=$?
-      if ((_prc == 5)); then
-        log "[$i/$(V COUNT)] $tag 端口 $_probe_port 已被占用 → 冲突，未创建任何文件"
-        _add_result "$tag" "$_probe_port" "create" "false" "端口 $_probe_port 已被占用（kctl server ports free 探测为 CONFLICT）" "" "" "false" \
-          "" "" "" "" "" "[]"
-        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=4
-        continue
-      elif ((_prc != 0)); then
-        log "[$i/$(V COUNT)] $tag 端口探测失败（rc=$_prc）"
-        _add_result "$tag" "$_probe_port" "create" "false" "端口占用探测失败（rc=$_prc）" "" "" "false" \
-          "" "" "" "" "" "[]"
-        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$_prc")"
-        continue
-      fi
-    fi
-
-    if [[ -n "$hop_start" ]]; then
-      PORT_SRC_DESC="端口跳跃起点（--hop）"
-    elif [[ -n "$(V PORT)" ]]; then
-      PORT_SRC_DESC="显式端口（来源:${SRC[PORT]}）"
-    else
-      PORT_SRC_DESC="自动挑空闲端口（kctl server ports free）"
-    fi
-    _build_argv "$tag" "$port"
-    local argvjson; argvjson="$(_obfs_masked)"
-
-    # ---- dry-run ----
-    if [[ "$DRY_RUN" == "1" ]]; then
-      PLAN_CMD_CUR="$(_argv_display "${ARGV[@]}")"
-      PLAN_SRC_CUR="$(printf '%s\n' "${AV_SRC[@]}")"
-      _add_result "$tag" "$port" "$action" "true" "" "" "" \
-        "$([[ -n "$(V OBFS)" ]] && echo true || echo false)" \
-        "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" \
-        "$CERT_SRC_DESC" "$argvjson"
-      _dry_node "$i" "$tag" "$port" "$action"
-      continue
-    fi
-
-    # ---- recreate：先备份再删（删前必须能回滚）----
-    if [[ "$action" == "recreate" ]]; then
-      local backup_dir
-      if ! backup_dir="$(_backup_node "$tag")"; then
-        log "[$i/$(V COUNT)] $tag 备份失败 → 拒绝删除重建"
-        _add_result "$tag" "$port" "$action" "false" "备份失败，拒绝删除重建（节点未动）" "" "" "false" \
-          "" "" "" "" "" "$argvjson"
-        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=6
-        continue
-      fi
-      log "[$i/$(V COUNT)] $tag 已备份: $backup_dir → 删除重建"
-      local del_out del_rc
-      del_out="$(_kctl_json server node delete --name "$tag")"; del_rc=$?
-      if ((del_rc != 0)); then
-        log "[$i/$(V COUNT)] $tag 删除旧节点失败（rc=$del_rc）"
-        _add_result "$tag" "$port" "$action" "false" "recreate 删除旧节点失败（rc=$del_rc）" "" "" "false" \
-          "" "" "" "" "" "$argvjson"
-        fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$del_rc")"
-        continue
-      fi
-    fi
-
-    # ---- 建节点：唯一真源 kctl server node create ----
-    log "[$i/$(V COUNT)] $tag 创建中: port=$port"
-    local out rc
-    out="$(_kctl_json "${ARGV[@]}")"; rc=$?
-    if ((rc != 0)); then
-      local pmsg ours
-      pmsg="$(printf '%s' "$out" | python3 -c '
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: raise SystemExit(0)
-print((d.get("message") or "").replace("\t"," ").replace("\n"," "))')"
-      ours="$(_kctl_rc_to_ours "$rc")"
-      [[ -z "$pmsg" ]] && pmsg="kctl server node create 失败（rc=$rc）"
-      log "[$i/$(V COUNT)] $tag 失败: $pmsg（kctl rc=$rc → 契约码 $ours）"
-      _add_result "$tag" "$port" "$action" "false" "$pmsg" "" "" \
-        "$([[ -n "$(V OBFS)" ]] && echo true || echo false)" \
-        "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" "$CERT_SRC_DESC" "$argvjson"
-      fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$ours"
-      continue
-    fi
-
-    # ---- 只取白名单字段（回执里绝不含 client_yaml/凭据/证书路径）----
-    local fields="{}"; fields="$(printf '%s' "$out" | python3 -c '
-import json, sys
-try: d = json.load(sys.stdin)
-except Exception: raise SystemExit(0)
-data = d.get("data") or {}
-keep = {k: data[k] for k in ("file","listen","listen_host","unit","cert_mode","congestion","bbr_profile","bandwidth","obfs","port") if k in data}
-print(json.dumps(keep, ensure_ascii=False))')"
-    _jget() {  # $1=key → 取 kctl payload 的白名单字段，去掉多包的一层引号
-      local v
-      v="$(printf '%s' "$fields" | python3 -c '
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: raise SystemExit(0)
-v=d.get(sys.argv[1])
-if v is None: v=""
-elif v is True: v="true"
-elif v is False: v="false"
-else: v=str(v).strip()
-print(v)' "$1")"
-      v="${v#\"}"; v="${v%\"}"
-      printf '%s' "$v"
-    }
-    local f_file f_listen f_lh f_cmode f_cong f_bbrp f_bw f_obfs f_port
-    f_file="$(_jget file)"; f_listen="$(_jget listen)"; f_lh="$(_jget listen_host)"
-    f_cmode="$(_jget cert_mode)"
-    f_cong="$(_jget congestion)"; f_bbrp="$(_jget bbr_profile)"; f_bw="$(_jget bandwidth)"
-    f_obfs="$(_jget obfs)"; f_port="$(_jget port)"
-    [[ -n "$f_port" ]] && port="$f_port"
-    # listen 兜底：kctl 回执里 listen 有时被多包一层引号，取不到就用 listen_host + port 拼
-    [[ -z "$f_listen" && -n "$f_lh" ]] && f_listen="$f_lh:$port"
-    [[ -z "$f_listen" ]] && f_listen=":$port"
-
-    # ---- 启起来：kctl server node start（面板 node_ctl_core 唯一实现，幂等且复核 active）----
-    local sout src2
-    sout="$(_kctl_json server node start --name "$tag")"; src2=$?
-    if ((src2 != 0)); then
-      local smsg bind_conflict=0 ours
-      smsg="$(printf '%s' "$sout" | python3 -c '
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: raise SystemExit(0)
-print((d.get("message") or "").replace("\t"," ").replace("\n"," "))')"
-      case "$smsg" in
-        *"address already in use"*|*"已被占用"*) bind_conflict=1 ;;
-      esac
-      ours="$(_kctl_rc_to_ours "${src2:-1}")"
-      ((bind_conflict == 1)) && ours=4
-      # 本次新建却起不来：删掉，别把半死节点留在机器上
-      local cleaned="回滚失败，节点仍在" bnote=""
-      if _kctl_json server node delete --name "$tag" >/dev/null 2>&1; then cleaned="已删除本次新建的半成品节点"; fi
-      ((bind_conflict == 1)) && bnote="（端口冲突）"
-      log "[$i/$(V COUNT)] $tag 启动失败${bnote}，$cleaned: ${smsg:-rc=$src2}"
-      _add_result "$tag" "$port" "rolled-back" "false" \
-        "启动失败${bnote}: ${smsg:-rc=$src2}；$cleaned" \
-        "" "" "${f_obfs:-false}" "$f_cong" "$f_bbrp" "$f_bw" "$f_cmode" \
-        "$CERT_SRC_DESC" "$argvjson"
-      fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$ours"
-      continue
-    fi
-
-    log "[$i/$(V COUNT)] $tag 完成: ${f_listen:-:$port}"
-    _add_result "$tag" "$port" "$action" "true" "" "$f_file" "$f_listen" \
-      "${f_obfs:-false}" "$f_cong" "$f_bbrp" "$f_bw" "$f_cmode" "$CERT_SRC_DESC" "$argvjson"
-    created=$((created + 1))
+      log "[$i/$(V COUNT)] $tag 完成: ${f_listen:-:$port}"
+      _add_result "$tag" "$port" "$action" "true" "" "$f_file" "$f_listen" \
+        "${f_obfs:-false}" "$f_cong" "$f_bbrp" "$f_bw" "$f_cmode" "$CERT_SRC_DESC" "$argvjson"
+      created=$((created + 1))
+    done
   done
 
   # ---- 收尾 ----
@@ -1193,13 +1447,28 @@ print((d.get("message") or "").replace("\t"," ").replace("\n"," "))')"
   if [[ "$(V TIER)" == "loopback" ]]; then
     cdnjson='{"mode":"off","applied":false,"host":"none","snippet":"","existing_sites":[],"upstream":"127.0.0.1","verify":{"http_code":null},"reason":"未请求入口改造；tier=loopback 已适合同机入口回源"}'
   fi
-  local data; data="$(_data_json "$cdnjson" "$created" "$fail" "$service")"
+  local data; data="$(_data_json "$cdnjson" "$created" "$fail" "$service" "$skipped_json")"
 
   if [[ "$DRY_RUN" == "1" ]]; then
     log ""
     log "[dry-run] 结束：以上均未执行。"
-    _emit 1 "OK" "planned" "$data"
-    exit 0
+    if ((fail == 0)); then
+      _emit 1 "OK" "planned" "$data"
+      exit 0
+    fi
+    # 计划阶段就失败（挑不到端口等）→ 不许报 ok:true
+    local dcode="INTERNAL"
+    case "$first_rc" in
+      2) dcode="INVALID_ARGUMENT" ;;
+      3) dcode="UNSUPPORTED" ;;
+      4) dcode="CONFLICT" ;;
+      6) dcode="NEED_MANUAL" ;;
+      *) dcode="INTERNAL" ;;
+    esac
+    ((first_rc != 0)) || first_rc=1
+    log "结果: 有 $fail 个节点无法规划 → 退出码 $first_rc"
+    _emit 0 "$dcode" "dry-run 计划失败: $fail 个节点无法规划" "$data"
+    exit "$first_rc"
   fi
 
   if ((fail == 0)); then
