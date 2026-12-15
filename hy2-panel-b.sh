@@ -19,6 +19,23 @@ CORE_ARCH=$(arch)
 INSTALL_DIR="${INSTALL_DIR:-/root/catmi/hy2}"
 
 # =========================================================
+# 无交互预设安装产物 (install-preset.sh / presets/ / tools/check_preset_install.sh)
+#
+# hy2 是四核里唯一没有 install.sh 的：安装入口就是本面板（curl 后直接跑、本身
+# 不落盘），所以仓库根新加的分发文件不会自动出现在安装根。这里在交互启动时
+# 幂等补齐（源优先本地检出，其次 GitHub raw）；失败只 warn，绝不挡面板。
+# 文件清单只在 HY2_DIST_FILES 维护一份（相对路径:权限）。
+# =========================================================
+HY2_DIST_BASE="${HY2_DIST_BASE:-https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main}"
+HY2_DIST_FILES=(
+  "install-preset.sh:755"
+  "presets/defaults.conf:644"
+  "presets/profiles.conf:644"
+  "presets/_README.md:644"
+  "tools/check_preset_install.sh:755"
+)
+
+# =========================================================
 # 节点配置目录 (生产固定 /etc/hysteria, 与 systemd 单元 hysteria-server@.service 的约定)
 # HY2_ETC 只作为可测试性挂钩: 手工/生产不设置 → /etc/hysteria (行为与旧版完全一致);
 # kctl.sh 在 HY2_ROOT 伪根下调用机器入口时把它指向 $HY2_ROOT/etc/hysteria。
@@ -1546,6 +1563,87 @@ CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"
     print_info "已生成自签证书 (CN=${domain})"
 }
 
+# ---------- 无交互预设安装产物的根分发自铺 ----------
+#
+# 为什么是"自铺"而不是加进某个 manifest: hy2 没有 install.sh（见 docs/PROJECT.md
+# §3），安装入口就是本面板；面板由 curl 执行，不落盘，所以仓库根文件不会自动
+# 出现在 $INSTALL_DIR。全新装机/整机重装后靠这里补齐；幂等，已就位就不联网。
+_hy2_dist_self_dir() {
+    local s="${BASH_SOURCE[0]:-$0}" d
+    d="$(cd -P "$(dirname "$s")" 2>/dev/null && pwd)" || return 1
+    printf '%s' "$d"
+}
+
+_hy2_dist_local_src() {
+    local d self=""
+    self="$(_hy2_dist_self_dir 2>/dev/null || true)"
+    for d in "${HY2_DIST_SRC:-}" "$self" "$INSTALL_DIR/src-upstream" "$PWD"; do
+        [[ -n "$d" && -f "$d/install-preset.sh" && -f "$d/presets/defaults.conf" ]] || continue
+        # 必须是本内核的 install-preset.sh（PWD 可能是别的内核仓库的检出）。
+        grep -q '^PROJECT="hysteria2"$' "$d/install-preset.sh" 2>/dev/null \
+            && { printf '%s' "$d"; return 0; }
+    done
+    return 1
+}
+
+hy2_sync_dist_files() {
+    local srcroot="" rel spec mode dst tmp src need=0
+    srcroot="$(_hy2_dist_local_src 2>/dev/null || true)"
+
+    # 先快速判断有没有要补/要更新的；都齐了就零网络、零写入返回。
+    for spec in "${HY2_DIST_FILES[@]}"; do
+        rel="${spec%:*}"; dst="$INSTALL_DIR/$rel"
+        if [[ -f "$dst" ]]; then
+            [[ -n "$srcroot" ]] || continue
+            cmp -s "$srcroot/$rel" "$dst" 2>/dev/null && continue
+        fi
+        need=1; break
+    done
+    (( need )) || return 0
+
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/hy2-dist.XXXXXX")" || {
+        print_warning "跳过预设分发文件补齐：建不了临时目录（不影响面板）"
+        return 1
+    }
+
+    for spec in "${HY2_DIST_FILES[@]}"; do
+        rel="${spec%:*}"; mode="${spec##*:}"; dst="$INSTALL_DIR/$rel"
+        src=""
+        if [[ -n "$srcroot" ]]; then
+            src="$srcroot/$rel"
+            [[ -f "$dst" ]] && cmp -s "$src" "$dst" 2>/dev/null && continue
+        else
+            # 远程模式只补缺，不主动覆盖已有版本（避免每次启动都联网改文件）。
+            [[ -f "$dst" ]] && continue
+            mkdir -p "$tmp/$(dirname "$rel")" 2>/dev/null
+            src="$tmp/$rel"
+            if ! curl -fsSL --connect-timeout 8 --max-time 45 -H 'Cache-Control: no-cache' \
+                 "$HY2_DIST_BASE/$rel" -o "$src" 2>/dev/null || [[ ! -s "$src" ]]; then
+                print_warning "预设分发文件没取到: $rel（下次启动会再试）"
+                src=""; continue
+            fi
+        fi
+        [[ -n "$src" && -f "$src" ]] || { print_warning "预设分发文件不存在: $rel"; continue; }
+        case "$rel" in
+            *.sh) bash -n "$src" 2>/dev/null \
+                      || { print_warning "预设分发文件语法不过: $rel（跳过）"; continue; } ;;
+        esac
+        mkdir -p "$(dirname "$dst")" 2>/dev/null \
+            || { print_warning "预设分发目录建不了: $(dirname "$dst")"; continue; }
+        local _t="$(dirname "$dst")/.$(basename "$dst").new.$$"
+        if cp -f "$src" "$_t" 2>/dev/null \
+           && chmod "$mode" "$_t" 2>/dev/null \
+           && mv -f "$_t" "$dst" 2>/dev/null; then
+            print_info "预设分发文件已就位: $dst"
+        else
+            rm -f "$_t" 2>/dev/null
+            print_warning "预设分发文件落地失败: $rel"
+        fi
+    done
+    rm -rf "$tmp" 2>/dev/null
+    return 0
+}
+
 # 创建快捷方式 (必须指向本脚本 hy2-panel-b.sh —— 旧版 hy2-panel.sh 已停止迭代)
 #
 # 2026-12-10 (P1)：面板**每次启动**都无条件重写 /usr/local/bin/catmihy2 —— 这是
@@ -1618,6 +1716,8 @@ install_hysteria() {
     fi
 
     mkdir -p "$INSTALL_DIR"
+    # 整机初始化/重装也补齐预设分发文件（用户可能绕过服务端菜单直接进这里）。
+    hy2_sync_dist_files || true
 
     # 安装依赖
     if ! bash <(curl -fsSL --max-time 120 https://get.hy2.sh/); then
@@ -5734,6 +5834,10 @@ except Exception:
 
 
 server_menu() {
+    # 进服务端菜单时补齐无交互预设安装产物（全新装机/整机重装后 install-preset.sh
+    # 必须在安装根，PCC 的"按预设安装"才找得到）。已就位时零网络、零写入；失败只
+    # warn，绝不挡菜单。不进 main 的 client 分支，机器入口(kctl)也不走这里。
+    hy2_sync_dist_files || true
     while true; do
         echo -e "
   ${GREEN}服务端${PLAIN} (这台机器开放的 HY2 入口)
