@@ -5833,6 +5833,31 @@ except Exception:
 }
 
 
+# 按预设安装（无交互 install-preset.sh 的终端入口）
+#   - 档位清单来自 install-preset.sh 自己的 --list-profiles（面板不维护第二份组合表）；
+#   - 空回车 = recommended（与 PCC / 契约默认一致）；q = 取消；
+#   - 显式 </dev/null：install-preset.sh 本身不读 stdin，这里再兜一层，避免面板终端被下游脚本读走；
+#   - 不加 --json：人类菜单要读日志，JSON 只给 PCC / CI；
+#   - 不在这里 pause：server_menu 每轮末尾已有「按回车键继续...」。
+preset_install_menu() {
+    local ips="$INSTALL_DIR/install-preset.sh" p
+    if [[ ! -f "$ips" ]]; then
+        print_error "找不到 $ips（进服务端菜单会自动补齐；也可重跑面板或手动放置分发文件）"
+        return 0
+    fi
+    echo "  档位: minimal / recommended / loopback / full（完整清单: bash $ips --list-profiles）"
+    read -r -p "请选择档位（回车=recommended；q=取消）: " p \
+        || { echo "  输入被中断，已取消"; return 0; }
+    case "$p" in
+        q|Q) echo "  已取消"; return 0 ;;
+        "") p=recommended ;;
+    esac
+    bash "$ips" --profile "$p" </dev/null
+    local rc=$?
+    ((rc == 0)) || print_warning "install-preset 退出码 $rc（见上面的错误信息）"
+    return 0
+}
+
 server_menu() {
     # 进服务端菜单时补齐无交互预设安装产物（全新装机/整机重装后 install-preset.sh
     # 必须在安装根，PCC 的"按预设安装"才找得到）。已就位时零网络、零写入；失败只
@@ -5848,10 +5873,11 @@ server_menu() {
   ${GREEN}4.${PLAIN} 查看客户端配置 (Clash / 分享链接)
   ${GREEN}5.${PLAIN} 分流管理 (ACL / 出站)
   ${GREEN}6.${PLAIN} 防火墙与端口 (查看/放行/撤销 + 找空闲端口)
+  ${GREEN}7.${PLAIN} 按预设安装 (install-preset.sh · profile 一整套)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
-  (整机初始化 / 重装 默认节点 在 4.系统与内核 → 2)"
-        read -p "请输入选项 [0-6]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+  (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
+        read -p "请输入选项 [0-7]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -5860,6 +5886,7 @@ server_menu() {
             4) client_menu ;;
             5) shunt_menu ;;
             6) firewall_menu ;;
+            7) preset_install_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo

@@ -14,6 +14,7 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 
 ## 怎么测
 - `bash tests/test_panel_server_status.sh`（面板状态）
+- `bash tools/check_preset_install.sh`（install-preset 契约门禁：profile/cdn/…）
 - kctl 自检：`bash kctl.sh capabilities --json` / `bash kctl.sh server doctor --json`
 
 真机验证在**测试服务器**上做（`ssh <测试机>`），不要在开发工作站跑批量/长时间测试。

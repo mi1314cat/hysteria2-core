@@ -33,6 +33,28 @@ bash hy2-panel-b.sh          # 无参数 / 未知参数 → 主菜单（旧行�
 
 > 角色直达进入的菜单按 `0` 返回即退出面板（服务端/客户端菜单自身是循环体）。
 
+## 无交互预设安装（PCC / 终端 / CI）
+
+安装根自带 `install-preset.sh` 与 `presets/`，一条命令按 profile 装一整套（**全程不读 stdin**，
+日志走 stderr；加 `--json` 时 stdout 只有一个 JSON 信封）：
+
+```bash
+bash /root/catmi/hy2/install-preset.sh --list-profiles                   # 列出档位及每档组合
+bash /root/catmi/hy2/install-preset.sh --profile recommended --dry-run   # 只打印将做什么，不落盘
+bash /root/catmi/hy2/install-preset.sh --profile recommended             # 真正安装
+bash /root/catmi/hy2/install-preset.sh -f my.conf --profile mine --json  # 自定义档位 / 机器调用
+```
+
+- 四个内置档位：`minimal`（default）/ `recommended`（default,obfs，默认档）/
+  `loopback`（cdn-friendly，只听 127.0.0.1，给本机 nginx/隧道回源）/
+  `full`（default,obfs,cdn-friendly,high-bandwidth）。`--profile` 与 `--preset` 互斥。
+- 面板入口：`主菜单 1 服务端 → 7 按预设安装`（空回车=recommended，q 取消）。
+- **边界**：hysteria2 走 UDP/QUIC，**过不了 nginx，也过不了 Cloudflare(Argo)**（两者只能反代
+  HTTP(S)）。所以 `--cdn nginx|argo` 在本内核一律退 3（协议层不支持）；`loopback` 只是"只听
+  127.0.0.1 的回源档"，`cdn-friendly` 这个名字是历史叫法，不要当 CDN 用；直连用 `--cdn off`。
+- `-f FILE` 可覆盖默认值（优先级高于 `presets/defaults.conf`）、也可声明自定义档位；完整选项看
+  `bash /root/catmi/hy2/install-preset.sh --help`。
+
 ## 统一 CLI（kctl.sh，供 PCC 等外部调用方使用）
 
 `kctl.sh` 是薄适配层：不实现配置生成，写命令转交面板既有函数（独立进程机器入口，不弹菜单）。

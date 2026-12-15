@@ -1174,6 +1174,46 @@ kctl server relay list` 同时给出 `index`（面板编号）和 `line`（物�
 
 ---
 
+### 3.31 无交互预设安装：`install-preset.sh --profile` 一整套（✅ 面板入口 + 文档）
+
+- **是什么**：不弹交互菜单，一条命令按 `profile` 串行装一整套预设节点。脚本在仓库根与安装根
+  `/root/catmi/hy2/install-preset.sh`，组合表在 `presets/profiles.conf`（**唯一真源**，面板不另存一份）。
+- **四档**（`--profile`）：
+
+  | 档位 | 组合 | 用途 |
+  |---|---|---|
+  | `minimal` | `default` | 最少能用 |
+  | `recommended` | `default,obfs` | 默认档（直连 + 公网抗探测） |
+  | `loopback` | `cdn-friendly` | 回源档：只听 `127.0.0.1`，给本机 nginx/隧道回源 |
+  | `full` | `default,obfs,cdn-friendly,high-bandwidth` | 全量 4 套 |
+
+  `--profile` 与 `--preset` 互斥（同时给退 2）；`--list-profiles` 只读打印同一份组合表。
+- **怎么用**：
+
+  ```bash
+  bash /root/catmi/hy2/install-preset.sh --list-profiles
+  bash /root/catmi/hy2/install-preset.sh --profile recommended --dry-run
+  bash /root/catmi/hy2/install-preset.sh --profile recommended
+  bash /root/catmi/hy2/install-preset.sh -f my.conf --profile mine --json
+  ```
+
+  `--dry-run` 只打印"会做什么 + 最终传给 kctl 的逐参数列表"，不建/不改/不重启；`--json` 时 stdout
+  只有一个 JSON 信封、人类日志全走 stderr；`-f FILE` 覆盖默认值（优先级高于 `presets/defaults.conf`）
+  并可声明自定义 `PROFILE_<名>`；脚本**全程不读 stdin**。
+- **终端入口**：`主菜单 1 服务端 → 7 按预设安装`。`hy2-panel-b.sh:preset_install_menu()` 提示四档
+  （`minimal/recommended/loopback/full`，另给 `--list-profiles`），空回车=recommended、`q`=取消、
+  read EOF 时安全返回；调用时显式 `</dev/null`、不加 `--json`，暂停由 `server_menu` 已有的
+  "按回车键继续"负责（入口函数不重复 pause）。
+- **自铺**：全新装机/整机重装后面板进 `server_menu` 时由 `hy2-panel-b.sh:hy2_sync_dist_files()`
+  把 `install-preset.sh` / `presets/` / `tools/check_preset_install.sh` 落到安装根；已就位时零网络、零写入。
+- **边界（hy2 走 UDP/QUIC）**：`--cdn nginx` 与 `--cdn argo` 在本内核一律退 3 —— nginx 与
+  Cloudflare(Argo) 只能反代 HTTP(S)，物理上转不了 QUIC；`loopback` 档的名字 `cdn-friendly`
+  是历史叫法，它只是"只听 `127.0.0.1` 的回源档"，不是"过 CDN"。直连用 `--cdn off`。
+- **门禁**：`bash tools/check_preset_install.sh`（真机 root；建节点/起 systemd 后校验契约
+  §8/§9.4/§10.5，结束删测试节点；需在测试机跑，不在工作站跑）。
+
+---
+
 <!-- VERIFY
 menu show_menu 1 server_menu
 menu show_menu 2 client_dashboard
@@ -1242,6 +1282,7 @@ menu shunt_menu 5 shunt_del_rule
 menu shunt_menu 6 shunt_clear
 menu shunt_menu 7 shunt_add_user_rule
 menu server_menu 6 firewall_menu
+menu server_menu 7 preset_install_menu
 menu firewall_menu 1 panel_kctl_run
 menu firewall_menu 2 panel_kctl_run
 menu firewall_menu 3 panel_kctl_run

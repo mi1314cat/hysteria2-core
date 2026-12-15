@@ -27,6 +27,9 @@
 ├── fast-hy2.sh         ← 快速装内核，不装面板
 ├── log.sh / unlog.sh   ← 给服务端加/撤 systemd 日志 drop-in（幂等）
 ├── VERSION             ← 项目版本（当前 2.1.6），与面板 banner 同源
+├── install-preset.sh   ← 无交互预设安装（--profile 一整套；契约 §10）
+├── presets/            ← defaults.conf / profiles.conf（四档组合表，唯一真源）
+├── tools/              ← check_preset_install.sh 等只读门禁脚本
 ├── README.md           ← 对外说明（命令面在这里，最全）
 ├── docs/
 │   ├── PROJECT.md            ← 本文
@@ -57,6 +60,20 @@ bash hy2-panel-b.sh            # 无参/未知参 → 主菜单（旧行为不�
 # 3) 装过面板的机器有快捷方式，参数透传
 catmihy2 server | catmihy2 client | catmihy2
 ```
+
+### 3.1 无交互预设安装（PCC / CI）
+
+```bash
+bash /root/catmi/hy2/install-preset.sh --list-profiles                   # 四档及每档组合
+bash /root/catmi/hy2/install-preset.sh --profile recommended --dry-run   # 只打印将做什么
+bash /root/catmi/hy2/install-preset.sh --profile recommended             # 真正安装
+bash /root/catmi/hy2/install-preset.sh -f my.conf --profile mine --json  # 自定义档 / 机器调用
+```
+
+`--profile minimal|recommended|loopback|full`（四档；`--profile` 与 `--preset` 互斥），
+`-f FILE` 覆盖默认值/追加自定义档，`--json` 给机器调用（stdout 单 JSON、日志 stderr）。
+hysteria2 走 UDP/QUIC，**nginx 与 Cloudflare(Argo) 都反代不了**：`--cdn nginx|argo` 在本内核
+一律退 3，`loopback` 只是只听 `127.0.0.1` 的回源档。面板入口：`1 服务端 → 7`。
 
 落地形态（生产机约定，别改）：
 
