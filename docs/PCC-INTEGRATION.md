@@ -82,6 +82,19 @@ $ bash kctl.sh server node export --name nope   → NOT_FOUND         exit 4
 | `server.shunt.outbound.add` / `rule.add` / `rule.delete` / `apply` / `clear` | 备份到 `/tmp/hy2-shunt-bak`，备份失败拒绝写；写完不重启 |
 | `client.import` / `remove` / `apply` / `lan set` | 客户端侧 |
 
+### 3.1 生命周期（非交互；kctl 转发面板 `__install` / `__uninstall`）
+
+| 命令 | 说明 |
+|---|---|
+| `server install [--source-dir DIR] [--skip-kernel] [--kernel-installer FILE\|URL] [--backup-dir DIR] [--log-file F] [--dry-run]` | 铺面板/kctl/presets（先备份被覆盖文件），再运行外部内核安装器（默认官方 `https://get.hy2.sh/`；`--skip-kernel` 只铺面板）。不创建节点、不启停服务。失败回滚本次写入的面板文件。 |
+| `server uninstall --yes-i-mean-it [--backup-dir DIR] [--log-file F] [--dry-run]` | 必须显式确认；先备份 `/etc/hysteria`/节点产物/二进制/HY2 unit，备份失败拒绝删除；停/禁用并删 HY2 自己的文件；保留面板/kctl/备份，不碰 nginx/用户外部证书/其它内核。 |
+| `status --json` / `capabilities --json` | 状态与能力。capabilities 的 `supported` 按运行时事实门控：未安装、缺二进制、缺面板、面板缺机器入口、缺 systemctl/防火墙工具 → `false` + `reason`；`data.installed/server_installed/client_installed/runtime{}` 给出判据。 |
+| `server upgrade [--to latest\|版本] [--dry-run]` | 内核更新的唯一机器入口（备份→校验→预检→替换→重启→验证→失败回滚；不自动升级）。 |
+
+**能力表不再硬编码 true**：`server.node.create/delete/firewall.allow/upgrade` 等在未安装机器上
+必须返回 `supported:false` + 明确原因；面板比 kctl 旧（缺机器入口）时同样 `false` 并指明
+缺哪个入口。PCC 侧只读 `supported`/`reason` 决定按钮，不要自己猜安装态。
+
 ## 4. 真实能力（对着 capabilities 读，别照抄想象）
 
 ### 4.1 `server.node.create`（since 2）

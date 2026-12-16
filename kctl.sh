@@ -261,21 +261,102 @@ PY
 
 # ------------------------------------------------------------------ capabilities
 _kctl_cmd_capabilities() {
-  local reason="HY2 由 SSH 手工管理，PCC 仅只读"
   # 用量数据开关（server.stats）按**真实依赖**门控: 缺二进制/缺节点 yaml/缺 python3/缺 systemctl → false + reason
   local _STATS_SUPPORTED="false" _STATS_SUPPORT_REASON=""
   _kctl_stats_support
-  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" "$_STATS_SUPPORTED" "$_STATS_SUPPORT_REASON" <<'PY'
+
+  # ---- 能力判定的运行时事实（不靠"这台机器装了 HY2 吗"的猜测）----
+  #   installed        = 兼容旧语义（二进制或 /etc/hysteria/*.yaml 任一存在）
+  #   server_installed = 服务端真能干活: 有内核二进制且 /etc/hysteria 已就绪（目录或节点 yaml）
+  #   client_installed = 有客户端配置 current.yaml
+  #   panel_markers    = 面板里实际存在的机器入口（面板比 kctl 旧时不假装有）
+  local _bin_path _installed="false" _server_installed="false" _client_installed="false"
+  local _nodes_yaml=0 _etc_dir _etc_exists="false" _panel_path="" _markers=""
+  local _systemctl="false" _curl="false" _openssl="false" _firewall_tool="false"
+  _bin_path="$(_kctl_bin_path)"
+  _kctl_is_installed && _installed="true"
+  _etc_dir="$(_kctl_etc_dir)"
+  [[ -d "$_etc_dir" ]] && _etc_exists="true"
+  local _f
+  for _f in "$_etc_dir"/*.yaml; do
+    [[ -f "$_f" ]] && _nodes_yaml=$((_nodes_yaml + 1))
+  done
+  if [[ -n "$_bin_path" && ( "$_nodes_yaml" -gt 0 || "$_etc_exists" == "true" ) ]]; then
+    _server_installed="true"
+  fi
+  [[ -f "$(_kctl_client_dir)/current.yaml" ]] && _client_installed="true"
+  command -v systemctl >/dev/null 2>&1 && _systemctl="true"
+  command -v curl >/dev/null 2>&1 && _curl="true"
+  command -v openssl >/dev/null 2>&1 && _openssl="true"
+  if command -v ufw >/dev/null 2>&1 || command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1; then
+    _firewall_tool="true"
+  fi
+  _panel_path="$(_hy2_panel_path 2>/dev/null || true)"
+  if [[ -n "$_panel_path" ]]; then
+    local _m
+    for _m in __node_create __node_delete __node_start __node_stop __node_restart \
+              __config_validate __auth_users __auth_creds __pick_hop_range \
+              __relay_mapping_add __relay_mapping_remove __relay_apply \
+              __shunt_outbound_add __shunt_rule_add __shunt_rule_del \
+              __shunt_apply __shunt_clear __client_lan_show \
+              client_lan_apply_core __install __uninstall; do
+      if grep -q -- "$_m" "$_panel_path" 2>/dev/null; then
+        _markers+="${_markers:+,}$_m"
+      fi
+    done
+  fi
+
+  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$_STATS_SUPPORTED" "$_STATS_SUPPORT_REASON" \
+    "$_installed" "$_server_installed" "$_client_installed" "$_bin_path" \
+    "$_nodes_yaml" "$_etc_exists" "$_panel_path" "$_markers" \
+    "$_systemctl" "$_curl" "$_firewall_tool" "$_openssl" <<'PY'
 import json, sys
-schema = int(sys.argv[1]); reason = sys.argv[2]
-stats_supported = sys.argv[3] == "true"; stats_reason = sys.argv[4]
-ro = {"supported": False, "reason": reason, "isolated": False}
+schema = int(sys.argv[1])
+stats_supported = sys.argv[2] == "true"; stats_reason = sys.argv[3]
+installed = sys.argv[4] == "true"
+server_installed = sys.argv[5] == "true"
+client_installed = sys.argv[6] == "true"
+bin_present = bool(sys.argv[7])
+nodes_yaml = int(sys.argv[8])
+etc_exists = sys.argv[9] == "true"
+panel_present = bool(sys.argv[10])
+markers = set(filter(None, sys.argv[11].split(",")))
+has_systemctl = sys.argv[12] == "true"
+has_curl = sys.argv[13] == "true"
+has_firewall_tool = sys.argv[14] == "true"
+has_openssl = sys.argv[15] == "true"
+ro = {"supported": False,
+      "reason": "该命令未提供：HY2 只提供服务端节点级服务控制（server node start|stop|restart）"
+                "与客户端 client lan；其余由原生面板/SSH 管理",
+      "isolated": False}
 iso = "HY2 没有来源/订阅概念：节点就是 /etc/hysteria/<name>.yaml，不按来源隔离（isolated 恒为 false）"
 cmds = {
     "version": {"supported": True, "since": 1},
     "status": {"supported": True, "since": 1},
     "capabilities": {"supported": True, "since": 1},
     "service.status": {"supported": True, "since": 1},
+    "server.install": {
+        "supported": True, "since": 16, "isolated": False, "isolation": iso,
+        "options": ["--install-dir", "--source-dir", "--skip-kernel",
+                    "--kernel-installer", "--backup-dir", "--log-file",
+                    "--dist-base", "--dry-run"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "rollback": True,
+        "note": "非交互安装：把面板/kctl/presets 落到安装目录（已有文件先备份），"
+                "默认再调用上游安装器（默认 https://get.hy2.sh/，可用 --kernel-installer "
+                "指定本地文件/URL，或 --skip-kernel 只铺面板）。不创建节点、不启停服务；"
+                "需要显式建节点（--port + --domain/--cert/--key）。失败回滚本次写的面板文件。",
+    },
+    "server.uninstall": {
+        "supported": True, "since": 16, "isolated": False, "isolation": iso,
+        "options": ["--yes-i-mean-it", "--backup-dir", "--log-file", "--dry-run"],
+        "root_required": True, "restarts_service": True, "idempotent": True,
+        "rollback": True, "destructive": True,
+        "note": "非交互卸载：必须显式 --yes-i-mean-it；先备份（/etc/hysteria、节点产物、"
+                "二进制、unit 文件）到 --backup-dir（默认 /var/backups/hy2/<UTC>-uninstall），"
+                "备份失败拒绝删除；停/禁用并删除 HY2 自己的单元、/etc/hysteria、内核二进制与生成产物；"
+                "保留面板/kctl/备份（不删用户外部证书/nginx/其它内核）。失败自动回滚并复核。",
+    },
     "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso,
                      "readonly": True, "root_required": False,
                      "note": "每个节点额外给出 cert_mode(copy|link|selfsigned|in-place)、cert_source、"
@@ -482,7 +563,9 @@ cmds = {
     },
     # ---- 写: 用量数据开关（hysteria2 的 trafficStats; 默认关闭）----
     "server.stats": {
-        "supported": stats_supported, "since": 15, "isolated": False, "isolation": iso,
+        "supported": stats_supported,
+        **({"reason": stats_reason} if not stats_supported else {}),
+        "since": 15, "isolated": False, "isolation": iso,
         "options": ["enable", "disable", "status"],
         "root_required": True, "restarts_service": True, "idempotent": True, "rollback": True,
         "readonly": False, "network": False,
@@ -770,8 +853,103 @@ cmds = {
                     "reason": "请用 server nodes / server node create|delete|start|stop|restart / "
                               "server config validate"},
 }
+
+# ------------------------------------------------------------------ 真实能力门控
+#   supported 必须等于「这台机器现在真的能执行」：未安装/缺二进制/缺面板/面板太旧/
+#   缺 systemctl/缺防火墙工具时一律 supported:false + reason（不再硬编码 true）。
+#   已安装且组件齐全时保持原有 supported:true 与其它字段不变。
+def _why_missing_server():
+    miss = []
+    if not bin_present:
+        miss.append("找不到 hysteria 内核二进制")
+    if not etc_exists and nodes_yaml == 0:
+        miss.append("/etc/hysteria 目录不存在且无节点 yaml")
+    return "未安装/不完整 HY2 服务端：" + "；".join(miss or ["服务端文件未就绪"])
+
+SERVER_WHY = _why_missing_server()
+CLIENT_WHY = "未检测到 HY2 客户端配置（current.yaml 不存在）"
+PANEL_WHY = "缺少 hy2-panel-b.sh（机器入口不可用；先安装/更新面板）"
+
+def _panel_why(marker):
+    if not panel_present:
+        return PANEL_WHY
+    return ("hy2-panel-b.sh 版本过旧：缺少机器入口 %s（把面板更新到与 kctl 同一版本）" % marker)
+
+def gate(key, conds):
+    """按依赖顺序判定；只改目前 true 的项，不覆盖 deprecated/既有 false 的 reason。"""
+    c = cmds.get(key)
+    if not isinstance(c, dict) or not c.get("supported"):
+        return
+    for ok, why in conds:
+        if not ok:
+            c["supported"] = False
+            c["reason"] = why
+            return
+
+SRV = (server_installed, SERVER_WHY)
+BIN = (bin_present, "缺少 hysteria 内核二进制（/usr/local/bin/hysteria 或 $HY2_ROOT/hysteria）")
+SYS = (has_systemctl, "缺少 systemctl：无法启停/验证 systemd 单元")
+CURL = (has_curl, "缺少 curl：无法查询/下载内核版本（--from-file 离线路径仍可用）")
+FW = (has_firewall_tool, "主机未安装 ufw/nft/iptables 任一防火墙工具（allow/deny 没有可改的后端）")
+CLI = (client_installed, CLIENT_WHY)
+
+def marker_cond(name):
+    return (panel_present and name in markers, _panel_why(name))
+
+gate("server.nodes", [SRV])
+gate("server.certs", [SRV])
+gate("server.firewall", [SRV])
+for _k in ("server.firewall.allow", "server.firewall.deny"):
+    gate(_k, [SRV, FW])
+gate("server.ports.free", [SRV, marker_cond("__pick_hop_range")])
+gate("server.node.create", [SRV, marker_cond("__node_create")])
+gate("server.auth.users.list", [SRV, marker_cond("__auth_users")])
+for _k in ("server.node.delete", "server.node.remove"):
+    gate(_k, [SRV, marker_cond("__node_delete")])
+gate("server.node.export", [SRV, marker_cond("__auth_creds")])
+gate("server.upgrade", [SRV, BIN, SYS, CURL])
+gate("server.node.start", [SRV, SYS, marker_cond("__node_start")])
+gate("server.node.stop", [SRV, SYS, marker_cond("__node_stop")])
+gate("server.node.restart", [SRV, SYS, marker_cond("__node_restart")])
+gate("server.config.validate", [SRV, BIN, marker_cond("__config_validate")])
+gate("server.doctor", [SRV])
+gate("server.relay.list", [SRV])
+gate("server.relay.probe", [SRV])
+gate("server.relay.mapping.list", [SRV])
+gate("server.relay.mapping.add", [SRV, marker_cond("__relay_mapping_add")])
+gate("server.relay.mapping.remove", [SRV, marker_cond("__relay_mapping_remove")])
+gate("server.relay.apply", [SRV, SYS, marker_cond("__relay_apply")])
+gate("server.relay.server.show", [SRV])
+gate("server.relay.server.set", [SRV])
+gate("server.shunt.show", [SRV])
+gate("server.shunt.outbound.add", [SRV, marker_cond("__shunt_outbound_add")])
+gate("server.shunt.rule.add", [SRV, marker_cond("__shunt_rule_add")])
+gate("server.shunt.rule.delete", [SRV, marker_cond("__shunt_rule_del")])
+gate("server.shunt.apply", [SRV, SYS, marker_cond("__shunt_apply")])
+gate("server.shunt.clear", [SRV, marker_cond("__shunt_clear")])
+gate("server.install", [marker_cond("__install")])
+gate("server.uninstall", [marker_cond("__uninstall")])
+for _k in ("client.lan", "client.lan.set"):
+    gate(_k, [CLI, SYS, marker_cond("client_lan_apply_core")])
+gate("client.lan.show", [CLI])
+
 print(json.dumps({
     "schema": schema, "role": "server",
+    "installed": installed,
+    "server_installed": server_installed,
+    "client_installed": client_installed,
+    "runtime": {
+        "binary": bin_present,
+        "nodes_yaml": nodes_yaml,
+        "etc_dir": etc_exists,
+        "panel": panel_present,
+        "panel_markers": sorted(markers),
+        "systemctl": has_systemctl,
+        "curl": has_curl,
+        "openssl": has_openssl,
+        "firewall_tool": has_firewall_tool,
+        "client_config": client_installed,
+    },
     # 面板入口：无参数=主菜单，带角色参数直达（PCC 从内核入口点进来不再二次选择）
     "entrypoints": {
         "menu": "hy2-panel-b.sh",
@@ -787,8 +965,10 @@ PY
 
 # ------------------------------------------------------------------ status (service + nodes)
 _kctl_cmd_status() {
-  _kctl_emit "$(python3 <<'PY'
-import json, subprocess, glob, os, shutil
+  _kctl_emit "$(python3 - "$(_kctl_etc_dir)" <<'PY'
+import json, subprocess, glob, os, shutil, sys
+
+etc_dir = sys.argv[1]
 
 def run(cmd):
     try:
@@ -819,7 +999,7 @@ instances = sorted(set(instances))
 
 # nodes
 nodes = []
-for path in sorted(glob.glob("/etc/hysteria/*.yaml")):
+for path in sorted(glob.glob(os.path.join(etc_dir, "*.yaml"))):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -855,7 +1035,7 @@ if not bin_found:
             bin_found = True
     except Exception:
         pass
-config_found = bool(glob.glob("/etc/hysteria/*.yaml"))
+config_found = bool(glob.glob(os.path.join(etc_dir, "*.yaml")))
 installed = bin_found or config_found
 
 data = {
@@ -875,8 +1055,10 @@ PY
 
 # ------------------------------------------------------------------ service
 _kctl_cmd_service_status() {
-  _kctl_emit "$(python3 <<'PY'
-import json, subprocess, glob, os, shutil
+  _kctl_emit "$(python3 - "$(_kctl_etc_dir)" <<'PY'
+import json, subprocess, glob, os, shutil, sys
+
+etc_dir = sys.argv[1]
 
 def run(cmd):
     try:
@@ -920,7 +1102,7 @@ if not bin_found:
             bin_found = True
     except Exception:
         pass
-config_found = bool(glob.glob("/etc/hysteria/*.yaml"))
+config_found = bool(glob.glob(os.path.join(etc_dir, "*.yaml")))
 installed = bin_found or config_found
 
 data = {
@@ -3578,7 +3760,8 @@ def ck_versions():
         "server.nodes", "server.certs", "server.firewall", "server.firewall.allow",
         "server.firewall.deny", "server.ports.free", "server.node.create",
         "server.node.delete", "server.node.start", "server.node.stop", "server.node.restart",
-        "server.node.export", "server.config.validate", "server.relay.list", "server.relay.probe",
+        "server.node.export", "server.config.validate", "server.install", "server.uninstall",
+        "server.relay.list", "server.relay.probe",
         "server.relay.apply", "server.relay.mapping.list", "server.relay.mapping.add",
         "server.relay.mapping.remove", "server.relay.server.show", "server.relay.server.set",
         "server.auth.users.list", "server.shunt.show", "server.shunt.outbound.add",
@@ -6520,9 +6703,53 @@ _kctl_cmd_shunt_clear() {
   _kctl_shunt_machine "cleared" __shunt_clear --name "$name" --yes-i-mean-it
 }
 
+_kctl_cmd_lifecycle() {  # $1=install|uninstall; 其余原样交给面板机器入口
+  local action="$1"; shift || true
+  case "$action" in
+    install|uninstall) ;;
+    *) _json_fail INVALID_ARGUMENT "未知生命周期动作: $action (仅 install|uninstall)" "null" 2; return 2 ;;
+  esac
+  _kctl_require_root || return $?
+  _hy2_machine_call "__${action}" "$@"
+  local spawn_rc=$?
+  local prc="${_HY2_RC:-1}"
+  if [[ $spawn_rc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7
+    return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  local ok; ok="$(_hy2_payload_field ok)"
+  if [[ "$ok" != "true" && "$ok" != "True" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"; [[ -z "$msg" ]] && msg="生命周期命令失败"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    return "$rc"
+  fi
+  local msg="ok"
+  [[ "$action" == "install" ]] && msg="installed"
+  [[ "$action" == "uninstall" ]] && msg="uninstalled"
+  _kctl_emit "$_HY2_PAYLOAD" "$msg"
+  return 0
+}
+
 _kctl_server() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
+    install) _kctl_cmd_lifecycle install "$@" ;;
+    uninstall) _kctl_cmd_lifecycle uninstall "$@" ;;
     nodes)  _kctl_cmd_server_nodes ;;
     doctor) _kctl_cmd_server_doctor "$@" ;;
     certs)  _kctl_cmd_server_certs ;;
@@ -9798,6 +10025,8 @@ main() {
       echo "      kctl.sh client lan show [--json]        # 只读: 客户端 socks5/http 监听/范围/lan_urls/warning" >&2
       echo "      kctl.sh client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan]   # 改监听(备份→写→校验→重启→ss复核→失败回滚)" >&2
       echo "      kctl.sh server doctor [--name N] [--json]   # 一键体检: 一次读全 14 项 (只读, 不修)" >&2
+      echo "      kctl.sh server install [--source-dir DIR] [--skip-kernel] [--kernel-installer FILE|URL] [--dry-run] [--json]" >&2
+      echo "      kctl.sh server uninstall --yes-i-mean-it [--backup-dir DIR] [--dry-run] [--json]   # 先备份再删 HY2 自己的文件" >&2
       echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
       echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
       echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2

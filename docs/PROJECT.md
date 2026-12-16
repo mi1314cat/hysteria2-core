@@ -85,6 +85,30 @@ hysteria2 走 UDP/QUIC，**nginx 与 Cloudflare(Argo) 都反代不了**：`--cdn
 | 面板/适配层 | `/root/catmi/hy2/hy2-panel-b.sh`、`/root/catmi/hy2/kctl.sh` |
 | 快捷方式 | `/usr/local/bin/catmihy2`（从 `main` 拉 `hy2-panel-b.sh`） |
 
+### 3.2 非交互安装/卸载/状态
+
+本仓库没有 `install.sh`，也**不伪造一个**：内核二进制由外部官方安装器
+`https://get.hy2.sh/`（或 `--kernel-installer FILE|URL`）安装，仓库只负责把面板/kctl/
+presets 铺到安装根。机器入口（kctl 转发到面板 `__install` / `__uninstall`）：
+
+```bash
+bash kctl.sh server install [--source-dir DIR] [--skip-kernel] \
+     [--kernel-installer FILE|URL] [--backup-dir DIR] [--dry-run] [--json]
+bash kctl.sh server uninstall --yes-i-mean-it [--backup-dir DIR] [--dry-run] [--json]
+bash kctl.sh status --json
+bash kctl.sh server upgrade --to latest --dry-run --json      # 内核更新（已有回滚状态机）
+```
+
+- 安装只铺面板/kctl/presets（先备份被覆盖文件），再调用外部内核安装器；不建节点、不启停服务。
+  建节点仍必须显式 `--port` + `--domain` 或 `--cert/--key`（本内核无 schema）。
+- 卸载必须显式 `--yes-i-mean-it`；先备份 `/etc/hysteria`、节点产物、内核二进制、HY2 unit
+  到 `--backup-dir`（默认 `/var/backups/hy2/<UTC>-uninstall`），备份失败拒绝删除。
+  只删 HY2 自己的文件；保留面板/kctl/备份，不碰 nginx、用户外部证书、其它内核。
+- 失败处理：安装失败回滚本次写入的面板文件；卸载删除/复核失败自动从备份回滚并复核；
+  日志默认落在备份目录（`install.log` / `uninstall.log`，可用 `--log-file` 覆盖）。
+- 状态：`kctl status`（节点/服务/安装态）；`capabilities` 的 `supported` 按运行时事实
+  （已安装/二进制/面板机器入口/systemctl/防火墙工具）判定，缺什么就 `false` + `reason`。
+
 ## 4. 更新
 
 | 想更新什么 | 怎么做 | 备注 |
@@ -111,7 +135,7 @@ hysteria2 走 UDP/QUIC，**nginx 与 Cloudflare(Argo) 都反代不了**：`--cdn
 
 ## 6. 不连真机能测什么
 
-本仓库**没有 tests/ 目录**，能自动跑的就是这几条，改完必过：
+改完必过（语法/文档/能力门禁；只在临时伪根里跑，不碰 `/etc/hysteria`）：
 
 ```bash
 bash -n hy2-panel-b.sh          # 语法
@@ -119,6 +143,9 @@ bash -n kctl.sh
 bash docs/check-features.sh     # FEATURES.zh.md 里声明的菜单键/kctl 命令是否真的存在（读文件，不执行面板）
 bash kctl.sh version            # project_version / schema / installed
 bash kctl.sh capabilities       # 能力面（JSON，用它核对 supported/since/options）
+bash tests/test_panel_server_status.sh          # 面板状态聚合/catmihy2 幂等（假 systemctl）
+bash tests/test_capabilities_truth.sh           # capabilities 运行时门控（未安装/缺面板/旧面板）
+bash tests/test_lifecycle_noninteractive.sh     # install/uninstall 备份/回滚/日志（伪根隔离）
 ```
 
 只读、非 root 可跑的探测（本机装了才有效果）：

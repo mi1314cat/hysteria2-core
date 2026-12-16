@@ -9429,9 +9429,603 @@ hy2_machine_relay_apply() {
     return "$rc"
 }
 
+# =====================================================================
+# 非交互生命周期：安装 / 卸载（机器入口 __install / __uninstall）
+#
+# 边界（与原生交互面板共存，不重写它的生成/节点逻辑）：
+#   * 内核安装器是**外部**的（默认 https://get.hy2.sh/）；这里先下载到临时文件再 bash 执行，
+#     便于审计（不 curl|bash）；--kernel-installer 可指本地文件/URL，--skip-kernel 只铺面板。
+#   * 只铺生产约定的面板/kctl/presets 分发文件；不生成节点配置、不创建证书、不启停服务。
+#     建节点继续走 kctl `server node create`（必须显式 --port 且 --domain 或 --cert/--key）。
+#   * 卸载必须显式 --yes-i-mean-it；先备份（/etc/hysteria、节点产物、二进制、unit 文件），
+#     备份不成功一个字节都不删；只动 HY2 自己的路径，保留面板/kctl/用户外部证书/nginx/其它内核。
+#   * 机器模式 stdout 只输出一行 __HY2_JSON__<payload>；人类日志一律 stderr（并写 --log-file）。
+# =====================================================================
+
+_hy2_life_etc_dir() {
+    if [[ -n "${HY2_ETC:-}" ]]; then printf '%s' "$HY2_ETC"
+    elif [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/etc/hysteria' "$HY2_ROOT"
+    else printf '/etc/hysteria'; fi
+}
+
+_hy2_life_install_dir() {
+    printf '%s' "${INSTALL_DIR:-/root/catmi/hy2}"
+}
+
+_hy2_life_unit_dir() {
+    if [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/etc/systemd/system' "$HY2_ROOT"
+    else printf '/etc/systemd/system'; fi
+}
+
+_hy2_life_bin_path() {
+    if [[ -n "${HY2_ROOT:-}" && -f "${HY2_ROOT}/hysteria" ]]; then printf '%s/hysteria' "$HY2_ROOT"
+    elif [[ -f /usr/local/bin/hysteria ]]; then printf '/usr/local/bin/hysteria'
+    elif [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/hysteria' "$HY2_ROOT"
+    else printf '/usr/local/bin/hysteria'; fi
+}
+
+_HY2_LIFE_LOG=""
+_hy2_life_log() {
+    printf '[hy2] %s\n' "$*" >&2
+    if [[ -n "${_HY2_LIFE_LOG:-}" ]]; then
+        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo 0)" "$*" \
+            >> "$_HY2_LIFE_LOG" 2>/dev/null || true
+    fi
+}
+
+_hy2_life_download() {  # $1=url $2=输出文件
+    local url="$1" out="$2"
+    command -v curl >/dev/null 2>&1 || return 1
+    mkdir -p "$(dirname -- "$out")" 2>/dev/null || return 1
+    curl -fsSL --connect-timeout 10 --max-time 90 -H 'Cache-Control: no-cache' \
+        "$url" -o "$out" 2>/dev/null && [[ -s "$out" ]]
+}
+
+_hy2_life_validate_file() {  # $1=相对路径 $2=文件
+    local rel="$1" f="$2"
+    [[ -f "$f" && -s "$f" ]] || return 1
+    case "$rel" in
+        *.sh)
+            bash -n "$f" 2>/dev/null || return 1
+            ;;
+    esac
+    case "$rel" in
+        hy2-panel-b.sh) grep -q '__HY2_JSON__' "$f" 2>/dev/null || return 1 ;;
+        kctl.sh)        grep -q '_kctl_cmd_capabilities' "$f" 2>/dev/null || return 1 ;;
+    esac
+    return 0
+}
+
+_hy2_life_put_file() {  # $1=源 $2=目标 $3=权限
+    local src="$1" dst="$2" mode="$3" tmp
+    mkdir -p "$(dirname -- "$dst")" 2>/dev/null || return 1
+    tmp="$(dirname -- "$dst")/.$(basename -- "$dst").new.$$"
+    cp -f -- "$src" "$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null; return 1; }
+    chmod "$mode" "$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null; return 1; }
+    mv -f -- "$tmp" "$dst" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null; return 1; }
+    return 0
+}
+
+hy2_machine_install() {
+    local install_dir; install_dir="$(_hy2_life_install_dir)"
+    local src_dir="${HY2_INSTALL_SOURCE:-}" skip_kernel=0 dry=0
+    local kernel_installer="https://get.hy2.sh/"
+    local backup_dir="" log_file="" dist_base="${HY2_DIST_BASE:-https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main}"
+    while (($#)); do
+        case "$1" in
+            --install-dir) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--install-dir 缺少取值" 2; return 2; }; install_dir="$2"; shift 2 ;;
+            --source-dir) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--source-dir 缺少取值" 2; return 2; }; src_dir="$2"; shift 2 ;;
+            --skip-kernel) skip_kernel=1; shift ;;
+            --kernel-installer) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--kernel-installer 缺少取值" 2; return 2; }; kernel_installer="$2"; shift 2 ;;
+            --backup-dir) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--backup-dir 缺少取值" 2; return 2; }; backup_dir="$2"; shift 2 ;;
+            --log-file) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--log-file 缺少取值" 2; return 2; }; log_file="$2"; shift 2 ;;
+            --dist-base) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--dist-base 缺少取值" 2; return 2; }; dist_base="$2"; shift 2 ;;
+            --dry-run) dry=1; shift ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1（server install 支持 --install-dir/--source-dir/--skip-kernel/--kernel-installer/--backup-dir/--log-file/--dist-base/--dry-run）" 2; return 2 ;;
+        esac
+    done
+
+    if [[ -z "$backup_dir" ]]; then
+        local broot="${HY2_BACKUP_ROOT:-/var/backups/hy2}"
+        backup_dir="$broot/$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || date +%Y%m%d%H%M%S)-install"
+    fi
+    _HY2_LIFE_LOG=""
+
+    # 源目录发现：显式 --source-dir >（本脚本所在目录 / 安装目录）里齐了 hy2-panel-b.sh + kctl.sh + VERSION
+    local src_mode="" self_dir=""
+    self_dir="$(_hy2_dist_self_dir 2>/dev/null || true)"
+    if [[ -n "$src_dir" ]]; then
+        [[ -f "$src_dir/hy2-panel-b.sh" && -f "$src_dir/kctl.sh" && -f "$src_dir/VERSION" ]] \
+            || { hy2_machine_err INVALID_ARGUMENT "--source-dir 里缺少 hy2-panel-b.sh/kctl.sh/VERSION: $src_dir" 2; return 2; }
+        src_mode="local"
+    elif [[ -n "$self_dir" && -f "$self_dir/hy2-panel-b.sh" && -f "$self_dir/kctl.sh" && -f "$self_dir/VERSION" ]]; then
+        src_dir="$self_dir"; src_mode="local"
+    elif [[ -f "$install_dir/hy2-panel-b.sh" && -f "$install_dir/kctl.sh" && -f "$install_dir/VERSION" ]]; then
+        src_dir="$install_dir"; src_mode="local"
+    else
+        src_mode="download"; src_dir=""
+    fi
+
+    local -a specs=(
+        "hy2-panel-b.sh:755"
+        "kctl.sh:755"
+        "install-preset.sh:755"
+        "presets/defaults.conf:644"
+        "presets/profiles.conf:644"
+        "presets/_README.md:644"
+        "tools/check_preset_install.sh:755"
+        "VERSION:644"
+    )
+
+    # 干跑：只报告将读哪里、写哪些文件、要不要联网；不建目录、不下载、不写日志。
+    if (( dry )); then
+        local -a planned=()
+        local spec rel
+        for spec in "${specs[@]}"; do
+            rel="${spec%:*}"
+            planned+=("$rel")
+        done
+        hy2_machine_emit "$(python3 - "$install_dir" "$src_mode" "$src_dir" "$backup_dir" \
+            "$skip_kernel" "$kernel_installer" "$(printf '%s\n' "${planned[@]}")" <<'PY'
+import json, sys
+install_dir, src_mode, src_dir, backup_dir = sys.argv[1:5]
+skip_kernel = sys.argv[5] == "1"
+installer = sys.argv[6]
+files = [x for x in sys.argv[7].splitlines() if x]
+print(json.dumps({
+    "ok": True, "action": "install", "dry_run": True, "changed": False,
+    "install_dir": install_dir,
+    "source": {"mode": src_mode, "dir": src_dir or None},
+    "files": files,
+    "kernel": {"skipped": skip_kernel, "installer": None if skip_kernel else installer},
+    "backup_dir": backup_dir,
+    "node_created": False,
+    "next_steps": [
+        "显式建节点：bash kctl.sh server node create --name <名字> --port <P> --domain <D>（或 --cert/--key） --json",
+        "手工放行端口：bash kctl.sh server firewall allow --port <P> --proto udp --json",
+        "启动节点：bash kctl.sh server node start --name <名字> --json",
+    ],
+    "why": "dry-run 只读，不复制文件、不执行安装器、不建备份目录",
+}, ensure_ascii=False))
+PY
+)"
+        return 0
+    fi
+
+    # 实际执行：目录/日志/临时区
+    mkdir -p -- "$install_dir" "$backup_dir" 2>/dev/null || {
+        hy2_machine_err INTERNAL "无法创建安装目录或备份目录: $install_dir / $backup_dir" 1; return 1; }
+    local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/hy2-install.XXXXXX" 2>/dev/null)" || {
+        hy2_machine_err INTERNAL "无法创建临时目录" 1; return 1; }
+    _HY2_LIFE_LOG="${log_file:-$backup_dir/install.log}"
+    : > "$_HY2_LIFE_LOG" 2>/dev/null || true
+    _hy2_life_log "install 开始: install_dir=$install_dir source=$src_mode${src_dir:+ ($src_dir)}"
+
+    # 1) 备份将被覆盖的已有文件（tar 供人工恢复；rollback 副本供本次失败自动回滚）
+    local -a existing=() touched=()
+    local spec rel dst
+    for spec in "${specs[@]}"; do
+        rel="${spec%:*}"; dst="$install_dir/$rel"
+        if [[ -f "$dst" ]]; then
+            existing+=("$rel")
+            mkdir -p "$tmp/rollback/$(dirname -- "$rel")" 2>/dev/null
+            cp -p -- "$dst" "$tmp/rollback/$rel" 2>/dev/null || {
+                _hy2_life_log "备份现有文件失败，拒绝继续: $dst"
+                rm -rf -- "$tmp" 2>/dev/null
+                hy2_machine_err BACKUP_FAILED "备份现有文件失败（拒绝写入）: $dst" 1
+                return 1
+            }
+        fi
+    done
+    local backup_archive=""
+    if ((${#existing[@]})); then
+        backup_archive="$backup_dir/install-files.tar.gz"
+        if ! tar -czf "$backup_archive" -C "$install_dir" "${existing[@]}" 2>/dev/null \
+           || [[ -z "$(tar -tzf "$backup_archive" 2>/dev/null | head -n1)" ]]; then
+            _hy2_life_log "备份包生成/校验失败，拒绝继续: $backup_archive"
+            rm -rf -- "$tmp" 2>/dev/null
+            hy2_machine_err BACKUP_FAILED "备份包生成或校验失败（拒绝写入）: $backup_archive" 1
+            return 1
+        fi
+        _hy2_life_log "已备份现有面板文件: $backup_archive"
+    else
+        _hy2_life_log "安装目录没有已有面板文件，无需备份"
+    fi
+
+    # 本次失败时回滚：恢复已覆盖文件、删除本次新建文件；返回 0 且逐字节复核通过才算成功
+    local rb_ok=0
+    _hy2_life_rollback_files() {
+        local r bad=0
+        for r in "${touched[@]}"; do
+            if [[ -f "$tmp/rollback/$r" ]]; then
+                _hy2_life_put_file "$tmp/rollback/$r" "$install_dir/$r" 644 2>/dev/null \
+                    || bad=1
+                chmod --reference="$tmp/rollback/$r" "$install_dir/$r" 2>/dev/null || true
+                cmp -s -- "$tmp/rollback/$r" "$install_dir/$r" || bad=1
+            else
+                rm -f -- "$install_dir/$r" 2>/dev/null || true
+                [[ -e "$install_dir/$r" ]] && bad=1
+            fi
+        done
+        return "$bad"
+    }
+
+    # 2) 取得并校验每个文件（本地源优先；缺的从 dist_base 下载）
+    local -a updated=() created=() unchanged=()
+    local mode failed=0 fail_rel="" got=""
+    for spec in "${specs[@]}"; do
+        rel="${spec%:*}"; mode="${spec##*:}"; dst="$install_dir/$rel"
+        got=""
+        if [[ -n "$src_dir" && -f "$src_dir/$rel" ]]; then
+            got="$src_dir/$rel"
+        elif [[ -n "$src_dir" && "$rel" == "VERSION" && -f "$src_dir/$rel" ]]; then
+            got="$src_dir/$rel"
+        else
+            if _hy2_life_download "$dist_base/$rel" "$tmp/dl/$rel"; then
+                got="$tmp/dl/$rel"
+            fi
+        fi
+        if [[ -z "$got" ]] || ! _hy2_life_validate_file "$rel" "$got"; then
+            fail_rel="$rel"; failed=1
+            break
+        fi
+        if [[ -f "$dst" ]] && cmp -s -- "$got" "$dst"; then
+            unchanged+=("$rel"); continue
+        fi
+        if [[ -f "$dst" ]]; then
+            updated+=("$rel")
+        else
+            created+=("$rel")
+        fi
+        touched+=("$rel")
+        if ! _hy2_life_put_file "$got" "$dst" "$mode"; then
+            fail_rel="$rel"; failed=1
+            break
+        fi
+    done
+    if (( failed )); then
+        _hy2_life_log "写入文件失败: $fail_rel；开始回滚本次写入"
+        rb_ok=0; _hy2_life_rollback_files || rb_ok=1
+        rm -rf -- "$tmp" 2>/dev/null
+        hy2_machine_emit "$(python3 - "$install_dir" "$fail_rel" "$backup_archive" "$_HY2_LIFE_LOG" "$rb_ok" <<'PY'
+import json, sys
+install_dir, fail_rel, backup, log, rb = sys.argv[1:6]
+code = "ROLLBACK_FAILED" if rb == "1" else "INSTALL_FAILED"
+print(json.dumps({"ok": False, "code": code,
+                  "message": "写入 %s 失败（%s）" % (fail_rel, "回滚失败，需手工恢复" if rb == "1" else "已回滚本次写入的面板文件"),
+                  "action": "install", "install_dir": install_dir,
+                  "rolled_back": rb != "1",
+                  "rollback_verified": rb != "1",
+                  "backup": backup or None, "log_file": log},
+                 ensure_ascii=False))
+PY
+)"
+        return 1
+    fi
+    _hy2_life_log "面板/kctl/presets 已就位: updated=${#updated[@]} created=${#created[@]} unchanged=${#unchanged[@]}"
+
+    # 3) 内核安装（外部安装器；默认 get.hy2.sh）
+    local kernel_ran=0 kernel_version="" kernel_log="" kernel_bin=""
+    if (( skip_kernel == 0 )); then
+        kernel_ran=1
+        local ksrc="" kfile
+        if [[ "$kernel_installer" == http://* || "$kernel_installer" == https://* ]]; then
+            kfile="$tmp/kernel-installer.sh"
+            if ! _hy2_life_download "$kernel_installer" "$kfile"; then
+                _hy2_life_log "内核安装器下载失败: $kernel_installer；回滚面板文件"
+                rb_ok=0; _hy2_life_rollback_files || rb_ok=1
+                rm -rf -- "$tmp" 2>/dev/null
+                hy2_machine_emit "$(python3 - "$install_dir" "$kernel_installer" "$backup_archive" "$_HY2_LIFE_LOG" "$rb_ok" <<'PY'
+import json, sys
+install_dir, installer, backup, log, rb = sys.argv[1:6]
+code = "ROLLBACK_FAILED" if rb == "1" else "KERNEL_DOWNLOAD_FAILED"
+print(json.dumps({"ok": False, "code": code,
+                  "message": "内核安装器下载失败: %s（%s）" % (installer, "回滚失败，需手工恢复" if rb == "1" else "已回滚本次写入的面板文件"),
+                  "action": "install", "install_dir": install_dir,
+                  "rolled_back": rb != "1", "rollback_verified": rb != "1",
+                  "backup": backup or None, "log_file": log}, ensure_ascii=False))
+PY
+)"
+                return 1
+            fi
+        else
+            kfile="$kernel_installer"
+            if [[ ! -f "$kfile" ]]; then
+                _hy2_life_log "内核安装器不存在: $kfile；回滚面板文件"
+                rb_ok=0; _hy2_life_rollback_files || rb_ok=1
+                rm -rf -- "$tmp" 2>/dev/null
+                hy2_machine_emit "$(python3 - "$install_dir" "$kernel_installer" "$backup_archive" "$_HY2_LIFE_LOG" "$rb_ok" <<'PY'
+import json, sys
+install_dir, installer, backup, log, rb = sys.argv[1:6]
+code = "ROLLBACK_FAILED" if rb == "1" else "KERNEL_DOWNLOAD_FAILED"
+print(json.dumps({"ok": False, "code": code,
+                  "message": "内核安装器文件不存在: %s（%s）" % (installer, "回滚失败，需手工恢复" if rb == "1" else "已回滚本次写入的面板文件"),
+                  "action": "install", "install_dir": install_dir,
+                  "rolled_back": rb != "1", "rollback_verified": rb != "1",
+                  "backup": backup or None, "log_file": log}, ensure_ascii=False))
+PY
+)"
+                return 1
+            fi
+        fi
+        kernel_log="$backup_dir/kernel-install.log"
+        _hy2_life_log "运行外部内核安装器: $kernel_installer"
+        bash "$kfile" >"$kernel_log" 2>&1
+        local krc=$?
+        echo "--- kernel installer rc=$krc ---" >> "$_HY2_LIFE_LOG" 2>/dev/null || true
+        kernel_bin="$(_hy2_life_bin_path)"
+        if (( krc != 0 )) || [[ ! -x "$kernel_bin" ]]; then
+            _hy2_life_log "内核安装失败 (rc=$krc, binary=$kernel_bin)，回滚面板文件"
+            rb_ok=0; _hy2_life_rollback_files || rb_ok=1
+            rm -rf -- "$tmp" 2>/dev/null
+            hy2_machine_emit "$(python3 - "$install_dir" "$kernel_installer" "$krc" "$kernel_log" "$backup_archive" "$_HY2_LIFE_LOG" "$rb_ok" <<'PY'
+import json, sys
+install_dir, installer, rc, klog, backup, log, rb = sys.argv[1:8]
+code = "ROLLBACK_FAILED" if rb == "1" else "KERNEL_INSTALL_FAILED"
+print(json.dumps({"ok": False, "code": code,
+                  "message": "外部内核安装器失败 (rc=%s)：%s（%s；内核侧残留需看 kernel_log）" % (
+                      rc, installer, "面板文件回滚失败，需手工恢复" if rb == "1" else "面板文件已回滚"),
+                  "action": "install", "install_dir": install_dir,
+                  "rolled_back": rb != "1", "rollback_verified": rb != "1",
+                  "rollback_scope": "panel-files", "kernel_rc": int(rc),
+                  "kernel_log": klog, "backup": backup or None, "log_file": log},
+                 ensure_ascii=False))
+PY
+)"
+            return 1
+        fi
+        kernel_version="$("$kernel_bin" version 2>/dev/null | head -n1 | tr -d '\r')"
+        _hy2_life_log "内核已安装: $kernel_bin (${kernel_version:-unknown})"
+    else
+        _hy2_life_log "按 --skip-kernel 跳过内核安装；只铺面板/kctl/presets"
+    fi
+
+    local file_list
+    file_list="$(printf '%s\n' "${updated[@]}" "${created[@]}" | sed '/^$/d')"
+    local payload
+    payload="$(python3 - "$install_dir" "$src_mode" "$src_dir" "$backup_archive" "$_HY2_LIFE_LOG" \
+        "$kernel_ran" "$skip_kernel" "$kernel_installer" "$kernel_bin" "$kernel_version" \
+        "$kernel_log" "$file_list" "${#unchanged[@]}" <<'PY'
+import json, sys
+(install_dir, src_mode, src_dir, backup, log, kernel_ran, skip_kernel, installer,
+ kernel_bin, kernel_version, klog, files, unchanged) = sys.argv[1:14]
+fl = [x for x in files.splitlines() if x]
+print(json.dumps({
+    "ok": True, "action": "install", "changed": bool(fl), "dry_run": False,
+    "install_dir": install_dir,
+    "source": {"mode": src_mode, "dir": src_dir or None},
+    "files": fl, "unchanged_count": int(unchanged),
+    "backup": backup or None,
+    "kernel": {
+        "ran": kernel_ran == "1", "skipped": skip_kernel == "1",
+        "installer": None if skip_kernel == "1" else installer,
+        "binary": kernel_bin or None, "version": kernel_version or None,
+        "log": klog or None,
+    },
+    "log_file": log, "node_created": False,
+    "next_steps": [
+        "显式建节点（必须给端口 + 证书/域名）：bash kctl.sh server node create --name <名字> --port <P> --domain <D>（或 --cert/--key） --json",
+        "手工放行端口：bash kctl.sh server firewall allow --port <P> --proto udp --json",
+        "启动节点：bash kctl.sh server node start --name <名字> --json",
+    ],
+}, ensure_ascii=False))
+PY
+)"
+    rm -rf -- "$tmp" 2>/dev/null
+    _hy2_life_log "install 完成"
+    hy2_machine_emit "$payload"
+    return 0
+}
+
+hy2_machine_uninstall() {
+    local yes=0 dry=0 backup_dir="" log_file=""
+    while (($#)); do
+        case "$1" in
+            --yes-i-mean-it) yes=1; shift ;;
+            --dry-run) dry=1; shift ;;
+            --backup-dir) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--backup-dir 缺少取值" 2; return 2; }; backup_dir="$2"; shift 2 ;;
+            --log-file) [[ $# -ge 2 && -n "$2" ]] || { hy2_machine_err INVALID_ARGUMENT "--log-file 缺少取值" 2; return 2; }; log_file="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1（server uninstall 支持 --yes-i-mean-it/--backup-dir/--log-file/--dry-run）" 2; return 2 ;;
+        esac
+    done
+    if (( yes == 0 )); then
+        hy2_machine_err INVALID_ARGUMENT "非交互卸载必须显式 --yes-i-mean-it（不会读 stdin 等你确认）" 2
+        return 2
+    fi
+    if [[ -z "$backup_dir" ]]; then
+        local broot="${HY2_BACKUP_ROOT:-/var/backups/hy2}"
+        backup_dir="$broot/$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || date +%Y%m%d%H%M%S)-uninstall"
+    fi
+    _HY2_LIFE_LOG=""
+
+    local install_dir etc_dir unit_dir bin_path
+    install_dir="$(_hy2_life_install_dir)"
+    etc_dir="$(_hy2_life_etc_dir)"
+    unit_dir="$(_hy2_life_unit_dir)"
+    bin_path="$(_hy2_life_bin_path)"
+
+    local -a unit_files=(
+        "$unit_dir/hysteria-server.service"
+        "$unit_dir/hysteria-server@.service"
+        "$unit_dir/hysteria-client.service"
+        "$unit_dir/hysteria-relayclient.service"
+    )
+    local -a rm_paths=()
+    local p
+    for p in "$etc_dir" "$install_dir/nodes" "$install_dir/out" "$install_dir/certmeta"; do
+        [[ -e "$p" ]] && rm_paths+=("$p")
+    done
+    [[ -e "$bin_path" ]] && rm_paths+=("$bin_path")
+    local -a unit_existing=()
+    local uf
+    for uf in "${unit_files[@]}"; do
+        [[ -e "$uf" ]] && unit_existing+=("$uf")
+    done
+    # 没有可删/可备份的东西：幂等成功，不动任何状态
+    if (( ${#rm_paths[@]} == 0 && ${#unit_existing[@]} == 0 )); then
+        hy2_machine_emit "$(python3 - "$install_dir" "$etc_dir" "$bin_path" "${#rm_paths[@]}" <<'PY'
+import json, sys
+install_dir, etc, binary, n = sys.argv[1:5]
+print(json.dumps({"ok": True, "action": "uninstall", "changed": False, "removed": [],
+                  "reason": "未检测到 HY2 安装残留（无 /etc/hysteria、无节点产物、无内核二进制或 unit 文件）",
+                  "install_dir": install_dir, "etc_dir": etc, "binary": binary,
+                  "panel_kept": True}, ensure_ascii=False))
+PY
+)"
+        return 0
+    fi
+
+    local -a targets=("${rm_paths[@]}" "${unit_existing[@]}")
+    if (( dry )); then
+        hy2_machine_emit "$(python3 - "$install_dir" "$backup_dir" "$(printf '%s\n' "${targets[@]}")" <<'PY'
+import json, sys
+install_dir, backup, paths = sys.argv[1:4]
+pl = [x for x in paths.splitlines() if x]
+print(json.dumps({"ok": True, "action": "uninstall", "dry_run": True, "changed": False,
+                  "would_remove": pl, "backup_dir": backup, "panel_kept": True,
+                  "note": "dry-run 只读：不建备份、不删文件、不停单元"}, ensure_ascii=False))
+PY
+)"
+        return 0
+    fi
+
+    mkdir -p -- "$backup_dir" 2>/dev/null || {
+        hy2_machine_err INTERNAL "无法创建备份目录: $backup_dir（拒绝删除）" 1; return 1; }
+    _HY2_LIFE_LOG="${log_file:-$backup_dir/uninstall.log}"
+    : > "$_HY2_LIFE_LOG" 2>/dev/null || true
+    _hy2_life_log "uninstall 开始: install_dir=$install_dir etc=$etc_dir bin=$bin_path"
+
+    # 1) 备份（tar 可恢复）—— 备份失败或为空包 → 直接中止，一个字节都不删
+    local backup_tar="$backup_dir/uninstall-backup.tar.gz"
+    local -a rels=()
+    for p in "${targets[@]}"; do rels+=("${p#/}"); done
+    if ! tar -czf "$backup_tar" -C / "${rels[@]}" 2>/dev/null \
+       || [[ -z "$(tar -tzf "$backup_tar" 2>/dev/null | head -n1)" ]]; then
+        _hy2_life_log "备份失败/为空包，拒绝删除: $backup_tar"
+        hy2_machine_err BACKUP_FAILED "卸载前备份失败（拒绝删除任何文件）: $backup_tar" 1
+        return 1
+    fi
+    local restore_cmd="tar -C / -xzf '$backup_tar' && systemctl daemon-reload"
+    _hy2_life_log "已备份: $backup_tar"
+
+    # 2) 记录单元状态并停止/禁用 HY2 自己的单元（default + 实例 + client + relay）
+    local -a units=("hysteria-server.service" "hysteria-client.service" "hysteria-relayclient.service")
+    local un
+    while IFS= read -r un; do
+        [[ -n "$un" ]] && units+=("$un")
+    done < <(systemctl list-units 'hysteria-server@*' --type=service --all --no-legend 2>/dev/null \
+             | awk '{print $1}' | grep -E '^hysteria-server@[^.]+\.service$' || true)
+    local -a uniq_units=() active_before=() enabled_before=()
+    local -A seen_u=()
+    for un in "${units[@]}"; do
+        [[ -n "${seen_u[$un]:-}" ]] && continue
+        seen_u[$un]=1; uniq_units+=("$un")
+        if systemctl is-active --quiet "$un" 2>/dev/null; then active_before+=("$un"); fi
+        if systemctl is-enabled --quiet "$un" 2>/dev/null; then enabled_before+=("$un"); fi
+    done
+    local stop_failed=0
+    for un in "${uniq_units[@]}"; do
+        systemctl stop "$un" 2>/dev/null || true
+        systemctl disable "$un" 2>/dev/null || true
+    done
+    # 停止后复核：之前 active 的单元必须不再 active（systemd 不可用/无单元时忽略）
+    if command -v systemctl >/dev/null 2>&1; then
+        for un in "${active_before[@]}"; do
+            if systemctl is-active --quiet "$un" 2>/dev/null; then
+                stop_failed=1
+                _hy2_life_log "单元停止后仍 active: $un"
+            fi
+        done
+    fi
+    if (( stop_failed )); then
+        _hy2_life_log "停止单元失败，未删除任何文件"
+        hy2_machine_emit "$(python3 - "$install_dir" "$backup_tar" "$_HY2_LIFE_LOG" <<'PY'
+import json, sys
+install_dir, backup, log = sys.argv[1:4]
+print(json.dumps({"ok": False, "code": "STOP_FAILED",
+                  "message": "停止 HY2 单元失败（尚未删除文件；备份仍在）",
+                  "action": "uninstall", "install_dir": install_dir, "changed": False,
+                  "backup": backup, "log_file": log, "rolled_back": False},
+                 ensure_ascii=False))
+PY
+)"
+        return 1
+    fi
+
+    # 3) 删除（只删列出的 HY2 路径）
+    local remove_failed=0
+    for p in "${rm_paths[@]}"; do
+        case "$p" in
+            ""|"/"|"."|"..") remove_failed=1; continue ;;
+        esac
+        rm -rf -- "$p" 2>/dev/null || remove_failed=1
+    done
+    for uf in "${unit_existing[@]}"; do
+        rm -f -- "$uf" 2>/dev/null || remove_failed=1
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    # 4) 复核：目标路径/单元文件必须都没了
+    local verify_failed=0
+    for p in "${rm_paths[@]}"; do [[ -e "$p" ]] && verify_failed=1; done
+    for uf in "${unit_existing[@]}"; do [[ -e "$uf" ]] && verify_failed=1; done
+    if (( remove_failed || verify_failed )); then
+        # 自动回滚：恢复备份 + 恢复之前 active/enabled 的单元
+        _hy2_life_log "删除/复核失败，尝试从备份回滚"
+        local rb_ok=1
+        tar -C / -xzf "$backup_tar" 2>/dev/null || rb_ok=0
+        systemctl daemon-reload 2>/dev/null || true
+        for un in "${enabled_before[@]}"; do systemctl enable "$un" 2>/dev/null || true; done
+        for un in "${active_before[@]}"; do systemctl start "$un" 2>/dev/null || true; done
+        if (( rb_ok )); then
+            for p in "${rm_paths[@]}"; do [[ -e "$p" ]] || rb_ok=0; done
+            for uf in "${unit_existing[@]}"; do [[ -e "$uf" ]] || rb_ok=0; done
+        fi
+        local code="ROLLED_BACK" rc=1
+        (( rb_ok )) || { code="ROLLBACK_FAILED"; rc=1; }
+        _hy2_life_log "卸载失败，回滚结果=$code"
+        hy2_machine_emit "$(python3 - "$code" "$install_dir" "$backup_tar" "$restore_cmd" "$_HY2_LIFE_LOG" <<'PY'
+import json, sys
+code, install_dir, backup, restore, log = sys.argv[1:6]
+print(json.dumps({"ok": False, "code": code,
+                  "message": "卸载失败（%s）；备份: %s" % (code, backup),
+                  "action": "uninstall", "install_dir": install_dir,
+                  "changed": code == "ROLLBACK_FAILED", "rolled_back": code == "ROLLED_BACK",
+                  "backup": backup, "restore_command": restore, "log_file": log},
+                 ensure_ascii=False))
+PY
+)"
+        return "$rc"
+    fi
+
+    local removed_list; removed_list="$(printf '%s\n' "${targets[@]}")"
+    local stopped_list; stopped_list="$(printf '%s\n' "${uniq_units[@]}")"
+    local active_list; active_list="$(printf '%s\n' "${active_before[@]}")"
+    _hy2_life_log "uninstall 完成；保留面板/kctl 与备份"
+    hy2_machine_emit "$(python3 - "$install_dir" "$etc_dir" "$bin_path" "$backup_tar" "$restore_cmd" \
+        "$_HY2_LIFE_LOG" "$removed_list" "$stopped_list" "$active_list" <<'PY'
+import json, sys
+(install_dir, etc, binary, backup, restore, log, removed, stopped, active) = sys.argv[1:10]
+def lines(s): return [x for x in s.splitlines() if x]
+print(json.dumps({
+    "ok": True, "action": "uninstall", "changed": True,
+    "removed": lines(removed), "units_stopped": lines(stopped),
+    "units_active_before": lines(active),
+    "backup": backup, "restore_command": restore, "log_file": log,
+    "install_dir": install_dir, "etc_dir": etc, "binary": binary,
+    "panel_kept": True,
+    "kept": [install_dir, backup, "用户外部证书 / nginx / 其它内核未被触碰"],
+}, ensure_ascii=False))
+PY
+)"
+    return 0
+}
+
 _hy2_machine_dispatch() {
     local sub="${1:-}"; (($#)) && shift
     case "$sub" in
+        __install)         hy2_machine_install "$@" ;;
+        __uninstall)       hy2_machine_uninstall "$@" ;;
         __node_create)     hy2_machine_node_create "$@" ;;
         __node_delete)     hy2_machine_node_delete "$@" ;;
         __pick_hop_range)  hy2_machine_pick_hop_range "$@" ;;
@@ -9467,7 +10061,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__client_lan_show|__client_lan_set) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__client_lan_show|__client_lan_set|__install|__uninstall) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END

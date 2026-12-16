@@ -55,10 +55,42 @@ bash /root/catmi/hy2/install-preset.sh -f my.conf --profile mine --json  # 自�
 - `-f FILE` 可覆盖默认值（优先级高于 `presets/defaults.conf`）、也可声明自定义档位；完整选项看
   `bash /root/catmi/hy2/install-preset.sh --help`。
 
+## 非交互安装 / 卸载（kctl 机器入口）
+
+本仓库**没有、也不伪造 `install.sh`**：内核二进制由外部官方安装器
+`https://get.hy2.sh/`（`--kernel-installer FILE|URL` 可换成本地/镜像）安装，面板由下面的
+入口落盘；两者都保留原生的交互面板管理。
+
+```bash
+# 安装面板/kctl/presets；默认再运行上游内核安装器（--skip-kernel 只铺面板）
+bash kctl.sh server install [--source-dir DIR] [--skip-kernel] \
+     [--kernel-installer FILE|URL] [--backup-dir DIR] [--dry-run] [--json]
+
+# 卸载必须先显式确认；先备份（/etc/hysteria、节点产物、二进制、unit）再删 HY2 自己的文件；
+# 面板/kctl/备份保留；云安全组/nginx/用户外部证书/其它内核不动
+bash kctl.sh server uninstall --yes-i-mean-it [--backup-dir DIR] [--dry-run] [--json]
+
+# 状态：kctl status；内核更新：kctl server upgrade（已有校验/失败回滚）
+bash kctl.sh status --json
+bash kctl.sh server upgrade --to latest --dry-run --json
+```
+
+- 安装入口不会替你建节点/证书：建节点继续走 `kctl server node create`（必须显式
+  `--port` 与 `--domain` 或 `--cert/--key`）；本内核没有 `server node schema` 字段表。
+- 失败回滚：`server install` 失败会恢复本次覆盖的面板文件（并明确 `rollback_scope`）；
+  `server uninstall` 备份失败**拒绝删除**，删除/复核失败自动从备份回滚；
+  `server upgrade` 的备份/预检/回滚沿用 §3.29 状态机。
+- 日志：`--log-file` 可覆盖；默认写入备份目录的 `install.log` / `uninstall.log`。
+- 退出码与 `kctl` 一致（0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 /
+  1 内部或回滚失败）。
+
 ## 统一 CLI（kctl.sh，供 PCC 等外部调用方使用）
 
 `kctl.sh` 是薄适配层：不实现配置生成，写命令转交面板既有函数（独立进程机器入口，不弹菜单）。
 输出统一单行 JSON，退出码 `0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 1 内部`。
+`capabilities` 的 `supported` 按运行时事实判定：未安装/缺二进制/缺面板/面板缺机器入口/
+缺 `systemctl`/缺防火墙工具时返回 `false` + 明确 `reason`；`data` 带 `installed` /
+`server_installed` / `client_installed` / `runtime{}`。已安装且组件齐全时保持原有能力。
 
 ```bash
 bash kctl.sh version|capabilities|status|service status [--json]

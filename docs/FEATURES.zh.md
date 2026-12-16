@@ -700,6 +700,11 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
 
 - **设计**：薄适配层。**自己不生成配置**，写命令通过"机器入口"（`hy2-panel-b.sh __node_create` 等）转交面板既有函数；读命令自己读文件/问 systemd。输出**单行 JSON**。
 - **退出码契约**（`kctl.sh` 头部注释）：`0 OK / 1 内部 / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时`。
+- **能力表按运行时事实门控**：`capabilities.data.commands[].supported` 不是硬编码 true。
+  未安装/缺二进制/缺节点 yaml/缺面板/面板缺机器入口/缺 `systemctl`/缺防火墙工具时返回
+  `supported:false` + `reason`（`data.installed/server_installed/client_installed/runtime{}`
+  给出判据）；已安装且组件齐全时保持原生功能不变。`server.install` / `server.uninstall`
+  需要面板含 `__install` / `__uninstall` 机器入口。
 - **命令总表**：
 
   | 命令 | 读写 | 要 root | 说明 |
@@ -708,6 +713,8 @@ dig +short HTTPS tls-ech.dev               → ech=AEn+DQBFKw...（Firefox 的 E
   | `kctl.sh status [--json]` | 读 | 否 | 服务状态 + 节点列表（含 `listen`/`sni`/`state`） |
   | `kctl.sh capabilities [--json]` | 读 | 否 | 能力清单（PCC 靠它决定显示什么） |
   | `kctl.sh service status [--json]` | 读 | 否 | 只服务状态 |
+  | `kctl.sh server install [--source-dir DIR] [--skip-kernel] [--kernel-installer FILE\|URL] [--backup-dir DIR] [--log-file F] [--dry-run] [--json]` | **写** | **是** | 非交互安装：先备份被覆盖的面板文件，再铺面板/kctl/presets；默认运行外部官方安装器 `https://get.hy2.sh/`（或 `--kernel-installer` 指定本地/URL），`--skip-kernel` 只铺面板。不建节点、不启停服务；失败回滚本次写入的面板文件（`rollback_scope=panel-files`） |
+  | `kctl.sh server uninstall --yes-i-mean-it [--backup-dir DIR] [--log-file F] [--dry-run] [--json]` | **写** | **是** | 非交互卸载：缺 `--yes-i-mean-it` 退 2；先备份 `/etc/hysteria`、节点产物、二进制、HY2 unit 到 `--backup-dir`（默认 `/var/backups/hy2/<UTC>-uninstall`），备份失败拒绝删除；停/禁用并删 HY2 自己的文件，保留面板/kctl/备份，不碰 nginx/用户外部证书/其它内核；失败自动回滚并复核 |
   | `kctl.sh server nodes [--json]` | 读 | 否 | 节点列表（default 恒在首位）；每节点带 `cert_mode`/`cert_source`/`cert_stale`/`cert_readable_by_service`、`ech{...config_list...}`、**`hop{enabled,range,first_port,range_length}`**（从 `listen` 的"起-止"解析）、`ipv6{...quic_risk...}` 与 🆕 **`firewall{first_port_open,hop_range_open,backend,auto_rules[]}`**（与 `server firewall` 同一份探测实现） |
   | `kctl.sh server doctor [--name N] [--json]` | 读 | **否** | 🆕 **一键体检**：一次调用读全 14 项（服务/端口/防火墙/证书/ECH/obfs/跳跃冲突/IPv6/中继/认证/磁盘/kctl 版本），每项 `level`(ok\|warn\|error\|unknown)+`detail`+`evidence`+`why`+`fix{}`；读不到就 `unknown`+原因，**不填默认值假装正常**；PCC「体检」按钮只发这一次请求 |
   | `kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp\|tcp\|both]` | 读 | **否** | 🆕 连续空闲端口探测（复用面板 `pick_free_hop_range`，唯一实现）：`data{range,start,end,count,scanned_ms,skipped[],methods[],proto,base}`；找不到→`CONFLICT`/5；`--count 0/101`→2。给 PCC「填个数自动挑」/「自动挑一个端口」用 |
@@ -1302,6 +1309,8 @@ kctl server doctor
 kctl server certs
 kctl server node create
 kctl server node delete
+kctl server install
+kctl server uninstall
 kctl server node start
 kctl server node stop
 kctl server node restart
