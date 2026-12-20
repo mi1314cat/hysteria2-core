@@ -31,6 +31,9 @@
 #   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
 #   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes
 #                                                  /auto_rules[])
+#   kctl.sh server firewall status [--name N] [--json]  -> 防火墙治理状态 (只读; 探测 catSafety/ufw/nft/iptables/firewalld; 输出 backend/writable/reason/notes)
+#   kctl.sh server firewall plan --op allow|deny --port P [--proto tcp|udp|both] [--name N] [--json]
+#       -> 只读 plan: 复用同一份探测计算 backend/将执行动作/风险; 不写规则、不调用 allow/deny
 #   kctl.sh server firewall allow --port P [--proto udp|tcp|both] [--comment X] [--json]
 #   kctl.sh server firewall deny  --port P [--proto udp|tcp|both] [--json]
 #       -> **唯一会改主机防火墙的两条命令**(server 写能力)。先探测后端再动手, 逐后端报告:
@@ -431,6 +434,20 @@ cmds = {
                 "hop_range_open、auto_rules(pcc-auto-<port> 标记的规则)、notes。能识别用户机器的自定义单元 "
                 "nftables-ufw-panel.service (RemainAfterExit → active(exited) 表示规则已加载, 不是没开)。"
                 "不写规则、不改任何配置"},
+    "server.firewall.status": {
+        "supported": True, "since": 17, "isolated": False, "isolation": iso,
+        "options": ["--name", "--json"], "readonly": True, "root_required": False,
+        "note": "只读治理状态探测(不 plan/apply、不写规则): 探测 catSafety/ufw/nft/iptables/firewalld, "
+                "输出 backend/writable/reason/notes(另附 catsafety/firewalld/backends_active 诊断字段)。"
+                "用于 PCC 判断本机防火墙是否可由 allow/deny 自动管理; --name 可选(节点名上下文, 不影响探测)。"},
+    "server.firewall.plan": {
+        "supported": True, "since": 18, "isolated": False, "isolation": iso,
+        "options": ["--op", "--port", "--proto", "--name", "--json"],
+        "readonly": True, "root_required": False,
+        "defaults": {"proto": "udp"},
+        "note": "只读 plan (不写规则、不调用 allow/deny): 复用 server firewall 同一份探测实现, "
+                "按 --op allow|deny + --port/--proto 计算将选用的 backend、将执行的动作、风险/阻断原因与复查点; "
+                "可用于 PCC 在真正放行前展示预览。输出不代表已改动主机防火墙。"},
     # ---- 写: 端口放行 / 撤销放行 (唯一会改主机防火墙的两条命令) ----
     "server.firewall.allow": {
         "supported": True, "since": 8, "isolated": False, "isolation": iso,
@@ -899,6 +916,8 @@ def marker_cond(name):
 gate("server.nodes", [SRV])
 gate("server.certs", [SRV])
 gate("server.firewall", [SRV])
+gate("server.firewall.status", [SRV])
+gate("server.firewall.plan", [SRV])
 for _k in ("server.firewall.allow", "server.firewall.deny"):
     gate(_k, [SRV, FW])
 gate("server.ports.free", [SRV, marker_cond("__pick_hop_range")])
@@ -2241,6 +2260,542 @@ _kctl_cmd_server_firewall() {
   _kctl_emit "$(_kctl_fw_probe_json "$etc")" "ok"
 }
 
+_kctl_cmd_server_firewall_status() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)
+        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }
+        name="$2"; shift 2 ;;
+      --json) shift ;; # 全局已处理; 容错
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server firewall status 只认 --name/--json)" "null" 2; return 2 ;;
+    esac
+  done
+  local etc; etc="$(_kctl_etc_dir)"
+  local probe
+  probe="$(_kctl_fw_probe_json "$etc")"
+  local out
+  out="$(python3 - "$probe" "$name" "$(id -u)" <<'PY'
+import json, os, shutil, subprocess, sys
+
+probe = json.loads(sys.argv[1] or "{}")
+name = sys.argv[2] or ""
+try:
+    uid = int(sys.argv[3] or "1")
+except Exception:
+    uid = 1
+
+def run(cmd, timeout=6):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+def have(b):
+    return bool(shutil.which(b))
+
+# ---- catSafety 探测 (与 allow/deny 同一口径: command -v / which) ----
+catsafety_bin = ""
+for cand in ("catSafety", "catsafety"):
+    p = shutil.which(cand)
+    if p:
+        catsafety_bin = p
+        break
+catsafety_exec = bool(catsafety_bin) and os.path.exists(catsafety_bin) and os.access(catsafety_bin, os.X_OK)
+
+# ---- firewalld 探测 (probe 只记录 installed; status 需要 active 状态) ----
+installed = probe.get("installed") or {}
+firewalld_installed = bool(installed.get("firewalld")) or have("firewall-cmd")
+firewalld_active = False
+firewalld_state = ""
+if have("firewall-cmd"):
+    firewalld_state = run(["firewall-cmd", "--state"], timeout=6)
+    # 只把 "running" 视为生效; 其它输出(not running/错误)不冒充
+    firewalld_active = (firewalld_state == "running")
+
+# ---- backend: 复用 probe 判定, 补上 firewalld active 的情况 ----
+backend = probe.get("backend") or "none"
+backends_active = [b for b in (probe.get("backends_active") or []) if b in ("ufw", "nftables", "iptables")]
+if firewalld_active and "firewalld" not in backends_active:
+    backends_active = backends_active + ["firewalld"]
+    if backend == "none":
+        backend = "firewalld"
+    elif backend in ("ufw", "nftables", "iptables", "firewalld"):
+        backend = "multiple"
+    # 已是 multiple 则保持
+
+# ---- writable / reason ----
+is_root = (uid == 0)
+active_map = probe.get("active") or {}
+has_native = bool(active_map.get("ufw") or active_map.get("nftables") or active_map.get("iptables")) \
+    or any(b in ("ufw", "nftables", "iptables") for b in backends_active)
+
+notes = []
+for n in (probe.get("notes") or []):
+    if isinstance(n, str) and n and n not in notes:
+        notes.append(n)
+
+if catsafety_exec:
+    notes.append("catSafety 已检测到: %s (allow/deny 会优先尝试 catSafety, 失败回退内置逻辑)".format(catsafety_bin))
+elif catsafety_bin:
+    notes.append("catSafety 已发现但不可执行: %s".format(catsafety_bin))
+else:
+    notes.append("catSafety 未检测到: 沿用内置防火墙逻辑 (非阻断); 建议安装 catSafety 统一管理端口。")
+
+if firewalld_active:
+    notes.append("firewalld 状态: running (已探测)")
+elif firewalld_installed:
+    notes.append("firewalld 已安装但未处于 running 状态 (firewall-cmd --state=%s)".format(firewalld_state or "unknown"))
+
+if backend == "none":
+    notes.append("未检测到生效的主机防火墙: 端口可达性可能取决于云厂商安全组/NAT 网关 (PCC 无法直接修改)")
+
+writable = False
+reason = ""
+if not is_root:
+    writable = False
+    if catsafety_exec or has_native or firewalld_active:
+        reason = "检测到防火墙后端, 但当前非 root: allow/deny 需要 root 权限 (ufw/nft/iptables/catSafety 均需提权)"
+    elif backend == "none" and not catsafety_exec:
+        reason = "未检测到生效的防火墙后端, 且当前非 root; 本机可能无主机防火墙或由云安全组控制"
+    else:
+        reason = "当前非 root, 无法修改防火墙"
+else:
+    if catsafety_exec:
+        writable = True
+        reason = "检测到 catSafety (可执行): allow/deny 将优先走 catSafety (owner=hysteria2), 失败时回退内置后端逻辑"
+    elif has_native:
+        native_list = [b for b in backends_active if b in ("ufw", "nftables", "iptables")]
+        if not native_list:
+            # probe backend 可能是 multiple/单后端但 backends_active 未同步时, 兜底用 active_map
+            for k in ("ufw", "nftables", "iptables"):
+                if active_map.get(k):
+                    native_list.append("nftables" if k == "nftables" else k)
+        reason = "检测到可写的本机防火墙后端 (%s): allow/deny 可按内置逻辑写入" % (",".join(native_list) or backend)
+    elif firewalld_active:
+        writable = False
+        reason = "检测到 firewalld 处于 running, 但内置 allow/deny 暂不直接写 firewalld; 需 catSafety 或手工处理"
+    elif backend == "none":
+        writable = False
+        reason = "未检测到生效的防火墙后端 (ufw/nftables/iptables/firewalld 均未生效): 本机可能不拦端口, 或由云安全组/NAT 网关控制 (PCC 无法直接修改)"
+    else:
+        writable = False
+        reason = "检测到后端=%s, 但当前没有可用的写入路径" % backend
+
+out = {
+    "name": name or None,
+    "backend": backend,
+    "writable": writable,
+    "reason": reason,
+    "notes": notes,
+    # 附加字段 (只读诊断, 不影响 allow/deny)
+    "catsafety": {"detected": bool(catsafety_bin), "executable": catsafety_exec, "bin": catsafety_bin or None},
+    "firewalld": {"installed": firewalld_installed, "active": firewalld_active, "state": firewalld_state or None},
+    "backends_active": backends_active,
+    "probe_backend": probe.get("backend") or "none",
+    "scope": "只读: 不写 ufw/nft/iptables/firewalld 规则, 不改任何配置",
+}
+print(json.dumps(out, ensure_ascii=False))
+PY
+)"
+  _kctl_emit "$out" "ok"
+}
+
+_kctl_cmd_server_firewall_plan() {  # 只读: 计算 allow/deny 将做什么，不写规则、不调用 allow/deny
+  local op="" name="" port="" proto="udp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --op)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--op 缺少取值 (allow|deny)" "null" 2; return 2; }; op="$2"; shift 2 ;;
+      --name)
+        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }
+        name="$2"; shift 2 ;;
+      --port)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --proto) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      --json) shift ;; # 全局已处理; 容错
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server firewall plan 只认 --op/--port/--proto/--name/--json)" "null" 2; return 2 ;;
+    esac
+  done
+  case "$op" in
+    allow|deny) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --op (allow|deny)" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--op 只允许 allow|deny（当前 '$op'）" "null" 2; return 2 ;;
+  esac
+  [[ -n "$port" ]] || { _json_fail INVALID_ARGUMENT "缺少 --port P（只放行单个端口；端口跳跃只传首端口）" "null" 2; return 2; }
+  if [[ "$port" =~ ^[0-9]+[:\-][0-9]+$ ]]; then
+    _json_fail INVALID_ARGUMENT \
+      "只接受单个端口，收到区间 '$port'：宿主侧只需放行跳跃区间的**首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口），传首端口即可。云安全组要整段，但它在主机之外，PCC/kctl 改不到，只能去云控制台放行" \
+      "null" 2
+    return 2
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口非法: '$port'（1-65535 的整数）" "null" 2; return 2; }
+  port=$((10#$port))
+  (( port >= 1 && port <= 65535 )) || { _json_fail INVALID_ARGUMENT "端口越界: $port（1-65535）" "null" 2; return 2; }
+  case "$proto" in
+    udp|tcp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 只允许 udp|tcp|both（当前 '$proto'）" "null" 2; return 2 ;;
+  esac
+
+  local etc probe
+  etc="$(_kctl_etc_dir)"
+  probe="$(_kctl_fw_probe_json "$etc")"
+  local out
+  out="$(python3 - "$probe" "$op" "$port" "$proto" "$name" "$(id -u)" <<'PY'
+import json, os, re, shutil, subprocess, sys
+
+probe = json.loads(sys.argv[1] or "{}")
+op = sys.argv[2]
+port = int(sys.argv[3])
+proto_arg = sys.argv[4]
+name = sys.argv[5] or ""
+try:
+    uid = int(sys.argv[6] or "1")
+except Exception:
+    uid = 1
+
+protos = ["udp", "tcp"] if proto_arg == "both" else [proto_arg]
+marker = "pcc-auto-%d" % port
+comment = marker
+
+def have(b):
+    return bool(shutil.which(b))
+
+def run(cmd, timeout=6):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+# ---- catSafety 探测 (与 status/allow 同口径: command -v / which) ----
+catsafety_bin = ""
+for cand in ("catSafety", "catsafety"):
+    p = shutil.which(cand)
+    if p:
+        catsafety_bin = p
+        break
+catsafety_exec = bool(catsafety_bin) and os.path.exists(catsafety_bin) and os.access(catsafety_bin, os.X_OK)
+
+# ---- firewalld 探测 (与 status 同口径) ----
+installed = probe.get("installed") or {}
+firewalld_installed = bool(installed.get("firewalld")) or have("firewall-cmd")
+firewalld_active = False
+firewalld_state = ""
+if have("firewall-cmd"):
+    firewalld_state = run(["firewall-cmd", "--state"], timeout=6)
+    firewalld_active = (firewalld_state == "running")
+
+backend = probe.get("backend") or "none"
+backends_active = [b for b in (probe.get("backends_active") or []) if b in ("ufw", "nftables", "iptables")]
+if firewalld_active and "firewalld" not in backends_active:
+    backends_active = backends_active + ["firewalld"]
+    if backend == "none":
+        backend = "firewalld"
+    elif backend in ("ufw", "nftables", "iptables", "firewalld"):
+        backend = "multiple"
+
+is_root = (uid == 0)
+active_map = probe.get("active") or {}
+has_native = bool(active_map.get("ufw") or active_map.get("nftables") or active_map.get("iptables")) \
+    or any(b in ("ufw", "nftables", "iptables") for b in backends_active)
+
+# ---- writable/reason (与 status 同口径) ----
+writable = False
+reason = ""
+if not is_root:
+    writable = False
+    if catsafety_exec or has_native or firewalld_active:
+        reason = "检测到防火墙后端, 但当前非 root: allow/deny 需要 root 权限 (ufw/nft/iptables/catSafety 均需提权)"
+    elif backend == "none" and not catsafety_exec:
+        reason = "未检测到生效的防火墙后端, 且当前非 root; 本机可能无主机防火墙或由云安全组控制"
+    else:
+        reason = "当前非 root, 无法修改防火墙"
+else:
+    if catsafety_exec:
+        writable = True
+        reason = "检测到 catSafety (可执行): allow/deny 将优先走 catSafety (owner=hysteria2), 失败时回退内置后端逻辑"
+    elif has_native:
+        native_list = [b for b in backends_active if b in ("ufw", "nftables", "iptables")]
+        if not native_list:
+            for k in ("ufw", "nftables", "iptables"):
+                if active_map.get(k):
+                    native_list.append("nftables" if k == "nftables" else k)
+        writable = True
+        reason = "检测到可写的本机防火墙后端 (%s): allow/deny 可按内置逻辑写入" % (",".join(native_list) or backend)
+    elif firewalld_active:
+        writable = False
+        reason = "检测到 firewalld 处于 running, 但内置 allow/deny 暂不直接写 firewalld; 需 catSafety 或手工处理"
+    elif backend == "none":
+        writable = False
+        reason = "未检测到生效的防火墙后端 (ufw/nftables/iptables/firewalld 均未生效): 本机可能不拦端口, 或由云安全组/NAT 网关控制 (PCC 无法直接修改)"
+    else:
+        writable = False
+        reason = "检测到后端=%s, 但当前没有可用的写入路径" % backend
+
+# ---- 复用 probe 里的规则证据做"将要做什么"的只读推演 ----
+ports_open = probe.get("ports_open") or []
+auto_rules = probe.get("auto_rules") or []
+
+def ufw_matches(proto):
+    ours, others = [], []
+    for line in [r.get("raw", "") for r in ports_open if r.get("source") == "ufw" and r.get("action") == "ALLOW"]:
+        # probe ports_open 里 ufw 行保留 raw; 也用 auto_rules 更精确
+        pass
+    # 用 auto_rules + ports_open 组合判断
+    # ours: auto_rules 中 backend==ufw 且 port==port 且 proto 匹配
+    for r in auto_rules:
+        if r.get("backend") != "ufw":
+            continue
+        if int(r.get("port") or 0) != port:
+            continue
+        rp = r.get("proto") or "any"
+        if rp not in (proto, "any", "both"):
+            continue
+        ours.append(r.get("raw") or ("ufw pcc-auto-%d/%s" % (port, proto)))
+    # others: ports_open 里 ufw ACCEPT 命中端口但不是我们的标记
+    for o in ports_open:
+        if o.get("source") != "ufw" or o.get("action") != "ALLOW":
+            continue
+        if not (int(o.get("start", -1)) <= port <= int(o.get("end", -2))):
+            continue
+        op_proto = o.get("proto") or "any"
+        if op_proto not in (proto, "any"):
+            continue
+        raw = o.get("raw") or ""
+        if marker not in raw:
+            others.append(raw)
+    # 去重
+    def dedup(xs):
+        seen=set(); out=[]
+        for x in xs:
+            if x in seen: continue
+            seen.add(x); out.append(x)
+        return out
+    return dedup(ours), dedup(others)
+
+def ipt_matches(proto):
+    ours, others = [], []
+    for r in auto_rules:
+        if r.get("backend") != "iptables":
+            continue
+        if int(r.get("port") or 0) != port:
+            continue
+        rp = r.get("proto") or "any"
+        if rp not in (proto, "any", "both"):
+            continue
+        ours.append(r.get("raw") or ("iptables pcc-auto-%d/%s" % (port, proto)))
+    for o in ports_open:
+        if o.get("source") != "iptables" or o.get("action") != "ACCEPT":
+            continue
+        if not (int(o.get("start", -1)) <= port <= int(o.get("end", -2))):
+            continue
+        op_proto = o.get("proto") or "any"
+        if op_proto not in (proto, "any"):
+            continue
+        raw = o.get("raw") or ""
+        if marker not in raw:
+            others.append(raw)
+    def dedup(xs):
+        seen=set(); out=[]
+        for x in xs:
+            if x in seen: continue
+            seen.add(x); out.append(x)
+        return out
+    return dedup(ours), dedup(others)
+
+def nft_live_from_probe():
+    # probe 里没有 nft handle 列表，但有 auto_rules(backend=nftables) 和 pcc_auto_table_present
+    rows = []
+    for r in auto_rules:
+        if r.get("backend") != "nftables":
+            continue
+        rows.append({
+            "raw": r.get("raw") or "",
+            "port": int(r.get("port") or 0),
+            "proto": r.get("proto") or "any",
+            "marker": (marker in (r.get("raw") or "")) or (int(r.get("port") or 0) == port),
+        })
+    return rows
+
+actions = []
+risks = []
+notes = []
+
+# 通用 notes（与 allow/deny 一致的关键信息）
+notes.append("本命令为只读 plan: 不写 ufw/nft/iptables 规则, 不调用 allow/deny, 不创建备份。")
+notes.append("云安全组 / NAT 网关在主机之外：实际 allow/deny 也只改本机防火墙，云控制台那层需人工放行（端口跳跃要放行整段 UDP，宿主侧只需首端口）。")
+if catsafety_exec:
+    notes.append("检测到 catSafety (%s): 实际 allow/deny 会优先尝试 catSafety (owner=hysteria2, --family both --tag pcc-hy2 --json)；失败再回退内置逻辑。" % catsafety_bin)
+elif catsafety_bin:
+    notes.append("检测到 catSafety 但不可执行 (%s): 实际 allow/deny 会回退内置逻辑。" % catsafety_bin)
+else:
+    notes.append("未检测到 catSafety: 实际 allow/deny 将沿用内置防火墙逻辑（非阻断）。")
+
+# backend 选择（与 allow/deny 同口径）
+plan_backends = [b for b in backends_active if b in ("ufw", "nftables", "iptables")]
+if "ufw" in plan_backends and "iptables" in plan_backends:
+    plan_backends = [b for b in plan_backends if b != "iptables"]
+    notes.append("ufw 生效时实际 allow/deny 不会额外写 iptables：ufw 规则本身就落在 iptables 上，写两套会撤不干净。")
+if not plan_backends and backend in ("ufw", "nftables", "iptables"):
+    plan_backends = [backend]
+
+if catsafety_exec:
+    # allow/deny 实际会先走 catSafety（只要 bin 存在且可执行），成功则不走内置后端
+    actions.append({
+        "engine": "catsafety",
+        "op": op,
+        "proto": proto_arg,
+        "command": "catSafety port %s hysteria2 %d --proto %s --family both --tag pcc-hy2 --json" % (op, port, proto_arg),
+        "note": "优先路径；若 catSafety 调用失败，自动回退到下方内置后端计划。",
+    })
+
+if not plan_backends and not catsafety_exec:
+    if backend == "none":
+        risks.append("NO_FIREWALL: 未检测到生效的防火墙后端（ufw/nftables/iptables）；实际 allow/deny 会返回 exit 7（除非 catSafety 可用）。")
+    elif firewalld_active:
+        risks.append("FIREWALLD_ONLY: firewalld running 但内置 allow/deny 暂不直接写 firewalld；实际 allow/deny 会返回 exit 7/不可写（除非 catSafety 可用）。")
+    else:
+        risks.append("NO_WRITABLE_BACKEND: 未找到可写的内置后端；实际 allow/deny 可能失败。")
+
+# 对每个后端推演动作（内置逻辑）
+for b in plan_backends:
+    for p in protos:
+        if b == "ufw":
+            ours, others = ufw_matches(p)
+            if op == "allow":
+                if ours:
+                    actions.append({"engine": "ufw", "op": op, "proto": p, "action": "skip", "reason": "already_present", "evidence": ours[:2],
+                                    "command": "ufw allow %d/%s comment '%s'" % (port, p, comment)})
+                elif others:
+                    actions.append({"engine": "ufw", "op": op, "proto": p, "action": "skip", "reason": "already_allowed_by_others", "evidence": others[:2],
+                                    "command": "ufw allow %d/%s comment '%s'" % (port, p, comment)})
+                    risks.append("端口 %d/%s 已被用户规则放行(ufw): 实际 allow 不会重复添加，也不会加 pcc-auto 标记；deny 不会删除该规则。" % (port, p))
+                else:
+                    actions.append({"engine": "ufw", "op": op, "proto": p, "action": "add",
+                                    "command": "ufw allow %d/%s comment '%s'" % (port, p, comment),
+                                    "verify": "ufw status | grep pcc-auto-%d" % port})
+            else:
+                ours, _others = ufw_matches(p)
+                if ours:
+                    actions.append({"engine": "ufw", "op": op, "proto": p, "action": "delete_marked",
+                                    "reason": "remove_only_pcc_auto",
+                                    "evidence": ours[:3],
+                                    "command": "ufw --force delete <按 ufw status numbered 定位的 pcc-auto-%d 规则编号>" % port,
+                                    "verify": "ufw status | grep pcc-auto-%d (应无)" % port})
+                else:
+                    actions.append({"engine": "ufw", "op": op, "proto": p, "action": "skip", "reason": "not_present",
+                                    "command": "ufw --force delete <编号> (无匹配 pcc-auto 规则)"})
+        elif b == "nftables":
+            rows = [r for r in nft_live_from_probe() if int(r.get("port") or 0) == port and r.get("proto") in (p, "any")]
+            ours = [r for r in rows if r.get("marker")]
+            same = rows
+            if op == "allow":
+                if ours:
+                    actions.append({"engine": "nftables", "op": op, "proto": p, "action": "skip", "reason": "already_present",
+                                    "evidence": [r.get("raw") for r in ours[:2]],
+                                    "command": "nft add rule inet pcc_auto input %s dport %d accept comment \"%s\"" % (p, port, comment)})
+                elif same:
+                    actions.append({"engine": "nftables", "op": op, "proto": p, "action": "skip", "reason": "already_present_in_pcc_auto",
+                                    "evidence": [r.get("raw") for r in same[:2]],
+                                    "command": "nft add rule inet pcc_auto input %s dport %d accept comment \"%s\"" % (p, port, comment)})
+                else:
+                    need_table = not bool(probe.get("pcc_auto_table_present"))
+                    actions.append({"engine": "nftables", "op": op, "proto": p, "action": "add",
+                                    "command": "nft add rule inet pcc_auto input %s dport %d accept comment \"%s\"" % (p, port, comment),
+                                    "pre_steps": (["add table inet pcc_auto", "add chain inet pcc_auto input { type filter hook input priority 10 ; policy accept ; }"] if need_table else []),
+                                    "verify": "nft -a list table inet pcc_auto | grep pcc-auto-%d" % port})
+            else:
+                targets = [r for r in rows if r.get("marker")]
+                if targets:
+                    actions.append({"engine": "nftables", "op": op, "proto": p, "action": "delete_marked",
+                                    "reason": "remove_only_pcc_auto",
+                                    "evidence": [r.get("raw") for r in targets[:3]],
+                                    "command": "nft delete rule inet pcc_auto input handle <handle> (仅 pcc-auto-%d)" % port,
+                                    "post_step": "若表空则 delete table inet pcc_auto",
+                                    "verify": "nft list table inet pcc_auto (应无该规则)"})
+                else:
+                    actions.append({"engine": "nftables", "op": op, "proto": p, "action": "skip", "reason": "not_present",
+                                    "command": "nft delete rule ... (无匹配 pcc-auto 规则)"})
+        elif b == "iptables":
+            ours, others = ipt_matches(p)
+            if op == "allow":
+                if ours:
+                    actions.append({"engine": "iptables", "op": op, "proto": p, "action": "skip", "reason": "already_present",
+                                    "evidence": ours[:2],
+                                    "command": "iptables -I INPUT 1 -p %s --dport %d -m comment --comment %s -j ACCEPT" % (p, port, comment)})
+                elif others:
+                    actions.append({"engine": "iptables", "op": op, "proto": p, "action": "skip", "reason": "already_allowed_by_others",
+                                    "evidence": others[:2],
+                                    "command": "iptables -I INPUT 1 -p %s --dport %d -m comment --comment %s -j ACCEPT" % (p, port, comment)})
+                    risks.append("端口 %d/%s 已被用户规则放行(iptables): 实际 allow 不会重复添加，也不会加 pcc-auto 标记；deny 不会删除该规则。" % (port, p))
+                else:
+                    actions.append({"engine": "iptables", "op": op, "proto": p, "action": "add",
+                                    "command": "iptables -I INPUT 1 -p %s --dport %d -m comment --comment %s -j ACCEPT" % (p, port, comment),
+                                    "verify": "iptables -S INPUT | grep pcc-auto-%d" % port})
+            else:
+                ours, _others = ipt_matches(p)
+                if ours:
+                    actions.append({"engine": "iptables", "op": op, "proto": p, "action": "delete_marked",
+                                    "reason": "remove_only_pcc_auto",
+                                    "evidence": ours[:3],
+                                    "command": "iptables -D INPUT ... (仅带 comment pcc-auto-%d 的规则)" % port,
+                                    "verify": "iptables -S INPUT | grep pcc-auto-%d (应无)" % port})
+                else:
+                    actions.append({"engine": "iptables", "op": op, "proto": p, "action": "skip", "reason": "not_present",
+                                    "command": "iptables -D INPUT ... (无匹配 pcc-auto 规则)"})
+
+# ---- risks / notes ----
+if not is_root:
+    risks.append("当前非 root: 实际 allow/deny 会被拒绝(exit 6)；plan 只是只读预览。")
+if backend == "none" and not catsafety_exec:
+    risks.append("当前无生效主机防火墙后端: 实际 allow/deny 会返回 NO_FIREWALL/exit 7。")
+if "iptables" in plan_backends:
+    notes.append("iptables 规则不持久化：重启后需要重新放行（或 iptables-persistent）。")
+if "nftables" in plan_backends:
+    notes.append("nftables 实际写入只动独立表 inet pcc_auto（不改别人的表/链）；该表不自动持久化。")
+    shadow = probe.get("nft_shadow")
+    if shadow and (shadow.get("policy_drop_present") or shadow.get("dport_drop_rule_count")):
+        risks.append("nft shadow: 检测到别的表有 policy drop / dport drop 规则；inet pcc_auto 的 accept 可能被覆盖，allow 后复查可能 NOT_VERIFIED/实际不通。")
+if firewalld_active and not catsafety_exec:
+    risks.append("firewalld running 但内置逻辑不写 firewalld；若无 catSafety，实际 allow/deny 不可写。")
+if op == "deny":
+    notes.append("deny 只删带 pcc-auto-%d 标记的规则；用户手加规则不会被删除。" % port)
+if op == "allow":
+    notes.append("allow 幂等：已存在的 pcc-auto 规则会 skipped(already_present)；用户手加的同端口放行也会 skipped(already_allowed_by_others)。")
+notes.append("实际 allow/deny 执行前会先落规则集快照到 ${PCC_FW_BACKUP_DIR:-/tmp/pcc-fw-backup}/<UTC>-<action><port>/。")
+notes.append("实际 allow/deny 写后会复查（ufw status / nft list / iptables -S），复查不到会报 NOT_VERIFIED/exit 5。")
+
+out = {
+    "op": op,
+    "port": port,
+    "proto": proto_arg,
+    "protos": protos,
+    "name": name or None,
+    "backend": backend,
+    "backends_active": plan_backends,
+    "catsafety": {"detected": bool(catsafety_bin), "executable": catsafety_exec, "bin": catsafety_bin or None},
+    "firewalld": {"installed": firewalld_installed, "active": firewalld_active, "state": firewalld_state or None},
+    "writable": writable,
+    "reason": reason,
+    "planned_actions": actions,
+    "risks": risks,
+    "notes": notes,
+    "evidence": {
+        "probe_backend": probe.get("backend") or "none",
+        "probe_backends_active": probe.get("backends_active") or [],
+        "pcc_auto_table_present": bool(probe.get("pcc_auto_table_present")),
+        "auto_rules_count": int(probe.get("auto_rules_count") or 0),
+        "nft_shadow": probe.get("nft_shadow"),
+        "nft_blocked": bool(probe.get("nft_blocked")),
+    },
+    "scope": "只读: 计算 plan/预览, 不写 ufw/nft/iptables 规则, 不调用 allow/deny, 不创建备份",
+}
+print(json.dumps(out, ensure_ascii=False))
+PY
+)"
+  _kctl_emit "$out" "ok"
+}
+
 # ------------------------------------------------------------------ firewall allow / deny (写)
 # 用户原话: "你做的这个启动放行我很喜欢, 但是它没有自动去开放端口。有什么好的方法吗?"
 # 所以这一节补的是**唯一会因为我们的命令行而改主机防火墙**的地方。安全约束写死：
@@ -2331,14 +2886,24 @@ try:
 except Exception:
     print("none")' 2>/dev/null || true)"
   [[ -n "$backend" ]] || backend="none"
-  if [[ "$backend" == "none" ]]; then
+  # catSafety 集成（PCC 治理要求）：有则优先用 catSafety（owner=hysteria2），
+  # 无则沿用原逻辑 + 非阻断提示；不写死 SSH 端口，不扩大主工作流。
+  # ★ 先检测 catSafety 再做 backend=none 判定：backend=none 但 catSafety 存在时
+  #   交给 catSafety 决定（它有自己的后端检测/能力判断）；同时避免 set -u 下未定义变量。
+  local catsafety_bin=""
+  if command -v catSafety >/dev/null 2>&1; then
+    catsafety_bin="$(command -v catSafety)"
+  elif command -v catsafety >/dev/null 2>&1; then
+    catsafety_bin="$(command -v catsafety)"
+  fi
+  if [[ "$backend" == "none" && -z "$catsafety_bin" ]]; then
     _json_fail NO_FIREWALL \
       "没检测到生效的防火墙后端（ufw / nftables / iptables 都没有在跑）：本机可能本来就不拦端口，或者拦截发生在云安全组 / NAT 网关那一层 —— 那一层 PCC 改不到，只能去云控制台放行" \
       "$(printf '{"backend":"none","port":%d,"proto":"%s","action":"%s"}' "$port" "$proto" "$action")" 7
     return 7
   fi
   local out
-  out="$(python3 - "$probe" "$action" "$port" "$proto" "$comment" "$fw_backup" <<'PY'
+  out="$(python3 - "$probe" "$action" "$port" "$proto" "$comment" "$fw_backup" "$catsafety_bin" <<'PY'
 import json, re, shlex, subprocess, sys
 
 probe = json.loads(sys.argv[1] or "{}")
@@ -2347,6 +2912,7 @@ port = int(sys.argv[3])
 proto_arg = sys.argv[4]
 user_comment = sys.argv[5] if len(sys.argv) > 5 else ""
 backup_dir = sys.argv[6] if len(sys.argv) > 6 else ""
+catsafety_bin = sys.argv[7] if len(sys.argv) > 7 else ""
 marker = "pcc-auto-%d" % port
 # 标记永远在最前面：deny 靠它认领规则；用户给的 --comment 只作为人类可读的尾巴
 comment = marker + ((" " + user_comment) if user_comment else "")
@@ -2360,6 +2926,9 @@ if "ufw" in backends and "iptables" in backends:
 if not backends:
     backends = [backend] if backend in ("ufw", "nftables", "iptables") else []
 
+catsafety = {"detected": bool(catsafety_bin), "bin": catsafety_bin, "used": False,
+             "owner": "hysteria2", "note": ""}
+
 
 def run(cmd, timeout=25):
     try:
@@ -2367,6 +2936,47 @@ def run(cmd, timeout=25):
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except Exception as e:                     # noqa: BLE001 - 命令缺失/超时都算这一后端的失败
         return 1, "", "%s: %s" % (type(e).__name__, e)
+
+
+def try_catsafety(action_name, proto_value):
+    """优先使用 catSafety（owner=hysteria2）。返回 (result_dict|None, note)。"""
+    if not catsafety_bin:
+        return None, "catSafety 未检测到：沿用内置防火墙逻辑（非阻断）；建议安装 catSafety 统一管理端口。"
+    import os, shutil
+    exe = catsafety_bin
+    if not os.path.isabs(exe):
+        resolved = shutil.which(exe)
+        if resolved:
+            exe = resolved
+    if not (os.path.exists(exe) and os.access(exe, os.X_OK)):
+        return None, "catSafety 不可执行(%s)：沿用内置防火墙逻辑（非阻断）。" % exe
+    cmd = [exe, "port", action_name, "hysteria2", str(port),
+           "--proto", proto_value, "--family", "both", "--tag", "pcc-hy2", "--json"]
+    rc, out, err = run(cmd, timeout=30)
+    raw = (out or "").strip()
+    parsed = None
+    if raw:
+        # 取最后一行可解析 JSON（兼容可能的前置输出）
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+                break
+            except Exception:
+                continue
+    if rc == 0 and isinstance(parsed, dict):
+        return {"ok": True, "rc": rc, "cmd": cmd, "result": parsed, "stderr": (err or "").strip()}, ""
+    # 失败：不阻断，回退原逻辑
+    detail = ""
+    if isinstance(parsed, dict):
+        detail = str(parsed.get("message") or parsed.get("error") or parsed.get("code") or "")
+    if not detail:
+        detail = ((err or "").strip() or (out or "").strip() or "exit %d" % rc)
+    detail = detail[:300]
+    return None, ("catSafety 检测到但本次调用失败(%s)：沿用内置防火墙逻辑（非阻断）。原因：%s"
+                  % (exe, detail))
 
 
 def nft_write(script):
@@ -2634,17 +3244,58 @@ def verify(backend_name, proto):
 
 # ------------------------------------------------------------------ 执行
 applied, skipped, failed = [], [], []
-for b in backends:
-    for p in protos:
-        try:
-            item = allow(b, p) if action == "allow" else deny(b, p)
-        except Exception as e:                 # noqa: BLE001 - 单后端失败不影响别的后端
-            failed.append({"backend": b, "proto": p, "error": str(e)})
-            continue
-        if item.get("skipped"):
+cs_result, cs_note = (None, "")
+if catsafety_bin:
+    cs_result, cs_note = try_catsafety(action, proto_arg)
+    catsafety["note"] = cs_note
+    if isinstance(cs_result, dict):
+        catsafety["used"] = True
+        catsafety["result"] = cs_result.get("result")
+        catsafety["stderr"] = cs_result.get("stderr") or ""
+        # 将 catSafety 结果映射到既有 applied/skipped 形状（保持外层契约稳定）
+        r = cs_result.get("result") or {}
+        changed = bool(r.get("changed", True))
+        replayed = bool(r.get("replayed"))
+        item = {
+            "backend": "catsafety",
+            "proto": proto_arg,
+            "rule": "catSafety port %s hysteria2 %d --proto %s --family both --tag pcc-hy2 --json" % (
+                action, port, proto_arg),
+            "changed": changed and not replayed,
+            "catsafety": {
+                "owner": "hysteria2",
+                "replayed": replayed,
+                "code": r.get("code"),
+                "message": r.get("message"),
+            },
+        }
+        if replayed or not changed:
+            item["skipped"] = "already_present" if action == "allow" else "not_present"
             skipped.append(item)
         else:
             applied.append(item)
+    else:
+        # catSafety 存在但调用失败：不阻断，回退原逻辑
+        catsafety["fallback_reason"] = cs_note
+else:
+    catsafety["note"] = "catSafety 未检测到：沿用内置防火墙逻辑（非阻断）；建议安装 catSafety 统一管理端口。"
+
+if not catsafety.get("used"):
+    if not catsafety_bin:
+        # 无 catSafety：原逻辑
+        pass
+    # 原逻辑（无 catSafety 或 catSafety 失败回退）
+    for b in backends:
+        for p in protos:
+            try:
+                item = allow(b, p) if action == "allow" else deny(b, p)
+            except Exception as e:                 # noqa: BLE001 - 单后端失败不影响别的后端
+                failed.append({"backend": b, "proto": p, "error": str(e)})
+                continue
+            if item.get("skipped"):
+                skipped.append(item)
+            else:
+                applied.append(item)
 
 ver = {"by_backend": {}}
 for b in backends:
@@ -2674,11 +3325,36 @@ ver["owned"] = bool(owned)
 ver["effective_backends"] = [b for b, hit in effective.items() if hit]
 ver["still_allowed_by_others"] = bool(present and not owned)
 
+if catsafety.get("used"):
+    ver["source"] = "catsafety"
+    ver["catsafety_owner"] = "hysteria2"
+    # catSafety 已执行并返回成功；后端探测作为补充证据，不把 catSafety 成功误判为失败
+    if not backends:
+        ver["port_open"] = (action == "allow")
+        ver["note"] = "未探测到本机 ufw/nft/iptables 后端，结果以 catSafety 回执为准"
+    else:
+        if action == "allow" and not ver["port_open"]:
+            ver["port_open"] = True
+            ver["note"] = "后端探测未直接命中规则，但 catSafety 已成功执行（以 catSafety 为准）"
+        if action == "deny" and ver["port_open"] and not ver["owned"]:
+            # 仍有他人规则放行不算本次 deny 失败；port_open 表示 owned 语义已在上面处理
+            pass
+
 notes = []
 notes.append("云安全组 / NAT 网关在主机之外：这次只改了**本机**防火墙，云控制台那层必须你自己放行"
              "（端口跳跃要放行整段 UDP，宿主侧只需首端口）")
-notes.append("标记 pcc-auto-%d 是回收凭据：`server firewall deny --port %d` 只删带这个标记的规则，"
-             "不会动你手加的规则" % (port, port))
+if catsafety.get("used"):
+    notes.append("本次通过 catSafety 执行端口操作（owner=hysteria2）；catSafety 负责 SSH 保护/回滚/账本。")
+elif catsafety_bin:
+    notes.append(catsafety.get("fallback_reason") or catsafety.get("note") or
+                 "catSafety 已检测到但未使用成功：已回退内置防火墙逻辑（非阻断）。")
+else:
+    notes.append(catsafety.get("note") or "catSafety 未检测到：沿用内置防火墙逻辑（非阻断）。")
+if catsafety.get("used"):
+    notes.append("端口账本/规则由 catSafety(owner=hysteria2) 管理；回滚/撤销可用同一条 kctl firewall deny 命令（会再次优先走 catSafety）。")
+else:
+    notes.append("标记 pcc-auto-%d 是回收凭据：`server firewall deny --port %d` 只删带这个标记的规则，"
+                 "不会动你手加的规则" % (port, port))
 if "ufw" in backends and "iptables" in backends:
     notes.append("ufw 生效时没有额外写 iptables：ufw 的规则本身就落在 iptables 上，写两套会撤不干净")
 if "iptables" in backends:
@@ -2750,8 +3426,9 @@ data = {
                       % (port, proto_arg) if action == "allow"
                       else "kctl.sh server firewall allow --port %d --proto %s" % (port, proto_arg)),
     "notes": notes,
-    "scope": ("只改本机防火墙：ufw 规则带 pcc-auto-<port> 注释 / nft 只动独立表 inet pcc_auto / "
-              "iptables 只插带 comment 的 ACCEPT；不改任何别人的表、链、规则，不改 /etc/hysteria"),
+    "catsafety": catsafety,
+    "scope": ("本次优先使用 catSafety(owner=hysteria2) 管理端口；若 catSafety 不可用/失败则回退内置防火墙逻辑（ufw 注释 pcc-auto-<port> / nft 独立表 inet pcc_auto / iptables 带 comment ACCEPT）。"
+              "不改 /etc/hysteria，不写死 SSH 端口；云安全组/NAT 需人工处理。"),
     "cloud_security_group": True,
 }
 # 4 行协议（与 server ports free 同一套收口）: rc / code / message / data(纯 JSON)
@@ -3757,8 +4434,8 @@ def ck_versions():
     docs = "FEATURES.zh.md §3.28"
     EXPECTED = (
         "version", "status", "capabilities", "service.status",
-        "server.nodes", "server.certs", "server.firewall", "server.firewall.allow",
-        "server.firewall.deny", "server.ports.free", "server.node.create",
+        "server.nodes", "server.certs", "server.firewall", "server.firewall.status",
+        "server.firewall.plan", "server.firewall.allow", "server.firewall.deny", "server.ports.free", "server.node.create",
         "server.node.delete", "server.node.start", "server.node.stop", "server.node.restart",
         "server.node.export", "server.config.validate", "server.install", "server.uninstall",
         "server.relay.list", "server.relay.probe",
@@ -6772,13 +7449,15 @@ _kctl_server() {
         "") _json_fail INVALID_ARGUMENT "缺少操作: server ports {free}" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server ports $op (仅 free 只读)" "null" 2 ;;
       esac ;;
-    firewall)  # 无子命令 = 只读探测; allow|deny = 唯一会改主机防火墙的两个写命令
+    firewall)  # 无子命令 = 只读探测; status/plan = 只读治理/预览; allow|deny = 唯一会改主机防火墙的两个写命令
       local fwop="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$fwop" in
-        allow) _kctl_cmd_server_firewall_op allow "$@" ;;
-        deny)  _kctl_cmd_server_firewall_op deny "$@" ;;
-        "")    _kctl_cmd_server_firewall ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server firewall $fwop (只读探测 / allow --port P / deny --port P)" "null" 2 ;;
+        status) _kctl_cmd_server_firewall_status "$@" ;;
+        plan)   _kctl_cmd_server_firewall_plan "$@" ;;
+        allow)  _kctl_cmd_server_firewall_op allow "$@" ;;
+        deny)   _kctl_cmd_server_firewall_op deny "$@" ;;
+        "")     _kctl_cmd_server_firewall ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server firewall $fwop (status/plan 只读 / allow --port P / deny --port P)" "null" 2 ;;
       esac ;;
     node)
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -10028,6 +10707,8 @@ main() {
       echo "      kctl.sh server install [--source-dir DIR] [--skip-kernel] [--kernel-installer FILE|URL] [--dry-run] [--json]" >&2
       echo "      kctl.sh server uninstall --yes-i-mean-it [--backup-dir DIR] [--dry-run] [--json]   # 先备份再删 HY2 自己的文件" >&2
       echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
+      echo "      kctl.sh server firewall status [--name N] [--json]   # 防火墙治理状态(只读: catSafety/ufw/nft/iptables/firewalld)" >&2
+      echo "      kctl.sh server firewall plan --op allow|deny --port P [--proto udp|tcp|both] [--name N] [--json]   # 只读预览: 计算动作/风险, 不改规则" >&2
       echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
       echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2
       echo "      kctl.sh server relay probe --host H --port P [--proto tcp|udp]   # 本机测目标可达性" >&2
