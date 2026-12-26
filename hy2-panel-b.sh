@@ -10098,4 +10098,7 @@ main() {
     # <<< HY2_ARGV_ROUTE_END
 }
 
-main "$@"
+# 允许被新模块结构 source 而不自动执行 main（模块化重构）
+if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
+    main "$@"
+fi
