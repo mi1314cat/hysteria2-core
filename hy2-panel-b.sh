@@ -2040,7 +2040,7 @@ node_get() {
         cert)     awk '/^  cert:/{print $2; exit}' "$f";;
         auth)     sed -n 's/^  password: //p' "$f" | head -1;;
         masq)     awk '/url: https:\/\//{print $2; exit}' "$f" | cut -d/ -f3;;
-        obfs_pw)  awk '/^obfs:/{f=1;next} f&&/^  salamander:/{g=1;next} g&&/^    password:/{print $2; exit} /^quic:|^ech:/{f=0;g=0}' "$f";;
+        obfs_pw)  awk '/^obfs:/{f=1;next} f&&/^  (salamander|gecko):/{g=1;next} g&&/^    password:/{print $2; exit} /^quic:|^ech:|^masquerade:/{f=0;g=0}' "$f";;
         ech_key)  awk '/^ech:/{f=1;next} f&&/^  keyPath:/{print $2; exit}' "$f";;
         bw_up)    awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2, $3; exit} f&&/^[a-z]/&&!/bandwidth/{exit}' "$f" | tr -d '"' ;;
         bw_down)  awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2, $3; exit}' "$f" ;;
@@ -10285,6 +10285,8 @@ _hy2_machine_dispatch() {
         __shunt_apply)        hy2_machine_shunt_apply "$@" ;;
         __shunt_clear)        hy2_machine_shunt_clear "$@" ;;
         __auth_users)         hy2_machine_auth_users "$@" ;;
+        __auth_user_add)      hy2_machine_auth_user_add "$@" ;;
+        __auth_user_remove)   hy2_machine_auth_user_remove "$@" ;;
         __auth_creds)         hy2_machine_auth_creds "$@" ;;
         __relay_mapping_add)    hy2_machine_relay_mapping_add "$@" ;;
         __relay_mapping_remove) hy2_machine_relay_mapping_remove "$@" ;;
