@@ -19,3 +19,7 @@
 ## 环境限制
 - 测试用 /tmp 仅限项目测试；正式产物放 _tasks runs/。
 - CC 受保护，只读。
+
+## RN/CC 验证 (2026-12-26)
+- RN: hysteria 二进制已安装 (v2.14.1, /usr/local/bin/hysteria); 节点 create/start/status ok; 升级 --reinstall 与 downgrade/up 回 ok; 客户端真实连接在 CC 验证通过 (SOCKS5, IP 经隧道)。
+- CC: 受保护; 仅临时配置/进程/端口, 测试后清理, 未修改现有配置。
