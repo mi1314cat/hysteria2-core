@@ -6049,6 +6049,157 @@ one_click_deploy() {
     systemctl status hysteria-server.service --no-pager 2>/dev/null | head -5
 }
 
+
+realms_menu() {
+    while true; do
+        echo -e "
+  ${GREEN}Realms P2P 中转${PLAIN} (无公网 IP 场景)
+  ----------------------
+  ${GREEN}1.${PLAIN} RN: 部署 rendezvous 介绍服务 (公网 VPS)
+  ${GREEN}2.${PLAIN} B:  创建 Realms 服务节点 (无公网 IP)
+  ${GREEN}3.${PLAIN} B:  导出 CC 客户端配置/链接
+  ${GREEN}4.${PLAIN} 说明与防呆提示
+  ${GREEN}0.${PLAIN} 返回
+  ----------------------"
+        read -p "请输入选项 [0-4]: " rc || { echo "输入被中断, 安全退出"; exit 130; }
+        case "$rc" in
+            0) return ;;
+            1) realms_deploy_rendezvous ;;
+            2) realms_create_node ;;
+            3) realms_export_client ;;
+            4) realms_help ;;
+            *) print_error "无效的选项" ;;
+        esac
+        echo && read -p "按回车键继续..." && echo
+    done
+}
+
+realms_deploy_rendezvous() {
+    print_title "部署 Realms Rendezvous 介绍服务"
+    print_info "rendezvous 是介绍服务, 不转发流量, 仅帮助双方互相认识"
+    print_info "推荐自建 (生产): https://github.com/apernet/hysteria-realm-server"
+    print_info "公共 rendezvous (仅测试): realm.hy2.io , token: public (无 SLA)"
+    echo ""
+    print_warning "自建步骤:"
+    echo "  1) 在 RN (公网 VPS) 上 clone hysteria-realm-server"
+    echo "  2) 按 README 部署, 监听 443 (HTTPS) 或 80 (HTTP, 仅开发)"
+    echo "  3) 设置强 token (如 my-secret-token-abc123)"
+    echo "  4) 确保防火墙开放 443/80 (由独立防火墙项目负责)"
+    echo ""
+    print_info "RN 的 rendezvous 地址格式: realm://<token>@<rn-host>/<realm-name>"
+    print_info "例如: realm://my-secret-token-abc123@rn.example.com/my-b-server"
+}
+
+realms_create_node() {
+    print_title "创建 Realms 服务节点 (B 服务器)"
+    print_warning "Realms 模式: 服务端无公网 IP, 通过 rendezvous 介绍"
+    print_warning "TLS 无法按域名验证, 推荐自签证书 + pinSHA256"
+    echo ""
+    # rendezvous 信息
+    local rv_host rv_token rv_name
+    rv_host=$(safe_read "Rendezvous 主机 (RN 的域名或 IP)" "")
+    [[ -z "$rv_host" ]] && { print_error "rendezvous 主机不能为空"; return; }
+    rv_token=$(safe_read "Rendezvous token" "public")
+    rv_name=$(safe_read "Realm 名称 (6-64 字符, 字母/数字/-/_)" "")
+    # 校验 realm 名称
+    if ! [[ "$rv_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$ ]]; then
+        print_error "Realm 名称非法: 必须 6-64 字符, 以字母/数字开头, 仅含字母/数字/-/_"
+        return
+    fi
+    local realm_uri="realm://${rv_token}@${rv_host}/${rv_name}"
+    print_info "Realm URI: $realm_uri"
+
+    # STUN
+    local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
+    # 节点名称
+    printf "节点名称 (默认 realm-node): "; read -r name
+    name=$(sanitize_node_name "${name:-realm-node}")
+    local sf; sf=$(node_file "$name")
+    [[ -f "$sf" ]] && { print_error "节点 $name 已存在"; return; }
+
+    # 证书 (自签推荐)
+    MASQ_DOMAIN="bing.com"
+    select_masq_domain
+    ask_cert "$MASQ_DOMAIN"
+    local ncert="$CERT_PATH" nkey="$KEY_PATH"
+    if [[ "$CERT_TRUSTED" != "true" ]]; then
+        ncert="${HY2_ETC}/server-${name}.crt"
+        nkey="${HY2_ETC}/server-${name}.key"
+        gen_node_selfsigned_cert "$name" "$CERT_DOMAIN" || { print_error "自签证书生成失败"; return; }
+        CERT_PATH="$ncert"; KEY_PATH="$nkey"; CERT_TRUSTED=false
+    fi
+    local nauth nport
+    nauth=$(openssl rand -base64 16)
+    nport=""  # Realms 不需要端口
+
+    # 全局设置
+    REALM_URI="$realm_uri"
+    REALM_STUN="$stun"
+    MASQ_TYPE="proxy"
+    OBFS_PASSWORD=""
+    OBFS_TYPE="salamander"
+    ECH_ENABLED=false; ECH_PEM=""
+    AUTH_PASSWORD="$nauth"
+    PORT="443"
+    create_server_config "$sf" || { print_error "配置写入失败"; return; }
+    print_ok "节点 $name 已创建 (Realms 模式)"
+    print_info "Realm URI: $realm_uri"
+    print_info "请运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取 CC 配置"
+    # 保存 realm info for export
+    echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt" 2>/dev/null
+    mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
+    echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt"
+}
+
+realms_export_client() {
+    print_title "导出 CC 客户端配置 (Realms)"
+    local n; n=$(node_pick) || { print_warning "无节点"; return; }
+    local uf; uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return; }
+    local realm_uri; realm_uri=$(cat "${NODES_OUT_DIR}/${n}/realm_uri.txt" 2>/dev/null)
+    [[ -z "$realm_uri" ]] && { print_error "该节点不是 Realms 模式 (无 realm_uri)"; return; }
+    local pw; pw=$(node_get "$uf" auth_pw 2>/dev/null)
+    [[ -z "$pw" ]] && pw=$(awk '/^  password:/{print $2; exit}' "$uf")
+    local pin; pin=$(openssl x509 -in "${uf%.yaml}.crt" -outform der 2>/dev/null | sha256sum | awk '{print toupper($1)}' | sed 's/../&:/g;s/:$//')
+    echo ""
+    print_info "=== CC 客户端配置 (复制到 CC) ==="
+    echo "server: ${realm_uri}"
+    echo "auth: ${pw}"
+    echo "tls:"
+    echo "  sni: $(echo "$realm_uri" | sed 's#realm://[^@]*@##;s#/.*##')"
+    echo "  insecure: true"
+    [[ -n "$pin" ]] && echo "  pinSHA256: ${pin}"
+    echo "socks5:"
+    echo "  listen: 127.0.0.1:1080"
+    echo ""
+    print_info "=== 一键导入链接 (复制到 CC 的 hysteria2:// 导入) ==="
+    print_warning "Realms 模式下, CC 需手动配置 server 为 realm URI (不支持 hysteria2:// 链接直接导入)"
+    print_info "请将以上 yaml 内容保存为 client.yaml, 然后运行: hysteria client -c client.yaml"
+}
+
+realms_help() {
+    print_title "Realms P2P 使用说明"
+    echo "Realms 是 Hysteria2 的 P2P 模式, 适用于无公网 IP 的场景。"
+    echo ""
+    echo "架构:"
+    echo "  B (无公网) --注册--> RN (公网 rendezvous) <--查询-- CC (无公网)"
+    echo "  B 与 CC 通过 UDP 打洞直接连接, 流量不经过 RN"
+    echo ""
+    echo "RN 职责: 运行 rendezvous 介绍服务 (不转发流量)"
+    echo "B 职责:   作为服务端, 注册 realm, 提供代理服务"
+    echo "CC 职责:  作为客户端, 通过 realm 连接 B"
+    echo ""
+    echo "防呆:"
+    echo "  - Realm 名称 6-64 字符, 以字母/数字开头"
+    echo "  - 对称 NAT 无法打洞, 会失败"
+    echo "  - TLS 必须用 pinSHA256 或自建 CA 证书"
+    echo "  - 公共 rendezvous (realm.hy2.io) 仅测试, 无 SLA"
+    echo "  - 建议启用 obfs (端口随机, 防识别)"
+    echo ""
+    echo "如果 Realms 不可用 (对称 NAT):"
+    echo "  使用传统中转: RN 运行 HY2 服务端, B 作为客户端连接 RN 并开启 relay"
+}
+
 server_menu() {
     local mode node addr auth sni atype
     echo "  == 当前中继服务端配置 =="
@@ -6134,10 +6285,11 @@ server_menu() {
   ${GREEN}7.${PLAIN} 按预设安装 (install-preset.sh · profile 一整套)
   ${GREEN}8.${PLAIN} 流量统计 (trafficStats 开关/状态)
   ${GREEN}9.${PLAIN} 一键部署 (安装内核 + 默认节点 + 启动)
+  ${GREEN}10.${PLAIN} Realms P2P 中转 (无公网 IP 场景)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-9]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-10]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -6149,6 +6301,7 @@ server_menu() {
             7) preset_install_menu ;;
             8) traffic_stats_menu ;;
             9) one_click_deploy ;;
+            10) realms_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
