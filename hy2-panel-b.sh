@@ -6118,17 +6118,17 @@ realms_menu() {
         echo -e "
   ${GREEN}Realms P2P 中转${PLAIN} (无公网 IP 场景)
   ----------------------
-  RN = 公网 VPS (介绍人, 不转发流量)
-  B  = 无公网 IP 的服务端 (注册 realm)
-  CC = 客户端 (通过 realm 连接 B)
+  介绍服务器 = 公网 VPS (介绍人, 不转发流量)
+  服务端     = 无公网 IP 的 HY2 服务端 (注册 realm)
+  客户端     = 通过 realm 连接服务端
   ----------------------
-  ${GREEN}1.${PLAIN} RN: 部署 rendezvous 介绍服务  (先做这步, 拿到 realm:// 链接)
-  ${GREEN}2.${PLAIN} B:  创建 Realms 服务节点   (粘贴 RN 链接, 生成节点)
-  ${GREEN}3.${PLAIN} B:  导出 CC 客户端配置/链接 (复制到 CC 导入)
+  ${GREEN}1.${PLAIN} 部署 rendezvous 介绍服务  (先做这步, 拿到 realm:// 链接)
+  ${GREEN}2.${PLAIN} 创建 Realms 服务节点   (粘贴介绍服务器链接, 生成节点)
+  ${GREEN}3.${PLAIN} 导出客户端配置/链接     (复制到客户端导入)
   ${GREEN}4.${PLAIN} 说明与防呆提示
   ${GREEN}0.${PLAIN} 返回
   ----------------------
-  流程: RN 部署 → 复制 rendezvous 链接 → B 创建节点 → 导出 CC 链接 → CC 导入使用
+  流程: 部署介绍服务 → 复制 rendezvous 链接 → 创建服务节点 → 导出客户端链接 → 客户端导入使用
   注意: 对称 NAT 无法打洞; TLS 必须用 pinSHA256; 公共 rendezvous 仅测试"
         read -p "请输入选项 [0-4]: " rc || { echo "输入被中断, 安全退出"; exit 130; }
         case "$rc" in
@@ -6144,39 +6144,39 @@ realms_menu() {
 }
 
 realms_deploy_rendezvous() {
-    print_title "部署 Realms Rendezvous 介绍服务 (RN 端)"
+    print_title "部署 Realms Rendezvous 介绍服务"
     print_info "rendezvous 是介绍服务, 不转发流量, 仅帮助双方互相认识"
     print_info "推荐自建 (生产): https://github.com/apernet/hysteria-realm-server"
     print_info "公共 rendezvous (仅测试): realm.hy2.io , token: public (无 SLA)"
     echo ""
     print_warning "自建步骤:"
-    echo "  1) 在 RN (公网 VPS) 上 clone hysteria-realm-server"
+    echo "  1) 在公网 VPS 上 clone hysteria-realm-server"
     echo "  2) 按 README 部署, 监听 443 (HTTPS) 或 80 (HTTP, 仅开发)"
     echo "  3) 设置强 token (如 my-secret-token-abc123)"
     echo "  4) 确保防火墙开放 443/80 (由独立防火墙项目负责)"
     echo ""
     # 生成 rendezvous 链接模板
     local rv_host rv_token
-    rv_host=$(safe_read "RN rendezvous 主机 (域名或 IP)" "")
+    rv_host=$(safe_read "Rendezvous 介绍服务器主机 (域名或 IP)" "")
     [[ -z "$rv_host" ]] && { print_error "主机不能为空"; return; }
     rv_token=$(safe_read "Rendezvous token" "public")
     local template="realm://${rv_token}@${rv_host}/"
     echo ""
-    print_ok "RN Rendezvous 链接模板 (复制到 B 服务器):"
+    print_ok "Rendezvous 链接模板 (复制到服务端):"
     echo "  ${template}<realm-name>"
     echo ""
-    print_info "B 服务器创建节点时, 将此链接粘贴到 'Rendezvous 链接' 提示"
+    print_info "服务端创建节点时, 将此链接粘贴到 'Rendezvous 链接' 提示"
     print_info "realm-name 由 B 服务器自行选择 (6-64 字符)"
 }
 
 realms_create_node() {
-    print_title "创建 Realms 服务节点 (B 服务器)"
+    print_title "创建 Realms 服务节点 (服务端)"
     print_warning "Realms 模式: 服务端无公网 IP, 通过 rendezvous 介绍"
     print_warning "TLS 无法按域名验证, 推荐自签证书 + pinSHA256"
     echo ""
-    # 1. 输入 RN 的 rendezvous 链接
+    # 1. 输入 rendezvous 介绍服务器的链接
     local rv_link rv_name
-    printf "粘贴 RN 的 Rendezvous 链接 (格式: realm://token@host/): "
+    printf "粘贴 Rendezvous 链接 (格式: realm://token@host/): "
     read -r rv_link
     rv_link=$(echo "$rv_link" | tr -d '[:space:]')
     [[ -z "$rv_link" ]] && { print_error "链接不能为空"; return; }
@@ -6240,7 +6240,7 @@ realms_create_node() {
     echo "$AUTH_PASSWORD" > "${NODES_OUT_DIR}/${name}/auth.txt"
     echo "$CERT_PATH" > "${NODES_OUT_DIR}/${name}/cert.txt"
     echo "$KEY_PATH" > "${NODES_OUT_DIR}/${name}/key.txt"
-    print_info "运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取 CC 配置"
+    print_info "运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取客户端配置"
 
     # STUN
     local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
@@ -6277,7 +6277,7 @@ realms_create_node() {
     create_server_config "$sf" || { print_error "配置写入失败"; return; }
     print_ok "节点 $name 已创建 (Realms 模式)"
     print_info "Realm URI: $realm_uri"
-    print_info "请运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取 CC 配置"
+    print_info "请运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取客户端配置"
     # 保存 realm info for export
     echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt" 2>/dev/null
     mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
@@ -6285,7 +6285,7 @@ realms_create_node() {
 }
 
 realms_export_client() {
-    print_title "导出 CC 客户端配置 (Realms)"
+    print_title "导出客户端配置 (Realms)"
     local n; n=$(node_pick) || { print_warning "无节点"; return; }
     local uf; uf=$(node_file "$n")
     [[ -f "$uf" ]] || { print_error "节点文件不存在"; return; }
@@ -6301,7 +6301,7 @@ realms_export_client() {
     rv_host=$(echo "$realm_uri" | sed -E 's#realm://[^@]+@([^/]+)/.*#\1#')
     rv_name=$(echo "$realm_uri" | sed -E 's#.*/##')
     echo ""
-    print_info "=== CC 客户端配置 (复制到 CC 保存为 client.yaml) ==="
+    print_info "=== 客户端配置 (复制到客户端保存为 client.yaml) ==="
     echo "server: ${realm_uri}"
     echo "auth: ${pw}"
     echo "tls:"
@@ -6311,11 +6311,11 @@ realms_export_client() {
     echo "socks5:"
     echo "  listen: 127.0.0.1:1080"
     echo ""
-    print_info "=== CC 一键导入链接 (复制到 CC 的 Realms 导入) ==="
+    print_info "=== 一键导入链接 (客户端 Realms 导入) ==="
     echo "realms://${rv_token}@${rv_host}/${rv_name}?auth=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$pw")\&insecure=1\&pin=${pin}"
     echo ""
     print_warning "Realms 模式下, CC 需将以上 yaml 保存为 client.yaml, 然后运行: hysteria client -c client.yaml"
-    print_info "或在 CC 客户端菜单 → 节点导入 → 选择 Realms 导入, 粘贴以上链接"
+    print_info "或在客户端菜单 → 节点导入 → 选择 Realms 导入, 粘贴以上链接"
 }
 
 realms_help() {
@@ -6323,12 +6323,12 @@ realms_help() {
     echo "Realms 是 Hysteria2 的 P2P 模式, 适用于无公网 IP 的场景。"
     echo ""
     echo "架构:"
-    echo "  B (无公网) --注册--> RN (公网 rendezvous) <--查询-- CC (无公网)"
-    echo "  B 与 CC 通过 UDP 打洞直接连接, 流量不经过 RN"
+    echo "  服务端 (无公网) --注册--> 介绍服务器 (公网 rendezvous) <--查询-- 客户端 (无公网)"
+    echo "  服务端 与 客户端 通过 UDP 打洞直接连接, 流量不经过介绍服务器"
     echo ""
-    echo "RN 职责: 运行 rendezvous 介绍服务 (不转发流量)"
-    echo "B 职责:   作为服务端, 注册 realm, 提供代理服务"
-    echo "CC 职责:  作为客户端, 通过 realm 连接 B"
+    echo "介绍服务器职责: 运行 rendezvous 介绍服务 (不转发流量)"
+    echo "服务端职责:   作为服务端, 注册 realm, 提供代理服务"
+    echo "客户端职责:  作为客户端, 通过 realm 连接服务端"
     echo ""
     echo "防呆:"
     echo "  - Realm 名称 6-64 字符, 以字母/数字开头"
@@ -6338,7 +6338,7 @@ realms_help() {
     echo "  - 建议启用 obfs (端口随机, 防识别)"
     echo ""
     echo "如果 Realms 不可用 (对称 NAT):"
-    echo "  使用传统中转: RN 运行 HY2 服务端, B 作为客户端连接 RN 并开启 relay"
+    echo "  使用传统中转: 介绍服务器运行 HY2 服务端, 服务端作为客户端连接并开启 relay"
 }
 
 server_menu() {

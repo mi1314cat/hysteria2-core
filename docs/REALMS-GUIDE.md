@@ -16,14 +16,14 @@
 2. 自建 rendezvous: https://github.com/apernet/hysteria-realm-server
 3. 公共 rendezvous: `realm.hy2.io`，token `public`（无 SLA，仅测试）
 
-## 示例：B 服务器（无公网）+ CC 客户端（无公网）+ RN（公网 VPS 作 rendezvous）
+## 示例：服务端（无公网）+ 客户端（无公网）+ 介绍服务器（公网 VPS 作 rendezvous）
 
-### 1. RN 上自建 rendezvous（可选，生产建议）
+### 1. 介绍服务器上自建 rendezvous（可选，生产建议）
 ```bash
 # 参考 hysteria-realm-server README 部署，监听 443/80
 ```
 
-### 2. B 服务器配置 (服务端)
+### 2. 服务端配置 (服务端)
 ```yaml
 listen: realm://[email protected]/my-b-server
 # 或自建: realm://mytoken@rn.example.com/my-b-server
@@ -44,7 +44,7 @@ tls:
 hysteria cert  # 输出 server.yaml + client.yaml 的 tls 块
 ```
 
-### 3. CC 客户端配置
+### 3. 客户端配置
 ```yaml
 server: realm://[email protected]/my-b-server
 auth: <your-password>
