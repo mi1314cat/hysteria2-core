@@ -6118,12 +6118,18 @@ realms_menu() {
         echo -e "
   ${GREEN}Realms P2P 中转${PLAIN} (无公网 IP 场景)
   ----------------------
-  ${GREEN}1.${PLAIN} RN: 部署 rendezvous 介绍服务 (公网 VPS)
-  ${GREEN}2.${PLAIN} B:  创建 Realms 服务节点 (无公网 IP)
-  ${GREEN}3.${PLAIN} B:  导出 CC 客户端配置/链接
+  RN = 公网 VPS (介绍人, 不转发流量)
+  B  = 无公网 IP 的服务端 (注册 realm)
+  CC = 客户端 (通过 realm 连接 B)
+  ----------------------
+  ${GREEN}1.${PLAIN} RN: 部署 rendezvous 介绍服务  (先做这步, 拿到 realm:// 链接)
+  ${GREEN}2.${PLAIN} B:  创建 Realms 服务节点   (粘贴 RN 链接, 生成节点)
+  ${GREEN}3.${PLAIN} B:  导出 CC 客户端配置/链接 (复制到 CC 导入)
   ${GREEN}4.${PLAIN} 说明与防呆提示
   ${GREEN}0.${PLAIN} 返回
-  ----------------------"
+  ----------------------
+  流程: RN 部署 → 复制 rendezvous 链接 → B 创建节点 → 导出 CC 链接 → CC 导入使用
+  注意: 对称 NAT 无法打洞; TLS 必须用 pinSHA256; 公共 rendezvous 仅测试"
         read -p "请输入选项 [0-4]: " rc || { echo "输入被中断, 安全退出"; exit 130; }
         case "$rc" in
             0) return ;;
