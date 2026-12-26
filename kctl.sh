@@ -6765,6 +6765,7 @@ _kctl_cmd_node_create() {
   local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
   local hop_count="" hop_base="" ech_mode="" ech_public_name="" hop_pick="" listen_host=""
   local masq_type="" masq_dir="" obfs_type="" mimic="" quic_max_idle="" quic_disable_pmtu=""
+  local speed_test="" realm_uri="" realm_stun="" disable_udp="" udp_idle_timeout="" resolver="" sniff=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --name)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
@@ -6791,6 +6792,13 @@ _kctl_cmd_node_create() {
       --mimic)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--mimic 缺少取值" "null" 2; return 2; }; mimic="$2"; shift 2 ;;
       --quic-max-idle) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--quic-max-idle 缺少取值" "null" 2; return 2; }; quic_max_idle="$2"; shift 2 ;;
       --quic-disable-pmtu) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--quic-disable-pmtu 缺少取值" "null" 2; return 2; }; quic_disable_pmtu="$2"; shift 2 ;;
+      --speed-test) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--speed-test 缺少取值" "null" 2; return 2; }; speed_test="$2"; shift 2 ;;
+      --realm-uri) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--realm-uri 缺少取值" "null" 2; return 2; }; realm_uri="$2"; shift 2 ;;
+      --realm-stun) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--realm-stun 缺少取值" "null" 2; return 2; }; realm_stun="$2"; shift 2 ;;
+      --disable-udp) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--disable-udp 缺少取值" "null" 2; return 2; }; disable_udp="$2"; shift 2 ;;
+      --udp-idle-timeout) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--udp-idle-timeout 缺少取值" "null" 2; return 2; }; udp_idle_timeout="$2"; shift 2 ;;
+      --resolver) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--resolver 缺少取值" "null" 2; return 2; }; resolver="$2"; shift 2 ;;
+      --sniff) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--sniff 缺少取值" "null" 2; return 2; }; sniff="$2"; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
     esac
   done
@@ -6942,6 +6950,13 @@ except Exception: raise SystemExit(1)' "$listen_host" 2>/dev/null || _ok=0
   [[ -n "$mimic" ]] && _hargs+=(--mimic "$mimic")
   [[ -n "$quic_max_idle" ]] && _hargs+=(--quic-max-idle "$quic_max_idle")
   [[ -n "$quic_disable_pmtu" ]] && _hargs+=(--quic-disable-pmtu "$quic_disable_pmtu")
+  [[ -n "$speed_test" ]] && _hargs+=(--speed-test "$speed_test")
+  [[ -n "$realm_uri" ]] && _hargs+=(--realm-uri "$realm_uri")
+  [[ -n "$realm_stun" ]] && _hargs+=(--realm-stun "$realm_stun")
+  [[ -n "$disable_udp" ]] && _hargs+=(--disable-udp "$disable_udp")
+  [[ -n "$udp_idle_timeout" ]] && _hargs+=(--udp-idle-timeout "$udp_idle_timeout")
+  [[ -n "$resolver" ]] && _hargs+=(--resolver "$resolver")
+  [[ -n "$sniff" ]] && _hargs+=(--sniff "$sniff")
   _hy2_machine_call "${_hargs[@]}"
   local prc=$?
   # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里

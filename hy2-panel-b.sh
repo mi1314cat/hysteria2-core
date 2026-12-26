@@ -1834,6 +1834,7 @@ create_server_config() {
     fi
     local HY2_LISTEN="${HY2_BIND}:$PORT"
     [[ -n "$HOP_RANGE" ]] && HY2_LISTEN="${HY2_BIND}:${HOP_RANGE}"
+    [[ -n "${REALM_URI:-}" ]] && HY2_LISTEN="${REALM_URI}"
 
     # obfs 混淆块 (默认无)
     local OBFS_BLOCK=""
@@ -1859,6 +1860,43 @@ create_server_config() {
     local ECH_BLOCK=""
     [[ "$ECH_ENABLED" == "true" && -n "$ECH_PEM" && -f "$ECH_PEM" ]] && ECH_BLOCK="ech:
   keyPath: $ECH_PEM"
+
+    # speedTest (内置测速, 默认关闭)
+    local SPEED_TEST_BLOCK=""
+    [[ "${SPEED_TEST:-false}" == "true" ]] && SPEED_TEST_BLOCK="speedTest: true"
+
+    # disableUDP / udpIdleTimeout
+    local UDP_BLOCK=""
+    [[ "${DISABLE_UDP:-false}" == "true" ]] && UDP_BLOCK="${UDP_BLOCK}disableUDP: true
+"
+    [[ -n "${UDP_IDLE_TIMEOUT:-}" ]] && UDP_BLOCK="${UDP_BLOCK}udpIdleTimeout: ${UDP_IDLE_TIMEOUT}
+"
+
+    # resolver (自定义 DNS)
+    local RESOLVER_BLOCK=""
+    [[ -n "${RESOLVER:-}" ]] && RESOLVER_BLOCK="resolver: ${RESOLVER}"
+
+    # sniff (协议嗅探)
+    local SNIFF_BLOCK=""
+    if [[ "${SNIFF:-false}" == "true" ]]; then
+        SNIFF_BLOCK="sniff:
+  enable: true
+  timeout: ${SNIFF_TIMEOUT:-2s}
+  rewriteDomain: ${SNIFF_REWRITE:-false}"
+    fi
+
+    # realm (Realms P2P 调优, 仅在设置时写入)
+    local REALM_BLOCK=""
+    if [[ -n "${REALM_STUN:-}" || -n "${REALM_HEARTBEAT:-}" ]]; then
+        REALM_BLOCK="realm:"
+        [[ -n "${REALM_STUN:-}" ]] && REALM_BLOCK="${REALM_BLOCK}
+  stunServers:
+$(printf '%s\n' "${REALM_STUN}" | tr ',' '\n' | sed 's/^/    - /')"
+        [[ -n "${REALM_HEARTBEAT:-}" ]] && REALM_BLOCK="${REALM_BLOCK}
+  heartbeatInterval: ${REALM_HEARTBEAT}"
+        [[ -n "${REALM_INSECURE:-}" ]] && REALM_BLOCK="${REALM_BLOCK}
+  insecure: ${REALM_INSECURE}"
+    fi
 
     # masquerade 块 (proxy 默认; file/string 可选)
     local MASQ_BLOCK=""
@@ -1908,6 +1946,11 @@ ${MASQ_BLOCK}
 $OBFS_BLOCK
 $ECH_BLOCK
 $MIMIC_BLOCK
+$SPEED_TEST_BLOCK
+$UDP_BLOCK
+$RESOLVER_BLOCK
+$SNIFF_BLOCK
+$REALM_BLOCK
 $(srv_cc_block
 )
 quic:
@@ -2274,6 +2317,7 @@ node_add() {
     ensure_node_dirs
     MASQ_TYPE="proxy"; OBFS_TYPE="salamander"; MIMIC_ENABLED="false"; MIMIC_INTERFACE="eth0"
     QUIC_MAX_IDLE_TIMEOUT="30s"; QUIC_DISABLE_PMTU="false"
+    SPEED_TEST="false"; REALM_URI=""; REALM_STUN=""; DISABLE_UDP="false"; UDP_IDLE_TIMEOUT=""; RESOLVER=""; SNIFF="false"
     printf "节点名称 (默认 hnode%s): " "$(date +%H%M)"
     read -r name
     name=$(sanitize_node_name "${name:-hnode$(date +%H%M)}")
@@ -2311,6 +2355,17 @@ node_add() {
     # —— 新增上游功能 (masquerade type / obfs type / mimic / QUIC) ——
     echo ""
     print_info "高级选项 (回车使用默认):"
+    local _st; _st=$(safe_read "启用内置 speedTest (true/false)" "false"); SPEED_TEST="$_st"
+    local _realm; _realm=$(safe_read "启用 Realms P2P 模式? (留空=否, 输入 realm URI=是)" "")
+    if [[ -n "$_realm" ]]; then
+        REALM_URI="$_realm"
+        local _rs; _rs=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" ""); REALM_STUN="$_rs"
+        print_warning "Realms 模式: TLS 无法按域名验证, 推荐使用自签证书 + pinSHA256 (运行 hysteria cert 生成)"
+    fi
+    local _du; _du=$(safe_read "禁用 UDP 转发 (true/false)" "false"); DISABLE_UDP="$_du"
+    local _uit; _uit=$(safe_read "UDP 空闲超时 (如 60s, 留空默认)" ""); UDP_IDLE_TIMEOUT="$_uit"
+    local _res; _res=$(safe_read "自定义 resolver (如 https://1.1.1.1/dns-query, 留空默认)" ""); RESOLVER="$_res"
+    local _sn; _sn=$(safe_read "启用协议嗅探 sniff (true/false)" "false"); SNIFF="$_sn"
     local _mt; _mt=$(safe_read "masquerade 类型 (proxy/file/string)" "proxy"); MASQ_TYPE="$_mt"
     if [[ "$MASQ_TYPE" == "file" ]]; then
         local _md; _md=$(safe_read "静态文件目录" "/var/www/html"); MASQ_DIR="$_md"
@@ -5944,7 +5999,57 @@ relay_probe_menu() {
 #   ● "从本机节点导入" 走 kctl `--from-node N`（自动抄 127.0.0.1:首端口 / auth.password / 证书 SAN）；
 #   ● 保存后 relay-server.conf 不会自动生效：要 apply（菜单 6 / kctl server relay apply）。
 #   ● userpass 多用户节点：中继服务端导入只认单口令 auth.password，这里明确提示改用手动填写。
-relay_server_menu() {
+one_click_deploy() {
+    print_title "一键部署 Hysteria2"
+    # 1) 内核
+    if [[ ! -x /usr/local/bin/hysteria ]]; then
+        print_info "未检测到 hysteria 内核, 开始安装..."
+        if ! bash <(curl -fsSL --max-time 120 https://get.hy2.sh/); then
+            print_error "内核安装失败"; return 1
+        fi
+    else
+        print_ok "内核已安装: $(/usr/local/bin/hysteria version 2>/dev/null | grep -i version | head -1)"
+    fi
+    # 2) 默认节点
+    local name="default" port="443"
+    if [[ -f /etc/hysteria/config.yaml ]]; then
+        print_info "默认节点已存在, 跳过创建"
+    else
+        print_info "创建默认节点 (端口 443, 自签证书, obfs 随机, BBR)"
+        MASQ_DOMAIN="bing.com"
+        MASQ_TYPE="proxy"
+        OBFS_PASSWORD="$(openssl rand -hex 16)"
+        OBFS_TYPE="salamander"
+        PORT="443"
+        CONGESTION="bbr"
+        SRV_BW_UP=""; SRV_BW_DOWN=""
+        AUTH_PASSWORD="$(openssl rand -base64 16)"
+        ECH_ENABLED=false; ECH_PEM=""
+        create_server_config /etc/hysteria/config.yaml || { print_error "配置生成失败"; return 1; }
+        print_ok "默认节点配置已生成"
+    fi
+    # 3) 校验 + 启动
+    if validate_node_cfg default; then
+        systemctl daemon-reload 2>/dev/null
+        systemctl enable hysteria-server.service 2>/dev/null
+        systemctl restart hysteria-server.service 2>/dev/null
+        sleep 1
+        if systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+            print_ok "服务已启动"
+        else
+            print_error "服务启动失败, 请检查 journalctl -u hysteria-server"
+        fi
+    else
+        print_error "配置校验失败"
+    fi
+    # 4) 输出连接信息
+    echo ""
+    print_info "部署完成。默认节点端口 443, 伪装域名 bing.com"
+    print_info "客户端分享链接请在 节点管理 → 导出 中获取"
+    systemctl status hysteria-server.service --no-pager 2>/dev/null | head -5
+}
+
+server_menu() {
     local mode node addr auth sni atype
     echo "  == 当前中继服务端配置 =="
     panel_kctl_run server relay server show
@@ -6028,10 +6133,11 @@ server_menu() {
   ${GREEN}6.${PLAIN} 防火墙与端口 (查看/放行/撤销 + 找空闲端口)
   ${GREEN}7.${PLAIN} 按预设安装 (install-preset.sh · profile 一整套)
   ${GREEN}8.${PLAIN} 流量统计 (trafficStats 开关/状态)
+  ${GREEN}9.${PLAIN} 一键部署 (安装内核 + 默认节点 + 启动)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-8]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-9]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -6042,6 +6148,7 @@ server_menu() {
             6) firewall_menu ;;
             7) preset_install_menu ;;
             8) traffic_stats_menu ;;
+            9) one_click_deploy ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -9001,11 +9108,13 @@ hy2_machine_node_create() {
     local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
     local ech_mode="" ech_public_name="" listen_host=""
     local masq_type="" masq_dir="" obfs_type="" mimic="" quic_max_idle="" quic_disable_pmtu=""
+    local speed_test="" realm_uri="" realm_stun="" disable_udp="" udp_idle_timeout="" resolver="" sniff=""
     while (($#)); do
         case "$1" in
             --name|--domain|--cert|--key|--port|--obfs|--bandwidth|\
             --hop|--ech|--ech-domain|--ech-mode|--ech-public-name|--congestion|--bbr-profile|--cert-mode|--listen-host|\
-            --masq-type|--masq-dir|--obfs-type|--mimic|--quic-max-idle|--quic-disable-pmtu)
+            --masq-type|--masq-dir|--obfs-type|--mimic|--quic-max-idle|--quic-disable-pmtu|\
+            --speed-test|--realm-uri|--realm-stun|--disable-udp|--udp-idle-timeout|--resolver|--sniff)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
                 case "$1" in
                     --name) name="$2" ;; --domain) domain="$2" ;; --cert) cert="$2" ;;
@@ -9018,6 +9127,10 @@ hy2_machine_node_create() {
                     --masq-type) masq_type="$2" ;; --masq-dir) masq_dir="$2" ;;
                     --obfs-type) obfs_type="$2" ;; --mimic) mimic="$2" ;;
                     --quic-max-idle) quic_max_idle="$2" ;; --quic-disable-pmtu) quic_disable_pmtu="$2" ;;
+                    --speed-test) speed_test="$2" ;; --realm-uri) realm_uri="$2" ;;
+                    --realm-stun) realm_stun="$2" ;; --disable-udp) disable_udp="$2" ;;
+                    --udp-idle-timeout) udp_idle_timeout="$2" ;; --resolver) resolver="$2" ;;
+                    --sniff) sniff="$2" ;;
                 esac
                 shift 2 ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
@@ -9038,6 +9151,13 @@ hy2_machine_node_create() {
     [[ -n "$mimic" ]] && MIMIC_ENABLED="$mimic"
     [[ -n "$quic_max_idle" ]] && QUIC_MAX_IDLE_TIMEOUT="$quic_max_idle"
     [[ -n "$quic_disable_pmtu" ]] && QUIC_DISABLE_PMTU="$quic_disable_pmtu"
+    [[ -n "$speed_test" ]] && SPEED_TEST="$speed_test"
+    [[ -n "$realm_uri" ]] && REALM_URI="$realm_uri"
+    [[ -n "$realm_stun" ]] && REALM_STUN="$realm_stun"
+    [[ -n "$disable_udp" ]] && DISABLE_UDP="$disable_udp"
+    [[ -n "$udp_idle_timeout" ]] && UDP_IDLE_TIMEOUT="$udp_idle_timeout"
+    [[ -n "$resolver" ]] && RESOLVER="$resolver"
+    [[ -n "$sniff" ]] && SNIFF="$sniff"
     node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw" \
         "$hop" "$ech" "$ech_domain" "$congestion" "$bbr_profile" "$cert_mode" \
         "$ech_mode" "$ech_public_name" "$listen_host"
@@ -10307,6 +10427,9 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
+        deploy)        _role="deploy" ;;
+        status)        _role="status" ;;
+        check)         _role="check" ;;
         __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__auth_user_add|__auth_user_remove|__client_lan_show|__client_lan_set|__install|__uninstall) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
@@ -10332,13 +10455,19 @@ main() {
         return $?
     fi
 
-    show_banner
-    create_shortcut
+    # CLI 子命令 (deploy/status/check) 不打印 banner / 不写快捷方式
+    if [[ "$_role" == "menu" || "$_role" == "server" || "$_role" == "client" ]]; then
+        show_banner
+        create_shortcut
+    fi
 
     # >>> HY2_ARGV_ROUTE_BEGIN
     case "$_role" in
         server) server_menu ;;   # 自带 while 循环; 返回即退出面板
         client) client_dashboard ;;
+        deploy) one_click_deploy ;;
+        status) sys_status 2>/dev/null; echo "节点:"; node_list 2>/dev/null ;;
+        check)  for f in /etc/hysteria/*.yaml; do [[ -f "$f" ]] || continue; n="$(basename "$f" .yaml)"; [[ "$n" == "config" ]] && n="default"; uf="$(node_file "$n")"; echo "== $n"; if validate_node_cfg "$uf" 2>/dev/null; then echo "  OK"; else echo "  FAIL"; fi; done ;;
         *)      while true; do show_menu; done ;;
     esac
     # <<< HY2_ARGV_ROUTE_END

@@ -69,3 +69,11 @@
 - mimic / Gecko 混淆菜单。
 - 随机跳跃间隔菜单。
 - 客户端节点池/订阅管理 UI 改进（引擎已有基础）。
+
+
+## 10. kctl 废弃说明
+kctl.sh 为 PCC 集成而加的 JSON 适配层，现标记为 **deprecated**。统一接口为面板原生 CLI：
+- `bash hy2-panel-b.sh deploy|status|check`
+- `bash hy2-panel-b.sh server|client` (交互)
+- 环境变量 `HY2_BATCH=1` / `HY2_NONINTERACTIVE=1` 驱动非交互
+kctl.sh 保留兼容，逐步移除。

@@ -1,5 +1,7 @@
 # 非交互模式
 
+> **kctl.sh 已废弃**（PCC 集成遗留）。统一接口为面板原生 CLI + 环境变量。
+
 ## 环境变量
 - `HY2_BATCH=1`：safe_read 返回默认值。
 - `HY2_NONINTERACTIVE=1`：禁止隐藏输入/确认，退出 2。
