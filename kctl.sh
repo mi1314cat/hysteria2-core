@@ -234,6 +234,12 @@ _kctl_version_file() {
 _kctl_is_installed() {
   local b; b="$(_kctl_bin_path)"
   [[ -n "$b" ]] && return 0
+  # 测试/伪根模式: HY2_ROOT 已设置时只看伪根, 不泄漏宿主 /etc/hysteria 状态
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    compgen -G "${HY2_ROOT}/etc/hysteria/*.yaml" >/dev/null 2>&1 && return 0
+    compgen -G "${HY2_ROOT}/*.yaml" >/dev/null 2>&1 && return 0
+    return 1
+  fi
   compgen -G "/etc/hysteria/*.yaml" >/dev/null 2>&1 && return 0
   [[ -n "${HY2_ETC:-}" ]] && compgen -G "${HY2_ETC}/*.yaml" >/dev/null 2>&1 && return 0
   return 1
@@ -6758,6 +6764,7 @@ _kctl_cmd_node_create() {
   local name="" domain="" cert="" key="" port="" obfs="" bw=""
   local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
   local hop_count="" hop_base="" ech_mode="" ech_public_name="" hop_pick="" listen_host=""
+  local masq_type="" masq_dir="" obfs_type="" mimic="" quic_max_idle="" quic_disable_pmtu=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --name)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
@@ -6778,6 +6785,12 @@ _kctl_cmd_node_create() {
       --congestion) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--congestion 缺少取值" "null" 2; return 2; }; congestion="$2"; shift 2 ;;
       --bbr-profile) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 缺少取值" "null" 2; return 2; }; bbr_profile="$2"; shift 2 ;;
       --cert-mode)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert-mode 缺少取值" "null" 2; return 2; }; cert_mode="$2"; shift 2 ;;
+      --masq-type)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--masq-type 缺少取值" "null" 2; return 2; }; masq_type="$2"; shift 2 ;;
+      --masq-dir)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--masq-dir 缺少取值" "null" 2; return 2; }; masq_dir="$2"; shift 2 ;;
+      --obfs-type)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs-type 缺少取值" "null" 2; return 2; }; obfs_type="$2"; shift 2 ;;
+      --mimic)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--mimic 缺少取值" "null" 2; return 2; }; mimic="$2"; shift 2 ;;
+      --quic-max-idle) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--quic-max-idle 缺少取值" "null" 2; return 2; }; quic_max_idle="$2"; shift 2 ;;
+      --quic-disable-pmtu) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--quic-disable-pmtu 缺少取值" "null" 2; return 2; }; quic_disable_pmtu="$2"; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
     esac
   done
@@ -6923,6 +6936,12 @@ except Exception: raise SystemExit(1)' "$listen_host" 2>/dev/null || _ok=0
   [[ -n "$bbr_profile" ]] && _hargs+=(--bbr-profile "$bbr_profile")
   [[ -n "$cert" ]] && _hargs+=(--cert-mode "$cert_mode")
   [[ -n "$listen_host" ]] && _hargs+=(--listen-host "$listen_host")
+  [[ -n "$masq_type" ]] && _hargs+=(--masq-type "$masq_type")
+  [[ -n "$masq_dir" ]] && _hargs+=(--masq-dir "$masq_dir")
+  [[ -n "$obfs_type" ]] && _hargs+=(--obfs-type "$obfs_type")
+  [[ -n "$mimic" ]] && _hargs+=(--mimic "$mimic")
+  [[ -n "$quic_max_idle" ]] && _hargs+=(--quic-max-idle "$quic_max_idle")
+  [[ -n "$quic_disable_pmtu" ]] && _hargs+=(--quic-disable-pmtu "$quic_disable_pmtu")
   _hy2_machine_call "${_hargs[@]}"
   local prc=$?
   # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里

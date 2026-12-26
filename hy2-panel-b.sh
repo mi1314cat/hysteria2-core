@@ -1837,15 +1837,61 @@ create_server_config() {
 
     # obfs 混淆块 (默认无)
     local OBFS_BLOCK=""
-    [[ -n "$OBFS_PASSWORD" ]] && OBFS_BLOCK="obfs:
+    if [[ -n "$OBFS_PASSWORD" ]]; then
+        local _obfs_type="${OBFS_TYPE:-salamander}"
+        case "$_obfs_type" in
+            gecko)
+                OBFS_BLOCK="obfs:
+  type: gecko
+  gecko:
+    password: $OBFS_PASSWORD
+    minPaddingSize: ${OBFS_GECKO_MIN_PADDING:-0}
+    maxPaddingSize: ${OBFS_GECKO_MAX_PADDING:-800}" ;;
+            *)
+                OBFS_BLOCK="obfs:
   type: salamander
   salamander:
-    password: $OBFS_PASSWORD"
+    password: $OBFS_PASSWORD" ;;
+        esac
+    fi
 
     # ECH 块 (默认无)
     local ECH_BLOCK=""
     [[ "$ECH_ENABLED" == "true" && -n "$ECH_PEM" && -f "$ECH_PEM" ]] && ECH_BLOCK="ech:
   keyPath: $ECH_PEM"
+
+    # masquerade 块 (proxy 默认; file/string 可选)
+    local MASQ_BLOCK=""
+    local _mt="${MASQ_TYPE:-proxy}"
+    case "$_mt" in
+        file)
+            MASQ_BLOCK="masquerade:
+  type: file
+  file:
+    dir: ${MASQ_DIR:-/var/www/html}" ;;
+        string)
+            MASQ_BLOCK="masquerade:
+  type: string
+  string:
+    content: ${MASQ_STRING:-Hello}
+    headers:
+      content-type: text/plain
+    statusCode: 200" ;;
+        *)
+            MASQ_BLOCK="masquerade:
+  type: proxy
+  proxy:
+    url: https://${MASQ_DOMAIN}
+    rewriteHost: true" ;;
+    esac
+
+    # mimic 块 (Linux 伪装 TCP, 2.12.0+; 仅在启用时写入)
+    local MIMIC_BLOCK=""
+    if [[ "${MIMIC_ENABLED:-false}" == "true" ]]; then
+        MIMIC_BLOCK="mimic:
+  enabled: true
+  interface: ${MIMIC_INTERFACE:-eth0}"
+    fi
 
    cat << EOF > "$_out"
 listen: "${HY2_LISTEN}"
@@ -1858,23 +1904,20 @@ auth:
   type: password
   password: $AUTH_PASSWORD
 
-masquerade:
-  type: proxy
-  proxy:
-    url: https://${MASQ_DOMAIN}
-    rewriteHost: true
+${MASQ_BLOCK}
 $OBFS_BLOCK
 $ECH_BLOCK
+$MIMIC_BLOCK
 $(srv_cc_block
 )
 quic:
-  initStreamReceiveWindow: 8388608 
-  maxStreamReceiveWindow: 8388608 
-  initConnReceiveWindow: 20971520 
-  maxConnReceiveWindow: 20971520 
-  maxIdleTimeout: 30s 
-  maxIncomingStreams: 1024 
-  disablePathMTUDiscovery: false    
+  initStreamReceiveWindow: ${QUIC_INIT_STREAM_RW:-8388608}
+  maxStreamReceiveWindow: ${QUIC_MAX_STREAM_RW:-8388608}
+  initConnReceiveWindow: ${QUIC_INIT_CONN_RW:-20971520}
+  maxConnReceiveWindow: ${QUIC_MAX_CONN_RW:-20971520}
+  maxIdleTimeout: ${QUIC_MAX_IDLE_TIMEOUT:-30s}
+  maxIncomingStreams: ${QUIC_MAX_INCOMING_STREAMS:-1024}
+  disablePathMTUDiscovery: ${QUIC_DISABLE_PMTU:-false}
 EOF
 
 }
@@ -2116,9 +2159,16 @@ node_export_client() {
     fi
     local hop_lines="" mport_param=""
     if $is_range; then
-        hop_lines="transport:
+        if [[ -n "${HY2_MIN_HOP_INTERVAL:-}" && -n "${HY2_MAX_HOP_INTERVAL:-}" ]]; then
+            hop_lines="transport:
   udp:
-    hopInterval: 30s"
+    minHopInterval: ${HY2_MIN_HOP_INTERVAL}
+    maxHopInterval: ${HY2_MAX_HOP_INTERVAL}"
+        else
+            hop_lines="transport:
+  udp:
+    hopInterval: ${HY2_HOP_INTERVAL:-30s}"
+        fi
         mport_param="&mport=${rest}"
     fi
 
@@ -2462,6 +2512,10 @@ node_add_noninteractive() {
 
     # —— create_server_config 的输入全局 (与 install_hysteria 的调用约定一致) ——
     MASQ_DOMAIN="${domain:-$CERT_DOMAIN}"
+    # 新增上游功能: 默认值 (可通过环境变量覆盖)
+    : "${MASQ_TYPE:=proxy}"
+    : "${OBFS_TYPE:=salamander}"
+    : "${MIMIC_ENABLED:=false}"
     PORT="$port"
     HOP_RANGE="$hop"
     AUTH_PASSWORD=$(openssl rand -base64 16)
@@ -4462,7 +4516,7 @@ relay_render_client_config() {
     if [[ -n "$tsp_hop" ]]; then
         echo "transport:"
         echo "  udp:"
-        echo "    hopInterval: 30s"
+        if [[ -n "${HY2_MIN_HOP_INTERVAL:-}" && -n "${HY2_MAX_HOP_INTERVAL:-}" ]]; then echo "    minHopInterval: ${HY2_MIN_HOP_INTERVAL}"; echo "    maxHopInterval: ${HY2_MAX_HOP_INTERVAL}"; else echo "    hopInterval: ${HY2_HOP_INTERVAL:-30s}"; fi
     fi
     echo "socks5:"
     echo "  listen: 127.0.0.1:1080"
@@ -8803,10 +8857,12 @@ hy2_machine_node_create() {
     local name="" domain="" cert="" key="" port="" obfs="" bw=""
     local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
     local ech_mode="" ech_public_name="" listen_host=""
+    local masq_type="" masq_dir="" obfs_type="" mimic="" quic_max_idle="" quic_disable_pmtu=""
     while (($#)); do
         case "$1" in
             --name|--domain|--cert|--key|--port|--obfs|--bandwidth|\
-            --hop|--ech|--ech-domain|--ech-mode|--ech-public-name|--congestion|--bbr-profile|--cert-mode|--listen-host)
+            --hop|--ech|--ech-domain|--ech-mode|--ech-public-name|--congestion|--bbr-profile|--cert-mode|--listen-host|\
+            --masq-type|--masq-dir|--obfs-type|--mimic|--quic-max-idle|--quic-disable-pmtu)
                 if (($# < 2)); then hy2_machine_err INVALID_ARGUMENT "$1 缺少取值" 2; return 2; fi
                 case "$1" in
                     --name) name="$2" ;; --domain) domain="$2" ;; --cert) cert="$2" ;;
@@ -8816,6 +8872,9 @@ hy2_machine_node_create() {
                     --listen-host) listen_host="$2" ;;
                     --congestion) congestion="$2" ;; --bbr-profile) bbr_profile="$2" ;;
                     --cert-mode) cert_mode="$2" ;;
+                    --masq-type) masq_type="$2" ;; --masq-dir) masq_dir="$2" ;;
+                    --obfs-type) obfs_type="$2" ;; --mimic) mimic="$2" ;;
+                    --quic-max-idle) quic_max_idle="$2" ;; --quic-disable-pmtu) quic_disable_pmtu="$2" ;;
                 esac
                 shift 2 ;;
             *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
@@ -8829,6 +8888,13 @@ hy2_machine_node_create() {
     if [[ -z "$port" && -z "$hop" ]]; then
         hy2_machine_err INVALID_ARGUMENT "缺少 --port (或改用 --hop 起始-结束, 起点即主端口)" 2; return 2
     fi
+    # 新增上游功能参数 → 全局 (create_server_config 读取)
+    [[ -n "$masq_type" ]] && MASQ_TYPE="$masq_type"
+    [[ -n "$masq_dir" ]] && MASQ_DIR="$masq_dir"
+    [[ -n "$obfs_type" ]] && OBFS_TYPE="$obfs_type"
+    [[ -n "$mimic" ]] && MIMIC_ENABLED="$mimic"
+    [[ -n "$quic_max_idle" ]] && QUIC_MAX_IDLE_TIMEOUT="$quic_max_idle"
+    [[ -n "$quic_disable_pmtu" ]] && QUIC_DISABLE_PMTU="$quic_disable_pmtu"
     node_add_noninteractive "$name" "$domain" "$cert" "$key" "$port" "$obfs" "$bw" \
         "$hop" "$ech" "$ech_domain" "$congestion" "$bbr_profile" "$cert_mode" \
         "$ech_mode" "$ech_public_name" "$listen_host"
