@@ -8,7 +8,7 @@
 | 路径 | 角色 | 说明 |
 |---|---|---|
 | `hy2-panel-b.sh` | 现行面板（真源） | 交互菜单 + `__HY2_JSON__` 机器入口；服务端/客户端都在这一份脚本里。 |
-| `hy2-panel.sh` | legacy | 停止迭代，仅兼容存量快捷方式，不作为新能力落点。 |
+| `hy2-panel.sh` | 已移除 | legacy 单节点面板，不再提供 |
 | `kctl.sh` | 机器适配层（PCC 唯一入口） | 不实现业务配置生成；把写命令转交面板既有函数，统一输出单行 JSON 信封 + 退出码。 |
 | `install-preset.sh` / `presets/` | 无交互预设安装 | 按 profile 一键落地（minimal/recommended/loopback/full）；不读 stdin。 |
 | `fast-hy2.sh` | 快速装内核 | 仅装内核，不装面板。 |

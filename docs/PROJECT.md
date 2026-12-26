@@ -13,7 +13,6 @@
 - `kctl.sh`（适配层）：**不实现任何配置生成**。写命令一律转交面板既有函数
   （`create_server_config` / `node_delete_core` / `validate_node_cfg` / `shunt_*_core` …），
   自己只负责「argv → 单行 JSON → 退出码」，是 PCC 这类外部调用方的稳定接口。
-- `hy2-panel.sh`：**legacy，停止迭代**。只留给存量机器上还指向它的 `catmihy2` / 手写快捷方式。
 
 一句话边界：**面板是真源，kctl 是壳，PCC 是调用方**。改行为去面板，别在 kctl 里另写一套判定。
 
@@ -22,7 +21,6 @@
 ```
 /                       ← 可执行产物必须在仓库根，这是生产约定（见 src/README.md）
 ├── hy2-panel-b.sh      ← 现行面板（43 万字节单文件，被 curl|bash 直接执行）
-├── hy2-panel.sh        ← legacy 面板，不要新装
 ├── kctl.sh             ← 机器适配层，JSON 契约 + 退出码
 ├── fast-hy2.sh         ← 快速装内核，不装面板
 ├── log.sh / unlog.sh   ← 给服务端加/撤 systemd 日志 drop-in（幂等）
@@ -117,7 +115,7 @@ bash kctl.sh server upgrade --to latest --dry-run --json      # 内核更新（�
 | 内核二进制 | 面板 `4) 系统与内核 → 1) 内核安装/升级` | 交互路径**不备份不回退** |
 | 内核二进制（要退路） | `bash kctl.sh server upgrade --to latest [--dry-run]` | 备份→校验→预检→原子替换→验证→失败自动回退；**绝不自动升级** |
 | kctl.sh | PCC 的 `kctldist.py dist --role server`（vendor 分发） | hysteria2 的内核安装器**不会**下发 kctl.sh，见 PCC-INTEGRATION |
-| legacy 机器 | 重跑一次面板即把 `catmihy2` 指向 `hy2-panel-b.sh` | `hy2-panel.sh` 保留不删 |
+| legacy 机器 | 重跑一次面板即把 `catmihy2` 指向 `hy2-panel-b.sh` | `hy2-panel.sh` 已移除 |
 
 ## 5. VERSION 与分支约定
 

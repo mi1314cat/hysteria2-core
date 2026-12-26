@@ -6,15 +6,10 @@ Hysteria 2 服务端多节点面板 + 客户端面板 + 快速安装脚本。
 > **[`docs/PCC-INTEGRATION.md`](docs/PCC-INTEGRATION.md)**（kctl 命令面与 JSON 契约 / 退出码 / PCC 侧现状 / vendor 分发）·
 > **[`docs/MAINTAINER.md`](docs/MAINTAINER.md)**（改代码 / 发版同步 vendor / RN 验证 / 已知坑）
 
-## 两个面板版本（先看这个）
+## 面板版本
 
-| 文件 | 状态 | 说明 |
-|---|---|---|
-| `hy2-panel-b.sh` | **现行版（v2.1.6，唯一迭代版本）** | 多节点 / 分流 / 客户端面板 / 状态诊断 / 带宽默认值 |
-| `hy2-panel.sh` | **legacy（停止迭代）** | 仅保留给存量机器上仍指向它的 `catmihy2` / 手写快捷方式；新装机不要再用 |
-
-上一版快捷方式指向的是 legacy 文件，现已改为指向 `hy2-panel-b.sh`（重跑一次面板会自动覆盖
-`/usr/local/bin/catmihy2`）。两个文件都保留，**不会因为合并而删除 `hy2-panel.sh`**。
+当前唯一迭代版本：`hy2-panel-b.sh`（多节点 / 分流 / 客户端面板 / 状态诊断 / 带宽默认值）。
+新装机使用 `install.sh` 或 `hy2-panel-b.sh`；存量机器上的 `catmihy2` 快捷方式会自动指向 `hy2-panel-b.sh`。
 
 ## 入口
 
