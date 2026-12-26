@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# ============================================================================
+# DEPRECATED: kctl.sh 为 PCC 集成而加的 JSON 适配层, 现已废弃。
+# 统一接口为面板原生 CLI: bash hy2-panel-b.sh <subcommand> (deploy/status/check/...)
+# 环境变量 HY2_BATCH=1 / HY2_NONINTERACTIVE=1 驱动非交互。
+# 本文件保留兼容, 将在后续版本移除。
+# ============================================================================
 # kctl.sh —— hysteria2-core 的统一 CLI 薄适配层（PCC Core CLI v1.0）
 #
 # 设计约束（严格遵守）：
