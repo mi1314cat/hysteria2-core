@@ -2272,6 +2272,8 @@ gen_node_selfsigned_cert() {  # $1=节点名 $2=域名
 
 node_add() {
     ensure_node_dirs
+    MASQ_TYPE="proxy"; OBFS_TYPE="salamander"; MIMIC_ENABLED="false"; MIMIC_INTERFACE="eth0"
+    QUIC_MAX_IDLE_TIMEOUT="30s"; QUIC_DISABLE_PMTU="false"
     printf "节点名称 (默认 hnode%s): " "$(date +%H%M)"
     read -r name
     name=$(sanitize_node_name "${name:-hnode$(date +%H%M)}")
@@ -2305,6 +2307,23 @@ node_add() {
     ask_obfs
     ECH_ENABLED=false; ECH_PUBLIC_NAME="$MASQ_DOMAIN"
     ask_ech
+
+    # —— 新增上游功能 (masquerade type / obfs type / mimic / QUIC) ——
+    echo ""
+    print_info "高级选项 (回车使用默认):"
+    local _mt; _mt=$(safe_read "masquerade 类型 (proxy/file/string)" "proxy"); MASQ_TYPE="$_mt"
+    if [[ "$MASQ_TYPE" == "file" ]]; then
+        local _md; _md=$(safe_read "静态文件目录" "/var/www/html"); MASQ_DIR="$_md"
+    elif [[ "$MASQ_TYPE" == "string" ]]; then
+        local _ms; _ms=$(safe_read "返回字符串内容" "Hello"); MASQ_STRING="$_ms"
+    fi
+    local _ot; _ot=$(safe_read "obfs 类型 (salamander/gecko)" "salamander"); OBFS_TYPE="$_ot"
+    local _mim; _mim=$(safe_read "启用 mimic 伪装 TCP (true/false, Linux)" "false"); MIMIC_ENABLED="$_mim"
+    if [[ "$MIMIC_ENABLED" == "true" ]]; then
+        local _mi; _mi=$(safe_read "mimic 网卡接口" "eth0"); MIMIC_INTERFACE="$_mi"
+    fi
+    local _qi; _qi=$(safe_read "QUIC maxIdleTimeout" "30s"); QUIC_MAX_IDLE_TIMEOUT="$_qi"
+    local _qp; _qp=$(safe_read "QUIC disablePathMTUDiscovery (true/false)" "false"); QUIC_DISABLE_PMTU="$_qp"
 
     # —— 拥塞控制 / bandwidth / chrome parrot (v2.8.0+ 语义, 内核实测 v2.12.3) ——
     echo ""
@@ -2723,6 +2742,82 @@ node_delete_core() {
     return 0
 }
 
+
+traffic_stats_menu() {
+    local n; n=$(node_pick 2>/dev/null) || n="default"
+    local uf; uf=$(node_file "$n")
+    echo "节点: $n"
+    echo "1) 状态  2) 启用  3) 禁用  0) 返回"
+    read -p "选择: " op || return
+    case "$op" in
+        1) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats status --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
+        2) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats enable --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
+        3) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats disable --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
+        0) return ;;
+        *) print_error "无效选项" ;;
+    esac
+}
+
+node_auth_manage() {
+    local n; n=$(node_pick) || { print_warning "无节点"; return; }
+    local uf; uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return; }
+    local atype
+    atype=$(python3 - "$uf" /tmp/.atype_out 2>/dev/null <<'PYEOF'
+import yaml, sys
+d=yaml.safe_load(open(sys.argv[1])) or {}
+t=(d.get("auth") or {}).get("type","password")
+open(sys.argv[2],"w").write(t)
+PYEOF
+)
+    atype=$(cat /tmp/.atype_out 2>/dev/null)
+    if [[ "$atype" != "userpass" ]]; then
+        print_warning "该节点 auth.type=$atype，不是 userpass 多用户。"
+        return
+    fi
+    echo "当前用户:"
+    python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])) or {}; up=(d.get('auth') or {}).get('userpass') or {}; [print('  ',u) for u in up]" "$uf"
+    echo "1) 添加用户  2) 删除用户  0) 返回"
+    read -p "选择: " op || return
+    case "$op" in
+        1)
+            printf "用户名: "; read -r u
+            printf "口令: "; read -r pw
+            [[ -z "$u" || -z "$pw" ]] && { print_error "用户名/口令不能为空"; return; }
+            python3 - "$uf" "$u" "$pw" <<'PYEOF'
+import sys, yaml
+f,u,pw=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+auth=d.setdefault("auth",{})
+auth["type"]="userpass"
+up=auth.setdefault("userpass",{})
+up[u]=pw
+yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+print("OK")
+PYEOF
+            validate_node_cfg "$uf" && print_ok "已添加用户 $u" ;;
+        2)
+            printf "要删除的用户名: "; read -r u
+            python3 - "$uf" "$u" <<'PYEOF'
+import sys, yaml
+f,u=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+auth=d.get("auth",{})
+up=auth.get("userpass",{})
+if u in up:
+    del up[u]
+    yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+    print("OK")
+else:
+    print("NOTFOUND")
+PYEOF
+            validate_node_cfg "$uf" && print_ok "已删除用户 $u" ;;
+        0) return ;;
+        *) print_error "无效选项" ;;
+    esac
+}
+
+
 node_menu() {
     while true; do
         echo -e "
@@ -2738,9 +2833,11 @@ node_menu() {
   8. 证书清单 (只读: 每个证书/私钥的 copy|link、源路径、副本是否落后、被哪个节点用)
   9. 单节点导出 (四类客户端配置 + 分享链接: hysteria / mihomo / sing-box / URI)
   10. 单节点导出/分享 (kctl 统一实现: 问格式/是否暴露凭据/--user; userpass 节点按用户导出)
+  11. 高级设置 (masquerade/obfs type/mimic/QUIC)
+  12. 多用户管理 (auth.userpass)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-10]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-12]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -2805,6 +2902,8 @@ node_menu() {
             8) cert_list_menu ;;
             9) node_export_menu ;;
             10) node_export_share_menu ;;
+            11) node_advanced_edit ;;
+            12) node_auth_manage ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -5928,10 +6027,11 @@ server_menu() {
   ${GREEN}5.${PLAIN} 分流管理 (ACL / 出站)
   ${GREEN}6.${PLAIN} 防火墙与端口 (查看/放行/撤销 + 找空闲端口)
   ${GREEN}7.${PLAIN} 按预设安装 (install-preset.sh · profile 一整套)
+  ${GREEN}8.${PLAIN} 流量统计 (trafficStats 开关/状态)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-7]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-8]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -5941,6 +6041,7 @@ server_menu() {
             5) shunt_menu ;;
             6) firewall_menu ;;
             7) preset_install_menu ;;
+            8) traffic_stats_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -8333,6 +8434,46 @@ cli_node_menu() {
 }
 
 # 客户端 当前节点设置 (正式入口, 替代隐藏的 t)
+cli_hop_interval_edit() {
+    local cur="${CLIENT_DIR}/current.yaml"
+    [[ -f "$cur" ]] || { print_warning "还没有导入任何节点。"; return; }
+    echo "1) 固定间隔 (hopInterval)  2) 随机间隔 (min/max)  0) 返回"
+    read -p "选择: " op || return
+    case "$op" in
+        1)
+            printf "hopInterval (如 30s): "; read -r v
+            v="${v:-30s}"
+            python3 - "$cur" "$v" <<'PY'
+import sys, yaml
+f,v=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+t=d.setdefault("transport",{}).setdefault("udp",{})
+t.pop("minHopInterval",None); t.pop("maxHopInterval",None)
+t["hopInterval"]=v
+yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+print("OK")
+PY
+            print_ok "已设置 hopInterval=$v" ;;
+        2)
+            printf "minHopInterval (如 5s): "; read -r mn
+            printf "maxHopInterval (如 30s): "; read -r mx
+            mn="${mn:-5s}"; mx="${mx:-30s}"
+            python3 - "$cur" "$mn" "$mx" <<'PY'
+import sys, yaml
+f,mn,mx=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+t=d.setdefault("transport",{}).setdefault("udp",{})
+t.pop("hopInterval",None)
+t["minHopInterval"]=mn; t["maxHopInterval"]=mx
+yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+print("OK")
+PY
+            print_ok "已设置 min=$mn max=$mx" ;;
+        0) return ;;
+        *) print_error "无效选项" ;;
+    esac
+}
+
 cli_node_settings() {
     while true; do
         load_bw_env
@@ -8362,14 +8503,16 @@ cli_node_settings() {
   ----------------------
   ${GREEN}1.${PLAIN} 拥塞控制 / 带宽设置
   ${GREEN}2.${PLAIN} Chrome Parrot
+  ${GREEN}3.${PLAIN} 端口跳跃间隔 (固定/随机)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   说明: 修改后需要重启客户端服务才能生效。"
-        read -p "请输入选项 [0-2]: " cv || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-3]: " cv || { echo "输入被中断, 安全退出"; exit 130; }
         case "$cv" in
             0) return ;;
             1) cc_traffic_tune ;;
             2) cli_parrot_toggle ;;
+            3) cli_hop_interval_edit ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -9169,6 +9312,41 @@ hy2_machine_shunt_apply() {
         *) hy2_machine_err INTERNAL "${SHUNT_ERR:-apply 失败}" 1 ;;
     esac
     return "$rc"
+}
+
+hy2_machine_auth_user_add() {
+    local name="" user="" password=""
+    while (($#)); do
+        case "$1" in
+            --name) name="$2"; shift 2 ;;
+            --user) user="$2"; shift 2 ;;
+            --password) password="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    [[ -n "$name" && -n "$user" && -n "$password" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name/--user/--password" 2; return 2; }
+    node_auth_user_add "$name" "$user" "$password" >/dev/null 2>&1
+    local rc=$?
+    if (( rc != 0 )); then hy2_machine_err INTERNAL "添加用户失败" "$rc"; return "$rc"; fi
+    hy2_machine_emit "{"ok":true,"name":$(hy2_json_str "$name"),"user":$(hy2_json_str "$user")}"
+    return 0
+}
+
+hy2_machine_auth_user_remove() {
+    local name="" user=""
+    while (($#)); do
+        case "$1" in
+            --name) name="$2"; shift 2 ;;
+            --user) user="$2"; shift 2 ;;
+            *) hy2_machine_err INVALID_ARGUMENT "未知参数: $1" 2; return 2 ;;
+        esac
+    done
+    [[ -n "$name" && -n "$user" ]] || { hy2_machine_err INVALID_ARGUMENT "缺少 --name/--user" 2; return 2; }
+    node_auth_user_remove "$name" "$user" >/dev/null 2>&1
+    local rc=$?
+    if (( rc != 0 )); then hy2_machine_err INTERNAL "删除用户失败" "$rc"; return "$rc"; fi
+    hy2_machine_emit "{"ok":true,"name":$(hy2_json_str "$name"),"user":$(hy2_json_str "$user")}"
+    return 0
 }
 
 hy2_machine_auth_users() {
@@ -10127,7 +10305,7 @@ main() {
     case "${1:-}" in
         server)        _role="server" ;;
         client)        _role="client" ;;
-        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__client_lan_show|__client_lan_set|__install|__uninstall) _machine="$1" ;;
+        __node_create|__node_delete|__node_start|__node_stop|__node_restart|__config_validate|__pick_hop_range|__shunt_outbound_add|__shunt_rule_add|__shunt_rule_del|__shunt_apply|__shunt_clear|__relay_mapping_add|__relay_mapping_remove|__relay_apply|__auth_users|__auth_creds|__auth_user_add|__auth_user_remove|__client_lan_show|__client_lan_set|__install|__uninstall) _machine="$1" ;;
         *)             _role="menu" ;;
     esac
     # <<< HY2_ARGV_PARSE_END
@@ -10163,6 +10341,128 @@ main() {
     esac
     # <<< HY2_ARGV_ROUTE_END
 }
+
+node_advanced_edit() {
+    local n; n=$(node_pick) || { print_warning "无节点"; return; }
+    local uf; uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { print_error "节点文件不存在: $uf"; return; }
+    python3 - "$uf" <<'PY'
+import sys, yaml
+f=sys.argv[1]
+d=yaml.safe_load(open(f)) or {}
+m=d.get("masquerade",{}) or {}
+print("当前 masquerade.type:", m.get("type","proxy"))
+o=d.get("obfs",{}) or {}
+print("当前 obfs:", o.get("type","(无)"))
+mm=d.get("mimic",{}) or {}
+print("当前 mimic.enabled:", mm.get("enabled",False))
+q=d.get("quic",{}) or {}
+print("当前 quic.maxIdleTimeout:", q.get("maxIdleTimeout","30s"))
+print("当前 quic.disablePathMTUDiscovery:", q.get("disablePathMTUDiscovery",False))
+PY
+    local mt; mt=$(safe_read "masquerade type (proxy/file/string)" "$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; print((d.get('masquerade') or {}).get('type','proxy'))")")
+    local md=""
+    if [[ "$mt" == "file" ]]; then md=$(safe_read "静态文件目录" "/var/www/html"); fi
+    local ot; ot=$(safe_read "obfs type (salamander/gecko/空=不改)" "$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; print((d.get('obfs') or {}).get('type',''))")")
+    local obfspw=""
+    if [[ -n "$ot" ]]; then
+        obfspw=$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; o=d.get('obfs') or {}; t=o.get('type'); inner=o.get(t) or {}; print(inner.get('password',''))")
+        if [[ -z "$obfspw" ]]; then obfspw=$(safe_read "obfs 密码" ""); fi
+    fi
+    local mim; mim=$(safe_read "mimic enabled (true/false)" "$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; print(str((d.get('mimic') or {}).get('enabled',False)).lower())")")
+    local mi="eth0"
+    if [[ "$mim" == "true" ]]; then mi=$(safe_read "mimic interface" "eth0"); fi
+    local qidle; qidle=$(safe_read "quic maxIdleTimeout" "$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; print((d.get('quic') or {}).get('maxIdleTimeout','30s'))")")
+    local qp; qp=$(safe_read "quic disablePathMTUDiscovery (true/false)" "$(python3 -c "import yaml; d=yaml.safe_load(open('$uf')) or {}; print(str((d.get('quic') or {}).get('disablePathMTUDiscovery',False)).lower())")")
+
+    python3 - "$uf" "$mt" "$md" "$ot" "$obfspw" "$mim" "$mi" "$qidle" "$qp" <<'PYEOF'
+import sys, yaml
+f, mt, md, ot, obfspw, mim, mi, qidle, qp = sys.argv[1:]
+d = yaml.safe_load(open(f)) or {}
+if mt:
+    m = d.get("masquerade") or {}
+    m["type"] = mt
+    if mt == "file":
+        m["file"] = {"dir": md or "/var/www/html"}
+        m.pop("proxy", None); m.pop("string", None)
+    elif mt == "proxy":
+        m.setdefault("proxy", {"url": "https://bing.com", "rewriteHost": True})
+        m.pop("file", None); m.pop("string", None)
+    elif mt == "string":
+        m["string"] = {"content": "Hello", "headers": {"content-type": "text/plain"}, "statusCode": 200}
+        m.pop("proxy", None); m.pop("file", None)
+    d["masquerade"] = m
+if ot:
+    if obfspw:
+        d["obfs"] = {"type": ot, ot: {"password": obfspw}}
+    else:
+        d.pop("obfs", None)
+if mim in ("true","false"):
+    if mim == "true":
+        d["mimic"] = {"enabled": True, "interface": mi}
+    else:
+        d.pop("mimic", None)
+q = d.get("quic") or {}
+q["maxIdleTimeout"] = qidle
+q["disablePathMTUDiscovery"] = (qp == "true")
+d["quic"] = q
+yaml.safe_dump(d, open(f, "w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+print("OK")
+PYEOF
+    if [[ $? -eq 0 ]]; then
+        if validate_node_cfg "$uf"; then
+            print_ok "高级设置已写入并校验通过"
+            local un="hysteria-server@${n}.service"
+            [[ "$n" == "default" ]] && un="hysteria-server.service"
+            systemctl restart "$un" 2>/dev/null && print_ok "已重启 $n" || print_warning "重启失败, 请手动重启"
+        else
+            print_error "配置校验失败"
+        fi
+    else
+        print_error "写入失败"
+    fi
+}
+
+
+node_auth_user_add() {  # $1=node $2=user $3=password
+    local n="$1" u="$2" pw="$3"
+    local uf; uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return 1; }
+    python3 - "$uf" "$u" "$pw" <<'PYEOF'
+import sys, yaml
+f,u,pw=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+auth=d.setdefault("auth",{})
+auth["type"]="userpass"
+up=auth.setdefault("userpass",{})
+up[u]=pw
+yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+print("OK")
+PYEOF
+    validate_node_cfg "$uf"
+}
+
+node_auth_user_remove() {  # $1=node $2=user
+    local n="$1" u="$2"
+    local uf; uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return 1; }
+    python3 - "$uf" "$u" <<'PYEOF'
+import sys, yaml
+f,u=sys.argv[1:]
+d=yaml.safe_load(open(f)) or {}
+auth=d.get("auth",{})
+up=auth.get("userpass",{})
+if u in up:
+    del up[u]
+    yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
+    print("OK")
+else:
+    print("NOTFOUND")
+PYEOF
+    validate_node_cfg "$uf"
+}
+
+
 
 # 允许被新模块结构 source 而不自动执行 main（模块化重构）
 if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then

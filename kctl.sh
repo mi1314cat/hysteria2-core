@@ -7456,7 +7456,36 @@ _kctl_server() {
           local aop2="${1:-}"; [[ $# -gt 0 ]] && shift || true
           case "$aop2" in
             list|"") _kctl_cmd_server_auth_users "$@" ;;
-            *) _json_fail INVALID_ARGUMENT "未知操作: server auth users $aop2 (仅 list)" "null" 2 ;;
+            add)
+              local name="" user="" password=""
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --name) name="$2"; shift 2 ;;
+                  --user) user="$2"; shift 2 ;;
+                  --password) password="$2"; shift 2 ;;
+                  *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+                esac
+              done
+              [[ -n "$name" && -n "$user" && -n "$password" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name/--user/--password" "null" 2; return 2; }
+              _hy2_machine_call __auth_user_add --name "$name" --user "$user" --password "$password"
+              local prc=$?; [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+              if [[ $prc -ne 0 ]]; then _json_fail INTERNAL "添加用户失败" "null" "$prc"; return "$prc"; fi
+              _json_ok "{"name":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$name"),"user":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$user")}" ;;
+            remove)
+              local name="" user=""
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --name) name="$2"; shift 2 ;;
+                  --user) user="$2"; shift 2 ;;
+                  *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+                esac
+              done
+              [[ -n "$name" && -n "$user" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name/--user" "null" 2; return 2; }
+              _hy2_machine_call __auth_user_remove --name "$name" --user "$user"
+              local prc=$?; [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+              if [[ $prc -ne 0 ]]; then _json_fail INTERNAL "删除用户失败" "null" "$prc"; return "$prc"; fi
+              _json_ok "{"name":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$name"),"user":$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$user")}" ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server auth users $aop2 (list|add|remove)" "null" 2 ;;
           esac ;;
         "") _json_fail INVALID_ARGUMENT "缺少操作: server auth users list" "null" 2 ;;
         *) _json_fail INVALID_ARGUMENT "未知操作: server auth $aop (仅 users list)" "null" 2 ;;

@@ -24,3 +24,10 @@
 ## 复用原则
 - 业务逻辑只在引擎实现；kctl/模块只适配，不重复实现。
 - 新增功能优先扩展 create_server_config 全局 + node_add_noninteractive argv + kctl 参数。
+
+## 新增 (本轮)
+- `node_advanced_edit()` — 节点高级设置 (masquerade/obfs/mimic/QUIC) 交互入口。
+- `node_auth_manage()` / `node_auth_user_add()` / `node_auth_user_remove()` — 多用户管理。
+- `traffic_stats_menu()` — 流量统计交互入口。
+- `cli_hop_interval_edit()` — 客户端跳跃间隔交互入口。
+- `hy2_machine_auth_user_add()` / `hy2_machine_auth_user_remove()` — 机器入口。
