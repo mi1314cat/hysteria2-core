@@ -6,7 +6,7 @@
 ## 1. 动手前
 
 ```bash
-cd /root/deepseek/kernel-projects/hysteria2-core
+cd /path/to/hysteria2-core
 git status            # 必须干净；发版同步 vendor 也会拒绝脏树
 cat VERSION           # 2.1.6
 bash -n hy2-panel-b.sh && bash -n kctl.sh
@@ -58,7 +58,7 @@ git status                         # 必须 clean
 bash -n hy2-panel-b.sh && bash -n kctl.sh && bash docs/check-features.sh
 
 # ② PCC 仓库：复制到 vendor（只复制+算 sha256，绝不改内容）
-cd /root/deepseek/pcc/proxy-control-center
+cd /path/to/proxy-control-center
 bash scripts/sync_vendor_kctl.sh   # 四个内核一起做；任一内核脏树就整体拒绝
 git diff --stat vendor/kctl/       # 期望只看到 hysteria2/{kctl.sh,hy2-panel-b.sh} + sources.json
 git commit -am "chore(release): vendor kctl 跟随 v2.1.7"
