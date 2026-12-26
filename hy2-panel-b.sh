@@ -3154,6 +3154,55 @@ client_kernel_install() {
 }
 
 # ---------- hysteria2:// URI 解析 -> 节点 yaml ----------
+realms_parse_link() {
+    local link="$1"
+    python3 - "$link" <<'PY'
+import sys, urllib.parse
+link = sys.argv[1].strip()
+# realms://token@host/realm-name?auth=...&insecure=1&pin=...
+body = link.split("://", 1)[1]
+# split auth? realms link has token@host, no auth in userinfo (auth is query param)
+if "@" in body.split("?",1)[0]:
+    userinfo, rest = body.split("@", 1)
+    token = userinfo
+else:
+    token = ""
+    rest = body
+hostpart, _, query = rest.partition("?")
+if "/" in hostpart:
+    host, realm_name = hostpart.split("/", 1)
+else:
+    host, realm_name = hostpart, ""
+# parse query
+q = {}
+for kv in query.split("&"):
+    if "=" in kv:
+        k, v = kv.split("=", 1)
+        q[k] = urllib.parse.unquote(v)
+auth = q.get("auth", "")
+insecure = q.get("insecure", "1")
+pin = q.get("pin", "")
+sni = q.get("sni", host)
+if not host or not realm_name:
+    print("链接解析失败: 缺少 host 或 realm-name", file=sys.stderr); sys.exit(1)
+lines = []
+lines.append(f"server: realm://{token}@{host}/{realm_name}")
+lines.append(f"auth: {auth}")
+lines.append("")
+lines.append("tls:")
+lines.append(f"  sni: {sni}")
+lines.append(f"  insecure: {'true' if insecure in ('1','true') else 'false'}")
+if pin:
+    pinctr = ':'.join(pin[i:i+2] for i in range(0, len(pin), 2))
+    lines.append(f"  pinSHA256: {pinctr.upper()}")
+lines.append("")
+lines.append("socks5:")
+lines.append("  listen: 127.0.0.1:1080")
+print("
+".join(lines))
+PY
+}
+
 client_parse_uri() {
     local uri="$1"
     python3 - "$uri" '/root/catmi/hy2_client' <<'PYEOF'
@@ -3239,6 +3288,7 @@ client_node_import_menu() {
     echo "节点导入:"
     echo "  1) 粘贴 hysteria2:// 分享链接"
     echo "  2) 导入已有的 yaml 文件 (服务器导出的 client.yaml 或自己写)"
+    echo "  3) 粘贴 realms:// Realms P2P 链接"
     read -p "选择 (默认1): " im
     local name
     printf "节点名称 (标识用): "
@@ -3333,6 +3383,19 @@ PYEOF
             [[ -f "$yp" ]] || { print_error "文件不存在: $yp"; return 1; }
             cp "$yp" "${CLIENT_NODE_DIR}/${name}.yaml"
             print_ok "节点 $name 已从文件导入";;
+        3)
+            printf "粘贴 realms:// 链接: "; read -r rlink
+            rlink=$(echo "$rlink" | tr -d '[:space:]')
+            [[ "$rlink" == realms://* ]] || { print_error "✗ 不是 realms:// 链接"; return 1; }
+            local rgen
+            rgen=$(realms_parse_link "$rlink") || return 1
+            cat > "${CLIENT_NODE_DIR}/${name}.yaml" <<EOF
+# [${name}] (Realms P2P 导入, "$(date +"%F %T")")
+${rgen}
+socks5:
+  listen: 127.0.0.1:1080
+EOF
+            print_ok "节点 $name 已从 Realms 链接导入 -> ${CLIENT_NODE_DIR}/${name}.yaml" ;;
     esac
 }
 
@@ -6075,7 +6138,7 @@ realms_menu() {
 }
 
 realms_deploy_rendezvous() {
-    print_title "部署 Realms Rendezvous 介绍服务"
+    print_title "部署 Realms Rendezvous 介绍服务 (RN 端)"
     print_info "rendezvous 是介绍服务, 不转发流量, 仅帮助双方互相认识"
     print_info "推荐自建 (生产): https://github.com/apernet/hysteria-realm-server"
     print_info "公共 rendezvous (仅测试): realm.hy2.io , token: public (无 SLA)"
@@ -6086,8 +6149,18 @@ realms_deploy_rendezvous() {
     echo "  3) 设置强 token (如 my-secret-token-abc123)"
     echo "  4) 确保防火墙开放 443/80 (由独立防火墙项目负责)"
     echo ""
-    print_info "RN 的 rendezvous 地址格式: realm://<token>@<rn-host>/<realm-name>"
-    print_info "例如: realm://my-secret-token-abc123@rn.example.com/my-b-server"
+    # 生成 rendezvous 链接模板
+    local rv_host rv_token
+    rv_host=$(safe_read "RN rendezvous 主机 (域名或 IP)" "")
+    [[ -z "$rv_host" ]] && { print_error "主机不能为空"; return; }
+    rv_token=$(safe_read "Rendezvous token" "public")
+    local template="realm://${rv_token}@${rv_host}/"
+    echo ""
+    print_ok "RN Rendezvous 链接模板 (复制到 B 服务器):"
+    echo "  ${template}<realm-name>"
+    echo ""
+    print_info "B 服务器创建节点时, 将此链接粘贴到 'Rendezvous 链接' 提示"
+    print_info "realm-name 由 B 服务器自行选择 (6-64 字符)"
 }
 
 realms_create_node() {
@@ -6095,19 +6168,73 @@ realms_create_node() {
     print_warning "Realms 模式: 服务端无公网 IP, 通过 rendezvous 介绍"
     print_warning "TLS 无法按域名验证, 推荐自签证书 + pinSHA256"
     echo ""
-    # rendezvous 信息
-    local rv_host rv_token rv_name
-    rv_host=$(safe_read "Rendezvous 主机 (RN 的域名或 IP)" "")
-    [[ -z "$rv_host" ]] && { print_error "rendezvous 主机不能为空"; return; }
-    rv_token=$(safe_read "Rendezvous token" "public")
+    # 1. 输入 RN 的 rendezvous 链接
+    local rv_link rv_name
+    printf "粘贴 RN 的 Rendezvous 链接 (格式: realm://token@host/): "
+    read -r rv_link
+    rv_link=$(echo "$rv_link" | tr -d '[:space:]')
+    [[ -z "$rv_link" ]] && { print_error "链接不能为空"; return; }
+    # 解析链接
+    if ! [[ "$rv_link" =~ ^realm(\+http)?://[^@]+@[^/]+/?$ ]]; then
+        print_error "链接格式非法, 应为 realm://token@host/ 或 realm+http://token@host/"
+        return
+    fi
+    # 提取 token 和 host
+    local rv_token rv_host
+    rv_token=$(echo "$rv_link" | sed -E 's#realm(\+http)?://([^@]+)@.*##')
+    rv_host=$(echo "$rv_link" | sed -E 's#realm(\+http)?://[^@]+@([^/]+)/?##')
+    print_info "Rendezvous 主机: $rv_host"
+    print_info "Rendezvous token: $rv_token"
+
+    # 2. Realm 名称
     rv_name=$(safe_read "Realm 名称 (6-64 字符, 字母/数字/-/_)" "")
-    # 校验 realm 名称
     if ! [[ "$rv_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$ ]]; then
         print_error "Realm 名称非法: 必须 6-64 字符, 以字母/数字开头, 仅含字母/数字/-/_"
         return
     fi
     local realm_uri="realm://${rv_token}@${rv_host}/${rv_name}"
     print_info "Realm URI: $realm_uri"
+
+    # 3. STUN
+    local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
+    # 4. 节点名称
+    printf "节点名称 (默认 realm-node): "; read -r name
+    name=$(sanitize_node_name "${name:-realm-node}")
+    local sf; sf=$(node_file "$name")
+    [[ -f "$sf" ]] && { print_error "节点 $name 已存在"; return; }
+
+    # 5. 证书 (自签推荐)
+    MASQ_DOMAIN="bing.com"
+    select_masq_domain
+    ask_cert "$MASQ_DOMAIN"
+    local ncert="$CERT_PATH" nkey="$KEY_PATH"
+    if [[ "$CERT_TRUSTED" != "true" ]]; then
+        ncert="${HY2_ETC}/server-${name}.crt"
+        nkey="${HY2_ETC}/server-${name}.key"
+        gen_node_selfsigned_cert "$name" "$CERT_DOMAIN" || { print_error "自签证书生成失败"; return; }
+        CERT_PATH="$ncert"; KEY_PATH="$nkey"; CERT_TRUSTED=false
+    fi
+    local nauth
+    nauth=$(openssl rand -base64 16)
+
+    # 6. 全局设置
+    REALM_URI="$realm_uri"
+    REALM_STUN="$stun"
+    MASQ_TYPE="proxy"
+    OBFS_PASSWORD=""
+    OBFS_TYPE="salamander"
+    ECH_ENABLED=false; ECH_PEM=""
+    AUTH_PASSWORD="$nauth"
+    PORT="443"
+    create_server_config "$sf" || { print_error "配置写入失败"; return; }
+    print_ok "节点 $name 已创建 (Realms 模式)"
+    print_info "Realm URI: $realm_uri"
+    mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
+    echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt"
+    echo "$AUTH_PASSWORD" > "${NODES_OUT_DIR}/${name}/auth.txt"
+    echo "$CERT_PATH" > "${NODES_OUT_DIR}/${name}/cert.txt"
+    echo "$KEY_PATH" > "${NODES_OUT_DIR}/${name}/key.txt"
+    print_info "运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取 CC 配置"
 
     # STUN
     local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
@@ -6158,23 +6285,31 @@ realms_export_client() {
     [[ -f "$uf" ]] || { print_error "节点文件不存在"; return; }
     local realm_uri; realm_uri=$(cat "${NODES_OUT_DIR}/${n}/realm_uri.txt" 2>/dev/null)
     [[ -z "$realm_uri" ]] && { print_error "该节点不是 Realms 模式 (无 realm_uri)"; return; }
-    local pw; pw=$(node_get "$uf" auth_pw 2>/dev/null)
+    local pw; pw=$(cat "${NODES_OUT_DIR}/${n}/auth.txt" 2>/dev/null)
     [[ -z "$pw" ]] && pw=$(awk '/^  password:/{print $2; exit}' "$uf")
-    local pin; pin=$(openssl x509 -in "${uf%.yaml}.crt" -outform der 2>/dev/null | sha256sum | awk '{print toupper($1)}' | sed 's/../&:/g;s/:$//')
+    local crt; crt=$(cat "${NODES_OUT_DIR}/${n}/cert.txt" 2>/dev/null)
+    [[ -z "$crt" ]] && crt="${HY2_ETC}/server-${n}.crt"
+    local pin; pin=$(openssl x509 -in "$crt" -outform der 2>/dev/null | sha256sum | awk '{print toupper($1)}' | sed 's/../&:/g;s/:$//')
+    local rv_host rv_token rv_name
+    rv_token=$(echo "$realm_uri" | sed -E 's#realm://([^@]+)@.*#\1#')
+    rv_host=$(echo "$realm_uri" | sed -E 's#realm://[^@]+@([^/]+)/.*#\1#')
+    rv_name=$(echo "$realm_uri" | sed -E 's#.*/##')
     echo ""
-    print_info "=== CC 客户端配置 (复制到 CC) ==="
+    print_info "=== CC 客户端配置 (复制到 CC 保存为 client.yaml) ==="
     echo "server: ${realm_uri}"
     echo "auth: ${pw}"
     echo "tls:"
-    echo "  sni: $(echo "$realm_uri" | sed 's#realm://[^@]*@##;s#/.*##')"
+    echo "  sni: ${rv_host}"
     echo "  insecure: true"
     [[ -n "$pin" ]] && echo "  pinSHA256: ${pin}"
     echo "socks5:"
     echo "  listen: 127.0.0.1:1080"
     echo ""
-    print_info "=== 一键导入链接 (复制到 CC 的 hysteria2:// 导入) ==="
-    print_warning "Realms 模式下, CC 需手动配置 server 为 realm URI (不支持 hysteria2:// 链接直接导入)"
-    print_info "请将以上 yaml 内容保存为 client.yaml, 然后运行: hysteria client -c client.yaml"
+    print_info "=== CC 一键导入链接 (复制到 CC 的 Realms 导入) ==="
+    echo "realms://${rv_token}@${rv_host}/${rv_name}?auth=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$pw")\&insecure=1\&pin=${pin}"
+    echo ""
+    print_warning "Realms 模式下, CC 需将以上 yaml 保存为 client.yaml, 然后运行: hysteria client -c client.yaml"
+    print_info "或在 CC 客户端菜单 → 节点导入 → 选择 Realms 导入, 粘贴以上链接"
 }
 
 realms_help() {
