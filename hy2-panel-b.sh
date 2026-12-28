@@ -2814,15 +2814,14 @@ node_delete_core() {
 
 
 traffic_stats_menu() {
-    local n; n=$(node_pick 2>/dev/null) || n="default"
-    local uf; uf=$(node_file "$n")
-    echo "节点: $n"
+    # kctl server stats 是全节点开关 (不接受 --name), 面板别再让用户盲选节点
+    echo "流量统计 (trafficStats, 全节点)"
     echo "1) 状态  2) 启用  3) 禁用  0) 返回"
     read -p "选择: " op || return
     case "$op" in
         1|2|3)
             local _op=status; [[ "$op" == 2 ]] && _op=enable; [[ "$op" == 3 ]] && _op=disable
-            panel_kctl_run server stats "$_op" --name "$n" ;;
+            panel_kctl_run server stats "$_op" ;;
         0) return ;;
         *) print_error "无效选项" ;;
     esac
@@ -5859,7 +5858,7 @@ if isinstance(data, dict):
               "（菜单 6 启动中继客户端 / kctl server relay apply）")
     for n in (data.get("notes") or [])[:6]:
         print("    · %s" % n)
-    for n in (data.get("nodes") or [])[:8]:
+    for n in (data.get("nodes") if isinstance(data.get("nodes"), list) else [])[:8]:
         if isinstance(n, dict) and n.get("name"):
             print("    · 节点 %s: listen=%s 首端口放行=%s 区间全放行=%s"
                   % (n.get("name"), n.get("listen"), n.get("first_port_open"), n.get("hop_range_open")))
