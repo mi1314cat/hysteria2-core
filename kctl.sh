@@ -4937,7 +4937,15 @@ cli_up = bw_num(bw_down_raw)      # server.down → client.up
 cli_down = bw_num(bw_up_raw)      # server.up   → client.down
 
 # ------------------------------------------------------------------ 对外地址
-host = (host_override or pubhost or "127.0.0.1").strip()
+host = (host_override or pubhost or "").strip()
+if not host:
+    import urllib.request
+    for _u in ("https://api.ipify.org", "https://api64.ipify.org"):
+        try:
+            host = urllib.request.urlopen(_u, timeout=5).read().decode().strip(); break
+        except Exception:
+            pass
+    host = host or "127.0.0.1"
 if host.startswith("[") and host.endswith("]"):
     host = host[1:-1]
 is_v6 = ":" in host
@@ -10765,6 +10773,8 @@ main() {
       _kctl_client "$@"; _rc=$? ;;
     server)
       _kctl_server "$@"; _rc=$? ;;
+    share)
+      python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@"; _rc=$? ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
       _kctl_cmd_service "$op"; _rc=$? ;;

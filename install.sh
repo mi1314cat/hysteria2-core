@@ -44,6 +44,15 @@ if [[ "$SKIP_KERNEL" -eq 0 ]]; then
 fi
 
 print_info "install done"
+if [[ -z "$ROLE" ]]; then
+    if [[ -r /dev/tty ]]; then
+        echo "请选择角色: 1) 服务端  2) 客户端  0) 退出" >/dev/tty
+        read -r _sel </dev/tty || _sel=0
+        case "$_sel" in 1) ROLE=server;; 2) ROLE=client;; 0) exit 0;; *) echo "无效选择" >&2; exit 2;; esac
+    else
+        echo "usage: bash install.sh [server|client] [--skip-kernel]" >&2; exit 2
+    fi
+fi
 case "$ROLE" in
     server) exec bash "$HY2_INSTALL_ROOT/src/server/server.sh" ;;
     client) exec bash "$HY2_INSTALL_ROOT/src/client/client.sh" ;;
