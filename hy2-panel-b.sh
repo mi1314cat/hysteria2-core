@@ -1701,10 +1701,29 @@ hy2_sync_dist_files() {
 CATMIHY2_PATH="${CATMIHY2_PATH:-/usr/local/bin/catmihy2}"
 
 create_shortcut() {
-    local target="$CATMIHY2_PATH" tmp
-    if [[ -e "$target" ]]; then
-        return 0                      # 幂等：已有就别再碰它
+    local target="$CATMIHY2_PATH" panel="$INSTALL_DIR/hy2-panel-b.sh" tmp
+    # 已是软链 (统一方案) 或用户自备文件: 不动。旧 curl wrapper 且本地面板
+    # 已就位时换成软链, 命令随安装根更新, 不再每次联网拉面板。
+    if [[ -L "$target" ]]; then
+        return 0
     fi
+    if [[ -e "$target" ]]; then
+        if [[ -f "$panel" ]] && grep -q 'raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh' "$target" 2>/dev/null; then
+            ln -sfn "$panel" "$target" 2>/dev/null \
+                && print_info "快捷方式 'catmihy2' 已改为软链 -> $panel"
+        fi
+        return 0
+    fi
+    mkdir -p "$(dirname "$target")" 2>/dev/null
+    if [[ -f "$panel" ]]; then
+        if ln -s "$panel" "$target" 2>/dev/null; then
+            print_info "快捷方式 'catmihy2' 已创建 (软链 -> $panel)"
+        else
+            print_warning "跳过快捷方式创建：$target 不可写（不影响面板使用）"
+        fi
+        return 0
+    fi
+    # 本地面板还没落盘 (curl 直跑): 保留联网 wrapper 兜底
     tmp=$(mktemp "${target}.XXXXXX" 2>/dev/null) || {
         print_warning "跳过快捷方式创建：/usr/local/bin 不可写（不影响面板使用）"
         return 0
@@ -1719,7 +1738,6 @@ EOF
         print_warning "跳过快捷方式创建：写入临时文件失败（不影响面板使用）"
         return 0
     fi
-    # 先 chmod 再原子改名：中途失败不会留下半个可执行文件或覆盖掉别人的东西
     if ! chmod +x "$tmp" 2>/dev/null || ! mv -f "$tmp" "$target" 2>/dev/null; then
         rm -f "$tmp" 2>/dev/null
         print_warning "跳过快捷方式创建：落盘 $target 失败（不影响面板使用）"
@@ -2102,10 +2120,23 @@ sanitize_node_name() {
     echo "$nm"
 }
 
-# 节点名列表 (default 恒在首位)
+# 官方内核安装器留下的样本 config.yaml (acme 占位域名 + listen 被注释):
+# 它不是真节点。把它算作 default 会让节点列表/一键部署误判"默认节点已存在",
+# 校验必失败还报部署完成。识别条件两个同时满足才算样本, 用户真配置不会误伤。
+hy2_placeholder_config() {  # $1=文件 → 0 是样本占位 / 1 不是
+    local f="$1"
+    [[ -f "$f" ]] || return 1
+    grep -q 'your\.domain\.net' "$f" 2>/dev/null || return 1
+    grep -qE '^listen:' "$f" 2>/dev/null && return 1
+    return 0
+}
+
+# 节点名列表 (default 恒在首位; 样本占位 config.yaml 不算节点)
 scan_nodes() {
     NODE_NAMES=()
-    [[ -f "${HY2_ETC}/config.yaml" ]] && NODE_NAMES+=("default")
+    if [[ -f "${HY2_ETC}/config.yaml" ]] && ! hy2_placeholder_config "${HY2_ETC}/config.yaml"; then
+        NODE_NAMES+=("default")
+    fi
     local f
     shopt -s nullglob
     for f in "${HY2_ETC}"/*.yaml; do
@@ -3132,10 +3163,11 @@ validate_client_cfg() {
 }
 # =====================================================================
 # 客户端模块 (本机作 HY2 客户端, 适合 client-b)
-# 目录: /root/catmi/hy2_client/{nodes,current.yaml}; 内核: /usr/local/bin/hysteria
-# systemd: hysteria-client.service (由本脚本生成, 使用 current.yaml)
+# 目录: $INSTALL_DIR/client/{nodes,current.yaml} (默认 /root/catmi/hy2/client);
+# 旧 /root/catmi/hy2_client 迁移后留软链兼容。内核: /usr/local/bin/hysteria
+# systemd: hysteria-client.service (单元留 /etc/systemd/system, 使用 current.yaml)
 # =====================================================================
-CLIENT_DIR="/root/catmi/hy2_client"
+CLIENT_DIR="${CLIENT_DIR:-$INSTALL_DIR/client}"
 
 # 本机局域网 IP (默认监听用; 取默认路由出口地址, 失败回落 0.0.0.0)
 detect_lan_ip() {
@@ -3156,7 +3188,21 @@ CLIENT_NODE_DIR="${CLIENT_DIR}/nodes"
 CLIENT_BIN="/usr/local/bin/hysteria"
 
 ensure_client_dirs() {
+    # 旧客户端目录迁移: 仅默认布局 (或显式 HY2_LEGACY_CLIENT) 时动真实旧路径,
+    # 隔离测试的自定义 INSTALL_DIR/CLIENT_DIR 不碰 /root/catmi/hy2_client。
+    local legacy="${HY2_LEGACY_CLIENT:-}"
+    [[ -z "$legacy" && "$INSTALL_DIR" == "/root/catmi/hy2" ]] && legacy="/root/catmi/hy2_client"
+    if [[ -n "$legacy" && "$legacy" != "$CLIENT_DIR" && -d "$legacy" && ! -L "$legacy" ]]; then
+        mkdir -p "$CLIENT_DIR" 2>/dev/null
+        if cp -a -n "$legacy/." "$CLIENT_DIR/" 2>/dev/null; then
+            rm -rf "$legacy" && ln -s "$CLIENT_DIR" "$legacy" 2>/dev/null \
+                && print_info "旧客户端目录已迁移: $legacy -> $CLIENT_DIR (旧路径软链兼容)"
+        else
+            print_warning "旧客户端目录迁移不完整: $legacy (保留原目录)"
+        fi
+    fi
     mkdir -p "$CLIENT_NODE_DIR"
+    chmod 0700 "$CLIENT_DIR" "$CLIENT_NODE_DIR" 2>/dev/null; chmod g-s "$CLIENT_DIR" "$CLIENT_NODE_DIR" 2>/dev/null || true
 }
 
 hy_client_arch() {
@@ -3260,7 +3306,7 @@ PY
 
 client_parse_uri() {
     local uri="$1"
-    python3 - "$uri" '/root/catmi/hy2_client' <<'PYEOF'
+    python3 - "$uri" "$CLIENT_DIR" <<'PYEOF'
 import sys, urllib.parse, json, base64, os
 uri = sys.argv[1].strip()
 outdir = sys.argv[2]
@@ -3540,7 +3586,9 @@ client_node_pick() {
 
 # systemd unit
 client_ensure_unit() {
-    cat > /etc/systemd/system/hysteria-client.service <<EOF
+    local unit_dir="${HY2_UNIT_DIR:-/etc/systemd/system}"
+    mkdir -p "$unit_dir" 2>/dev/null
+    cat > "$unit_dir/hysteria-client.service" <<EOF
 [Unit]
 Description=Hysteria 2 Client (managed by hy2-panel)
 After=network.target
@@ -3555,7 +3603,9 @@ WorkingDirectory=${CLIENT_DIR}
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
+    [[ "$unit_dir" == "/etc/systemd/system" ]] && command -v systemctl >/dev/null 2>&1 \
+        && systemctl daemon-reload
+    return 0
 }
 
 client_start() {
@@ -4275,10 +4325,10 @@ client_lan_show_core() {
     enabled="$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1 | tr -d '\r\n')"
     lan_ip="$(client_lan_first_lan_ip)"
     CLIENT_LAN_JSON=$(python3 - "$conf" "$unit" "$installed" "$bin" "$s5" "$hp" \
-        "$active" "${enabled:-unknown}" "$lan_ip" "$(client_lan_local_ips | tr '\n' ' ')" <<'PY'
+        "$active" "${enabled:-unknown}" "$lan_ip" "$(client_lan_local_ips | tr '\n' ' ')" "$INSTALL_DIR" <<'PY'
 import json, sys
 (a_conf, a_unit, a_installed, a_bin, a_s5, a_hp, a_active, a_enabled, a_lan_ip,
- a_ips) = sys.argv[1:11]
+ a_ips, a_install) = sys.argv[1:12]
 
 def scope_of(v):
     if not v or ":" not in v:
@@ -4309,7 +4359,7 @@ close_cmd = ""
 if lan_open and (a_s5 or a_hp):
     p = (a_s5 or a_hp).rpartition(":")[2]
     close_cmd = ("bash %s/kctl.sh client lan --listen 127.0.0.1:%s --proto both"
-                 % ("/root/catmi/hy2_client", p))
+                 % (a_install, p))
 print(json.dumps({
     "ok": True, "code": "OK",
     "message": ("已开放到局域网: %s" % " ".join(urls)) if lan_open else "当前只监听本机（局域网设备连不上）",
@@ -5836,8 +5886,8 @@ relay_menu() {
 panel_kctl_bin() {
     local c
     local _sd; _sd="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
-    for c in "${PANEL_KCTL:-}" "${_sd:+$_sd/kctl.sh}" /opt/hy2-panel/kctl.sh \
-             "$INSTALL_DIR/kctl.sh" /root/catmi/hy2/kctl.sh /usr/local/bin/kctl.sh; do
+    for c in "${PANEL_KCTL:-}" "${_sd:+$_sd/kctl.sh}" "$INSTALL_DIR/kctl.sh" \
+             /root/catmi/hy2/kctl.sh /opt/hy2-panel/kctl.sh /usr/local/bin/kctl.sh; do
         [[ -n "$c" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
     done
     c="$(command -v kctl 2>/dev/null)" && [[ -n "$c" ]] && { printf '%s' "$c"; return 0; }
@@ -6159,45 +6209,81 @@ one_click_deploy() {
     else
         print_ok "内核已安装: $(/usr/local/bin/hysteria version 2>/dev/null | grep -i version | head -1)"
     fi
-    # 2) 默认节点
-    local name="default" port="443"
-    if [[ -f /etc/hysteria/config.yaml ]]; then
+    # 2) 默认节点。官方安装器留下的样本 config.yaml 不是真节点:
+    #    以前见文件就跳过创建 → 校验必失败、服务起不来, 还打印"部署完成"。
+    local cfg="${HY2_ETC}/config.yaml" created=false
+    if [[ -f "$cfg" ]] && ! hy2_placeholder_config "$cfg"; then
         print_info "默认节点已存在, 跳过创建"
     else
-        print_info "创建默认节点 (端口 443, 自签证书, obfs 随机, BBR)"
+        if [[ -f "$cfg" ]]; then
+            local bak="${cfg}.placeholder-bak-$(date +%Y%m%d%H%M%S)"
+            mv "$cfg" "$bak" || { print_error "样本配置备份失败: $cfg"; return 1; }
+            print_info "检测到官方安装器样本配置 (占位域名, 非真节点), 已备份到 $bak"
+        fi
+        # 端口: 443 空闲就用 443; 被占 (如同机已有其它服务) 自动挑空闲高位端口,
+        # 不硬撞。判定同时看 ss 监听与其它节点 yaml 的 listen。
+        local port=443 tries=0
+        while (( tries < 50 )); do
+            if ! ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" \
+               && ! grep -hs '^listen:' "${HY2_ETC}"/*.yaml 2>/dev/null | grep -qE "[:\"]${port}[\"-]|:${port}$"; then
+                break
+            fi
+            port=$((RANDOM % 10001 + 10000)); tries=$((tries+1))
+        done
+        print_info "创建默认节点 (端口 $port, 自签证书, salamander 随机密码, BBR, masquerade bing.com)"
         MASQ_DOMAIN="bing.com"
         MASQ_TYPE="proxy"
-        OBFS_PASSWORD="$(openssl rand -hex 16)"
+        OBFS_PASSWORD="$(openssl rand -base64 16)"
         OBFS_TYPE="salamander"
-        PORT="443"
-        CONGESTION="bbr"
-        SRV_BW_UP=""; SRV_BW_DOWN=""
+        PORT="$port"
+        HOP_RANGE=""; LISTEN_HOST=""
+        SRV_CONGESTION="bbr"; SRV_BBR_PROFILE="standard"
+        SRV_BW_UP=""; SRV_BW_DOWN=""; SRV_IGNORE_CBW=false; SRV_DISABLE_LOSSCOMP=false
         AUTH_PASSWORD="$(openssl rand -base64 16)"
         ECH_ENABLED=false; ECH_PEM=""
-        create_server_config /etc/hysteria/config.yaml || { print_error "配置生成失败"; return 1; }
-        print_ok "默认节点配置已生成"
+        SPEED_TEST=false; REALM_URI=""; REALM_STUN=""; DISABLE_UDP=false
+        UDP_IDLE_TIMEOUT=""; RESOLVER=""; SNIFF=false
+        MIMIC_ENABLED=false; MIMIC_INTERFACE="eth0"
+        QUIC_MAX_IDLE_TIMEOUT="30s"; QUIC_DISABLE_PMTU=false
+        ensure_node_dirs
+        gen_selfsigned_cert "$MASQ_DOMAIN" >/dev/null 2>&1 \
+            || { print_error "自签证书生成失败"; return 1; }
+        create_server_config "$cfg" || { print_error "配置生成失败"; return 1; }
+        created=true
+        print_ok "默认节点配置已生成 (端口 $port)"
     fi
-    # 3) 校验 + 启动
-    if validate_node_cfg /etc/hysteria/config.yaml; then
-        systemctl daemon-reload 2>/dev/null
-        systemctl enable hysteria-server.service 2>/dev/null
-        systemctl restart hysteria-server.service 2>/dev/null
-        sleep 1
-        if systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
-            print_ok "服务已启动"
-        else
-            print_error "服务启动失败, 请检查 journalctl -u hysteria-server"
-        fi
-    else
-        print_error "配置校验失败"
+    # 3) 校验 + 启动: 失败如实报失败并返回 1, 不再假报"部署完成"
+    if ! validate_node_cfg "$cfg"; then
+        print_error "配置校验失败, 部署未完成 (修正后可在 多节点管理 里启动)"
+        return 1
     fi
-    # 4) 输出连接信息
+    systemctl daemon-reload 2>/dev/null
+    systemctl enable hysteria-server.service >/dev/null 2>&1
+    if ! hy2_unit_ctl_checked hysteria-server.service restart; then
+        print_error "服务启动失败, 请检查 journalctl -u hysteria-server"
+        return 1
+    fi
+    sleep 1
+    if ! systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+        print_error "服务启动后未保持 active, 请检查 journalctl -u hysteria-server"
+        return 1
+    fi
+    print_ok "服务已启动"
+    # 4) 导出客户端配置/分享链接 + 输出连接信息
+    ensure_node_dirs
+    SERVER_PUBLIC_IP_CUSTOM=""
+    node_export_client default >/dev/null 2>&1 || true
     echo ""
-    print_info "部署完成。默认节点配置: /etc/hysteria/config.yaml (listen/masquerade 以该文件为准)"
-    print_info "客户端分享链接请在 节点管理 → 导出 中获取"
+    print_info "部署完成。默认节点配置: $cfg (listen/masquerade 以该文件为准)"
+    if [[ -f "${NODES_OUT_DIR}/default/share.txt" ]]; then
+        print_info "客户端配置: ${NODES_OUT_DIR}/default/client.yaml"
+        print_info "分享链接  : ${NODES_OUT_DIR}/default/share.txt (节点管理 → 6 也可查看)"
+    else
+        print_info "客户端分享链接请在 节点管理 → 导出 中获取"
+    fi
     systemctl status hysteria-server.service --no-pager 2>/dev/null | head -5
+    return 0
 }
-
 
 realms_menu() {
     while true; do
