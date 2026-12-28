@@ -3169,6 +3169,7 @@ else:
     token = ""
     rest = body
 hostpart, _, query = rest.partition("?")
+hostpart = hostpart.rstrip("/")  # hysteria2://auth@host:port/?query 形态
 if "/" in hostpart:
     host, realm_name = hostpart.split("/", 1)
 else:
@@ -3214,6 +3215,7 @@ uri = uri.split("#", 1)[0]          # 去掉 #fragment 标签
 body = uri.split("://", 1)[1]
 auth_part, rest = body.split("@", 1)
 hostpart, _, query = rest.partition("?")
+hostpart = hostpart.rstrip("/")  # hysteria2://auth@host:port/?query 形态
 # IPv6 literal minors [addr]:port
 if hostpart.startswith("["):
     _addr, _, _rest = hostpart[1:].partition("]")
@@ -3368,6 +3370,8 @@ PYEOF
                     n|no) print_info "已保留; 之后请在『节点管理→3.切换当前节点』自行切换" ;;
                     *)
                         cp "${CLIENT_NODE_DIR}/${name}.yaml" "${CLIENT_DIR}/current.yaml"
+                        client_ensure_unit
+                        systemctl enable hysteria-client.service >/dev/null 2>&1 || true
                         systemctl restart hysteria-client.service
                         if systemctl is-active --quiet hysteria-client.service; then
                             print_ok "✓ 当前节点已设为 $name, 客户端已重启"
@@ -3510,7 +3514,7 @@ client_start() {
     systemctl is-active hysteria-client.service
 }
 client_stop()     { systemctl stop hysteria-client.service; }
-client_restart()  { systemctl restart hysteria-client.service; }
+client_restart()  { client_ensure_unit; systemctl restart hysteria-client.service; }
 client_status()   { systemctl status hysteria-client.service --no-pager | head -12; }
 
 # 客户端节点列表 (nodes/*.yaml)

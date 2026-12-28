@@ -261,7 +261,7 @@ _kctl_cmd_version() {
   fi
   local b
   if b="$(_kctl_bin_path)"; then
-    [[ -n "$b" ]] && core="$("$b" version 2>/dev/null | head -n1)"
+    [[ -n "$b" ]] && core="$("$b" version 2>/dev/null | awk '/^Version:/{print $2; exit}')"
     [[ -z "$core" ]] && core="unknown"
   fi
   if _kctl_is_installed; then installed="true"; fi
