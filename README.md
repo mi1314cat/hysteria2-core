@@ -317,8 +317,9 @@ systemctl restart hysteria-server@<name>.service   # 多节点中的某个节点
 
 - 节点配置：`/etc/hysteria/config.yaml`（default）+ `/etc/hysteria/<name>.yaml`
 - 单元：`hysteria-server.service` / 安装包提供的 `hysteria-server@.service` 模板实例
-- 导出产物：`/root/catmi/hy2/nodes/<name>/{client.yaml,share.txt}`、带宽默认值 `bw.env`
-- 快捷方式：`/usr/local/bin/catmihy2`
+- 程序+数据：`/root/catmi/hy2/`（面板/kctl/导出产物 `nodes/<name>/{client.yaml,share.txt}`、带宽默认值 `bw.env`、客户端数据 `client/{current.yaml,nodes/}`），目录 0700、含密文件 0600
+- 旧路径兼容：`/opt/hy2-panel`、`/root/catmi/hy2_client` 安装时迁移并留软链指向新目录
+- 快捷方式：`/usr/local/bin/catmihy2` 软链 -> `/root/catmi/hy2/hy2-panel-b.sh`
 
 > 这些路径被 systemd 单元、快捷方式、卸载流程共同约定；不要为了"目录好看"把脚本或节点
 > 配置搬进 `src/`（`src/` 目前只是占位说明，见 `src/README.md`）。

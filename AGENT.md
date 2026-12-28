@@ -3,6 +3,7 @@
 单协议 Hysteria2 管理：服务端多实例、客户端、终端面板、kctl 机器接口。统一管理项目只调本仓接口，不碰内部实现。
 
 ## 接入
+- 统一布局：程序+数据默认 `/root/catmi/hy2`（客户端 `client/` 子目录），节点配置 `/etc/hysteria`、systemd 单元 `/etc/systemd/system` 不搬；旧 `/opt/hy2-panel` 与 `/root/catmi/hy2_client` 安装时迁移+软链兼容；命令 `/usr/local/bin/catmihy2` 为软链。自定义根 `HY2_INSTALL_ROOT` 时默认不碰真实旧路径，迁移需显式 `HY2_LEGACY_ROOT/HY2_LEGACY_CLIENT`。
 - 一键：`bash install.sh` 进去选 1 服务端 / 2 客户端 / 0 退出；非交互 `bash install.sh server|client [--skip-kernel]`，无 TTY 无角色退出 2。
 - 机器接口：`bash kctl.sh <命令> --json`，单行 JSON 信封 `{ok,code,message,data,meta:{schema:1}}`。
 - 退出码：0 成功 / 1 内部错 / 2 参数错 / 3 不支持 / 4 未找到 / 6 超时 / 7 依赖缺失。能力表 `capabilities` 不撒谎。

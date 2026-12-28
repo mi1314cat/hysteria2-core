@@ -141,8 +141,9 @@ second_mtime="$(stat -c %Y "$CATMIHY2_PATH" 2>/dev/null)"
 eq  "D2 已存在时内容不变" "$second_sum" "$first_sum"
 eq  "D3 已存在时 mtime 不变（幂等，不重写）" "$second_mtime" "$first_mtime"
 
-# 写不了（父目录不存在，root 也建不出来）→ 只 warn，函数必须返回 0
-export CATMIHY2_PATH="$TMP/no-such-dir/catmihy2"
+# 写不了（父路径被普通文件占住）→ 只 warn，函数必须返回 0
+printf 'x\n' > "$TMP/blocker"
+export CATMIHY2_PATH="$TMP/blocker/catmihy2"
 "$SRC" >/dev/null 2>&1   # 占位：不重跑面板，保持 state 干净
 create_shortcut >"$TMP/ro.out" 2>&1
 rc=$?

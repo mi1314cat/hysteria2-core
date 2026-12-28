@@ -6,15 +6,16 @@
 #   - 路径可被上层环境变量覆盖
 #   - HY2_BATCH=1 / HY2_NONINTERACTIVE=1 控制非交互
 # ==============================================================
-HY2_ROOT="${HY2_ROOT:-/root/catmi/hy2}"
-HY2_CLIENT_ROOT="${HY2_CLIENT_ROOT:-/root/catmi/hy2_client}"
+# HY2_ROOT 是面板/kctl 的伪根测试变量, 这里绝不能占用 (会让引擎把 /etc 收进伪根)
+HY2_HOME="${HY2_HOME:-/root/catmi/hy2}"
+HY2_CLIENT_ROOT="${HY2_CLIENT_ROOT:-$HY2_HOME/client}"
 HY2_CONFIG_DIR="${HY2_CONFIG_DIR:-/etc/hysteria}"
 HY2_BIN="${HY2_BIN:-/usr/local/bin/hysteria}"
 HY2_SERVICE="${HY2_SERVICE:-hysteria-server}"
-HY2_PANEL="${HY2_PANEL:-/opt/hy2-panel/hy2-panel-b.sh}"
+HY2_PANEL="${HY2_PANEL:-$HY2_HOME/hy2-panel-b.sh}"
 HY2_REPO_API="${HY2_REPO_API:-https://api.github.com/repos/mi1314cat/hysteria2-core}"
 
-export HY2_ROOT HY2_CLIENT_ROOT HY2_CONFIG_DIR HY2_BIN HY2_SERVICE HY2_PANEL HY2_REPO_API
+export HY2_HOME HY2_CLIENT_ROOT HY2_CONFIG_DIR HY2_BIN HY2_SERVICE HY2_PANEL HY2_REPO_API
 
 # ---- 颜色（真实 ESC 字节）----
 _hy2_esc() { printf '%b' "$1"; }
@@ -84,7 +85,7 @@ confirm() { # confirm <prompt> -> 0 yes / 1 no
 }
 
 # ---- 备份/恢复 ----
-hy2_backup_dir() { printf '%s/backup/%s\n' "$HY2_ROOT" "$(date +%Y%m%d-%H%M%S)"; }
+hy2_backup_dir() { printf '%s/backup/%s\n' "$HY2_HOME" "$(date +%Y%m%d-%H%M%S)"; }
 
 backup_path() { # backup_path <src> <backup_dir>
     local src="$1" bdir="$2"
@@ -98,7 +99,7 @@ hy2_engine_source() {
     # source 引擎（不自动 main）
     if [[ -z "${HY2_ENGINE_SOURCED:-}" ]]; then
         # shellcheck disable=SC1090
-        source "${HY2_PANEL:-/opt/hy2-panel/hy2-panel-b.sh}"
+        source "${HY2_PANEL:-$HY2_HOME/hy2-panel-b.sh}"
         HY2_ENGINE_SOURCED=1
         export HY2_ENGINE_SOURCED
     fi

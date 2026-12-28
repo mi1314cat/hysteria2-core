@@ -6154,8 +6154,9 @@ _kctl_cmd_relay_apply() {
 #     OK               写了 + 单元稳定 active + ss 里能看到新地址
 #     ROLLED_BACK      任一步失败 → 恢复写前备份 → 重启 → 复核 active 通过
 #     ROLLBACK_FAILED  回滚后仍不 active（data.manual_commands 可粘贴）
-_kctl_client_dir() {  # 与面板 CLIENT_DIR 同源（/root/catmi/hy2_client）
-  if [[ -n "${CLIENT_DIR:-}" ]]; then printf '%s' "$CLIENT_DIR"; else printf '/root/catmi/hy2_client'; fi
+_kctl_client_dir() {  # 与面板 CLIENT_DIR 同源（默认 /root/catmi/hy2/client, 旧 hy2_client 软链兼容）
+  if [[ -n "${CLIENT_DIR:-}" ]]; then printf '%s' "$CLIENT_DIR";
+  else printf '%s/client' "${INSTALL_DIR:-/root/catmi/hy2}"; fi
 }
 
 _kctl_cmd_client_lan() {
@@ -6606,7 +6607,7 @@ _kctl_require_installed() {
 
 # 找面板脚本（**唯一**路径规则）: kctl.sh 与面板不一定在同一个目录。
 #   client-b 实测的布局: PCC 把 kctl.sh 分发到 manifest 的 client install_dir
-#   (/root/catmi/hy2_client/)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
+#   (旧 /root/catmi/hy2_client/，现为软链)，而面板装在 /root/catmi/hy2/ —— 只认"自己旁边"会让
 #   **所有写命令**在客户端机器上直接 MISSING_DEPENDENCY（client.lan.open 就是这么假成功的）。
 #   顺序: 显式环境变量 > 自己旁边 > 服务端安装目录 > INSTALL_DIR > /opt 兜底。
 #   版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式），
@@ -6626,7 +6627,7 @@ _hy2_panel_candidates() {
                "${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh" \
                "/root/catmi/hy2/hy2-panel-b.sh" \
                "${_HY2_INSTALL_DIR:+$_HY2_INSTALL_DIR/hy2-panel-b.sh}" \
-               "/opt/hysteria2/hy2-panel-b.sh"; do
+               "/opt/hy2-panel/hy2-panel-b.sh" "/opt/hysteria2/hy2-panel-b.sh"; do
     [[ -n "$_cand" ]] || continue
     _dir="$(cd -- "$(dirname -- "$_cand")" 2>/dev/null && pwd -P)" || _dir=""
     [[ -n "$_dir" ]] || _dir="$(dirname -- "$_cand")"
