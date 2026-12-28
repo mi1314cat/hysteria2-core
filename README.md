@@ -15,7 +15,7 @@ Hysteria 2 服务端多节点面板 + 客户端面板 + 快速安装脚本。
 
 ```bash
 # 主菜单（交互，和以前一样）
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh)
 
 # 按角色直达（PCC / 快捷方式用：不再二次选择"服务端 / 客户端"）
 bash hy2-panel-b.sh server   # 直接进服务端菜单 server_menu

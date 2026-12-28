@@ -48,7 +48,7 @@
 
 ```bash
 # 1) 主菜单（交互，最常用）
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh)
 
 # 2) 按角色直达（PCC / 快捷方式用，不再问「服务端还是客户端」）
 bash hy2-panel-b.sh server     # → server_menu

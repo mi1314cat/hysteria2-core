@@ -1667,7 +1667,7 @@ create_shortcut() {
     if ! cat > "$tmp" << 'EOF'
 #!/bin/bash
 # 透传参数: catmihy2 server|client 直接进对应菜单 (无参数=主菜单)
-bash <(curl -fsSL https://github.com/mi1314cat/hysteria2-core/raw/refs/heads/main/hy2-panel-b.sh) "$@"
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh) "$@"
 EOF
     then
         rm -f "$tmp" 2>/dev/null
