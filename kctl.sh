@@ -399,6 +399,8 @@ cmds = {
                 "找不到连续窗口 → CONFLICT/exit 5 + 建议(提高 --min / 减小 --count / 换 --min --max); "
                 "count 不在 1-100 或 min/max/proto 非法 → INVALID_ARGUMENT/exit 2; "
                 "只 bind 探测、不常驻、不写文件、不碰防火墙 → 非 root 也能跑"},
+    "server.node.set-endpoint": {"supported": False, "since": 19,
+        "reason": "Hysteria2 是 UDP/QUIC，Argo/Cloudflare 隧道只转发 HTTP 系传输，节点不能挂隧道域名，请走直连"},
     "server.node.create": {
         "supported": True, "since": 2, "isolated": False, "isolation": iso,
         "options": ["--name", "--domain", "--cert", "--key", "--port",
@@ -7540,13 +7542,17 @@ _kctl_server() {
       local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$op" in
         create)         _kctl_cmd_node_create "$@" ;;
+        set-endpoint)
+          # Argo attach 契约命令：HY2 是 UDP/QUIC，物理上不能进
+          # Cloudflare 隧道。明确 UNSUPPORTED(3)，绝不假装改了端点。
+          _json_fail UNSUPPORTED "Hysteria2 是 UDP/QUIC，Argo/Cloudflare 隧道只转发 HTTP 系传输，节点不能挂隧道域名，请走直连" "null" 3 ;;
         export)         _kctl_cmd_node_export "$@" ;;
         delete|remove)  _kctl_cmd_node_delete "$@" ;;
         start)          _kctl_cmd_node_ctl start "$@" ;;
         stop)           _kctl_cmd_node_ctl stop "$@" ;;
         restart)        _kctl_cmd_node_ctl restart "$@" ;;
-        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart|export}" "null" 2 ;;
-        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart|export)" "null" 2 ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart|export|set-endpoint}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart|export|set-endpoint)" "null" 2 ;;
       esac ;;
     stats)  # 用量数据开关（hysteria2 的 trafficStats）: status 只读 / enable / disable
       local sop="${1:-status}"; [[ $# -gt 0 ]] && shift || true

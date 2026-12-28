@@ -41,7 +41,10 @@ def ensure():
 def main():
     ap = argparse.ArgumentParser(prog="kctl share")
     ap.add_argument("op", choices=["create", "list", "revoke", "ensure"])
-    ap.add_argument("--content-file"); ap.add_argument("--ttl", type=int, default=86400)
+    ap.add_argument("--content-file")
+    # --ttl 单位: 秒。Share-Service API 字段名是 ttl（秒，0=永久）；
+    # 曾误发 ttl_seconds，未知字段被服务端忽略 → ttl=0 变永久链接。
+    ap.add_argument("--ttl", type=int, default=86400)
     ap.add_argument("--max-uses", type=int, default=1); ap.add_argument("--token")
     ap.add_argument("--json", action="store_true"); ap.add_argument("--yes", action="store_true")
     a = ap.parse_args()
@@ -54,13 +57,19 @@ def main():
     if a.op == "create":
         if not a.content_file or not os.path.exists(a.content_file):
             print(json.dumps({"ok": False, "error": "content file required"})); return 2
+        if a.ttl < 0 or a.max_uses < 0:
+            print(json.dumps({"ok": False, "error": "--ttl/--max-uses must be >= 0"})); return 2
         content = open(a.content_file).read()
         st, r = req("POST", "/api/v1/shares",
-                    {"provider": PROVIDER, "content": content, "ttl_seconds": a.ttl, "max_uses": a.max_uses}, tk)
+                    {"provider": PROVIDER, "type": "node", "content": content,
+                     "ttl": a.ttl, "max_uses": a.max_uses}, tk)
         if st not in (200, 201):
             print(json.dumps({"ok": False, "status": st, "resp": r})); return 1
         base = (h.get("public_base") or BASE).rstrip("/")
-        print(json.dumps({"ok": True, "token": r.get("token"), "url": f"{base}/share/{r.get('token')}"}))
+        print(json.dumps({"ok": True, "token": r.get("token"),
+                          "url": f"{base}/share/{r.get('token')}",
+                          "ttl": a.ttl, "expires_at": r.get("expires_at"),
+                          "max_uses": a.max_uses}))
         return 0
     if a.op == "list":
         st, r = req("GET", f"/api/v1/shares?provider={PROVIDER}", token=tk)
