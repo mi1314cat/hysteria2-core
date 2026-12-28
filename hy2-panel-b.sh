@@ -10,6 +10,36 @@ PLAIN="\033[0m"
 # 检查是否为root用户
 [[ $EUID -ne 0 ]] && echo -e "${RED}错误：${PLAIN} 必须使用root用户运行此脚本！\n" && exit 1
 
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停端口时 curl 全走死代理,
+# 一键/内核下载第一步就挂。显式设置也要验活: TCP 连不上摘除回落直连。
+hy2_proxy_alive() { # $1=代理URL; 解析不出 host:port 返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+hy2_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! hy2_proxy_alive "$val"; then
+            echo -e "\033[33m[Warn]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
+            unset "$var"
+        fi
+    done
+}
+hy2_proxy_sanitize
+
+
 # 系统信息
 SYSTEM_NAME=$(grep -i pretty_name /etc/os-release | cut -d \" -f2)
 CORE_ARCH=$(arch)
@@ -4501,6 +4531,29 @@ uninstall_hysteria() {
     print_info "Hysteria 2 服务已卸载完成 (面板脚本与卸载备份保留在原处; /tmp/hysteria-uninstall-bak/ 可用于恢复)"
 }
 
+# 启动/重启前门禁: 配置校验不过绝不 restart, 否则坏配置把还在跑的
+# 旧进程也弄死。$1=单元 $2=start|restart
+hy2_unit_ctl_checked() {
+    local unit="$1" action="$2" name cfg
+    if [[ "$unit" == "hysteria-client.service" ]]; then
+        cfg="${CLIENT_DIR:-$INSTALL_DIR}/current.yaml"
+        [[ -f "$cfg" ]] || cfg="$INSTALL_DIR/config.yaml"
+        if [[ -f "$cfg" ]] && ! validate_client_cfg "$cfg" >/dev/null 2>&1; then
+            print_error "客户端配置校验未通过, 未${action} (旧进程保持不动): $cfg"
+            return 1
+        fi
+    else
+        name="default"
+        [[ "$unit" =~ ^hysteria-server@(.+)\.service$ ]] && name="${BASH_REMATCH[1]}"
+        cfg="$(node_file "$name")"
+        if [[ -f "$cfg" ]] && ! validate_node_cfg "$cfg" >/dev/null 2>&1; then
+            print_error "节点 $name 配置校验未通过, 未${action} (旧进程保持不动): $cfg"
+            return 1
+        fi
+    fi
+    systemctl "$action" "$unit"
+}
+
 # 更新 Hysteria 2
 update_hysteria() {
     print_info "开始更新 Hysteria 2 内核..."
@@ -4508,15 +4561,18 @@ update_hysteria() {
         print_error "内核下载/安装失败 (网络问题?) —— 现有服务未动, 稍后再试"
         return 1
     fi
-    print_info "内核已更新, 正在重启所有节点实例..."
+    print_info "内核已更新, 正在重启运行中的节点实例..."
+    # 只重启本来在跑的: 停着的实例不擅自拉起; 每个先过配置校验门禁。
     local un
     while IFS= read -r un; do
         [[ -n "$un" ]] || continue
-        systemctl restart "$un" 2>/dev/null
-        print_info "  已重启: $un"
-    done < <(systemctl list-units "hysteria-server@*" --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -a "^hysteria-")
-    systemctl restart hysteria-client.service 2>/dev/null
-    systemctl restart hysteria-server.service && print_info "  已重启: hysteria-server.service (default)"
+        systemctl is-active -q "$un" 2>/dev/null || continue
+        if hy2_unit_ctl_checked "$un" restart 2>/dev/null; then
+            print_info "  已重启: $un"
+        else
+            print_warning "  未重启 (校验未过或失败): $un"
+        fi
+    done < <(systemctl list-units "hysteria-server@*" "hysteria-server.service" "hysteria-client.service" --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -a "^hysteria-")
 }
 
 # 从服务端配置解析当前值 (供客户端管理/修改配置使用)
@@ -6519,9 +6575,9 @@ server_ctl_menu() {
             echo "  1) 启动  2) 停止  3) 重启"
             read -p "选择: " op2 || op2=""
             case "$op2" in
-                1) systemctl start hysteria-server.service && print_ok "✓ 默认节点已启动" ;;
+                1) hy2_unit_ctl_checked hysteria-server.service start && print_ok "✓ 默认节点已启动" ;;
                 2) systemctl stop hysteria-server.service && print_ok "✓ 默认节点已停止" ;;
-                3) systemctl restart hysteria-server.service && print_ok "✓ 默认节点已重启" ;;
+                3) hy2_unit_ctl_checked hysteria-server.service restart && print_ok "✓ 默认节点已重启" ;;
             esac ;;
         2)
             local sn; sn=$(node_pick) || { print_warning "无节点"; return; }
@@ -6530,17 +6586,19 @@ server_ctl_menu() {
             echo "  1) 启动  2) 停止  3) 重启"
             read -p "选择: " op3 || op3=""
             case "$op3" in
-                1) systemctl start "${un}" && print_ok "✓ ${sn} 已启动" ;;
+                1) hy2_unit_ctl_checked "${un}" start && print_ok "✓ ${sn} 已启动" ;;
                 2) systemctl stop "${un}" && print_ok "✓ ${sn} 已停止" ;;
-                3) systemctl restart "${un}" && print_ok "✓ ${sn} 已重启" ;;
+                3) hy2_unit_ctl_checked "${un}" restart && print_ok "✓ ${sn} 已重启" ;;
             esac ;;
         3)
             local un
             while IFS= read -r un; do
                 [[ "$un" =~ ^hysteria- ]] || continue
-                systemctl restart "$un" 2>/dev/null && print_info "  已重启: $un"
+                # 只重启运行中的, 停着的不拉起; 逐个过配置校验门禁
+                systemctl is-active -q "$un" 2>/dev/null || continue
+                hy2_unit_ctl_checked "$un" restart 2>/dev/null && print_info "  已重启: $un" || print_warning "  未重启 (校验未过或失败): $un"
             done < <(systemctl list-units "hysteria-server*" --type=service --no-legend 2>/dev/null | awk '{print $1}')
-            print_ok "✓ 全部节点已重启" ;;
+            print_ok "✓ 运行中节点已重启" ;;
     esac
 }
 

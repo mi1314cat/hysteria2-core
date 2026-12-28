@@ -1,13 +1,42 @@
 #!/bin/bash
 # install.sh - HY2-Panel installer (modular)
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh || curl --noproxy '*' -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh)  # 失效代理时直连兜底
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) server
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) client
 #
 # 一键 (curl 管道) 时本机没有整仓文件, 必须自己从 GitHub 拉整包;
 # 在已克隆的仓库里跑则直接用本地文件 (不联网拉面板)。
 set -euo pipefail
+
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停端口时 curl 全走死代理,
+# 一键/内核下载第一步就挂。显式设置也要验活: TCP 连不上摘除回落直连。
+hy2_proxy_alive() { # $1=代理URL; 解析不出 host:port 返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+hy2_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! hy2_proxy_alive "$val"; then
+            echo -e "\033[33m[Warn]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
+            unset "$var"
+        fi
+    done
+}
+hy2_proxy_sanitize
 HY2_INSTALL_ROOT="${HY2_INSTALL_ROOT:-/opt/hy2-panel}"
 HY2_SHIM="${HY2_SHIM:-/usr/local/bin/catmihy2}"
 HY2_REPO="${HY2_REPO:-mi1314cat/hysteria2-core}"
@@ -52,7 +81,8 @@ else
         "https://ghproxy.net/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz" \
         "https://gh-proxy.com/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz"; do
         print_info "downloading panel: $_url"
-        if curl -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar" \
+        if { curl -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar" \
+             || curl --noproxy '*' -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar"; } \
            && tar -tzf "$_tar" >/dev/null 2>&1; then
             _ok=1; break
         fi
@@ -71,11 +101,25 @@ fi
 
 print_info "install root: $HY2_INSTALL_ROOT"
 mkdir -p "$HY2_INSTALL_ROOT"
+# 先清程序目录再覆盖: tar 叠加会让已删除/改名的旧文件永久残留新旧混装。
+# 只清程序项; 节点数据在 /etc/hysteria, bw.env 等状态文件不在清单内。
+if [[ "$HY2_PANEL_ROOT" != "$HY2_INSTALL_ROOT" ]]; then
+    for _d in src presets docs tools tests; do
+        [[ -d "$HY2_INSTALL_ROOT/$_d" && ! -L "$HY2_INSTALL_ROOT/$_d" ]] \
+            && rm -rf "$HY2_INSTALL_ROOT/$_d"
+    done
+fi
 # 排除 .git: 本地源时别把仓库历史塞进安装目录
 ( cd "$HY2_PANEL_ROOT" && tar --exclude='./.git' -cf - . ) | ( cd "$HY2_INSTALL_ROOT" && tar -xf - )
 chmod +x "$HY2_INSTALL_ROOT/hy2-panel-b.sh" "$HY2_INSTALL_ROOT/kctl.sh" \
          "$HY2_INSTALL_ROOT/install.sh" "$HY2_INSTALL_ROOT/install-preset.sh" 2>/dev/null || true
 chmod +x "$HY2_INSTALL_ROOT/src/server/server.sh" "$HY2_INSTALL_ROOT/src/client/client.sh" 2>/dev/null || true
+# 落盘校验: 没真替换就明确报错, 不静默装半成品/旧文件
+if [[ "$HY2_PANEL_ROOT" != "$HY2_INSTALL_ROOT" ]]; then
+    cmp -s "$HY2_PANEL_ROOT/hy2-panel-b.sh" "$HY2_INSTALL_ROOT/hy2-panel-b.sh" \
+        && cmp -s "$HY2_PANEL_ROOT/kctl.sh" "$HY2_INSTALL_ROOT/kctl.sh" \
+        || { print_error "面板文件复制校验失败 (仍是旧版?), 中止"; exit 1; }
+fi
 
 mkdir -p "$(dirname "$HY2_SHIM")"
 cat > "$HY2_SHIM" <<SHIM
@@ -88,7 +132,7 @@ print_info "shortcut $HY2_SHIM created"
 if [[ "$SKIP_KERNEL" -eq 0 ]]; then
     if [[ ! -x /usr/local/bin/hysteria ]]; then
         print_info "installing Hysteria 2 kernel (official installer)"
-        bash <(curl -fsSL https://get.hy2.sh/) 2>&1 | tail -5 || print_warn "kernel install failed; install manually"
+        { bash <(curl -fsSL https://get.hy2.sh/) || bash <(curl --noproxy '*' -fsSL https://get.hy2.sh/); } 2>&1 | tail -5 || print_warn "kernel install failed; install manually"
     else
         print_info "kernel already present, skip"
     fi
