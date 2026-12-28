@@ -1,8 +1,17 @@
 #!/bin/bash
 # install.sh - HY2-Panel installer (modular)
+#
+#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) server
+#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) client
+#
+# 一键 (curl 管道) 时本机没有整仓文件, 必须自己从 GitHub 拉整包;
+# 在已克隆的仓库里跑则直接用本地文件 (不联网拉面板)。
 set -euo pipefail
 HY2_INSTALL_ROOT="${HY2_INSTALL_ROOT:-/opt/hy2-panel}"
-HY2_PANEL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HY2_SHIM="${HY2_SHIM:-/usr/local/bin/catmihy2}"
+HY2_REPO="${HY2_REPO:-mi1314cat/hysteria2-core}"
+HY2_BRANCH="${HY2_BRANCH:-main}"
 
 RED="\033[31m"; GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"; PLAIN="\033[0m"
 print_info() { echo -e "${GREEN}[Info]${PLAIN} $1"; }
@@ -10,6 +19,8 @@ print_warn() { echo -e "${YELLOW}[Warn]${PLAIN} $1"; }
 print_error() { echo -e "${RED}[Error]${PLAIN} $1"; }
 
 [[ $EUID -ne 0 ]] && { print_error "must be root"; exit 1; }
+command -v curl >/dev/null || { print_error "缺少 curl"; exit 1; }
+command -v tar >/dev/null || { print_error "缺少 tar"; exit 1; }
 
 SKIP_KERNEL=0
 ROLE=""
@@ -18,21 +29,61 @@ for a in "$@"; do
         server|client) ROLE="$a" ;;
         --skip-kernel) SKIP_KERNEL=1 ;;
         --help|-h) echo "usage: bash install.sh [server|client] [--skip-kernel]"; exit 0 ;;
+        *) print_error "未知参数: $a (usage: bash install.sh [server|client] [--skip-kernel])"; exit 2 ;;
     esac
 done
 
+# 面板源: 脚本旁边真有整仓文件才算本地源。
+# curl 一键时 BASH_SOURCE 是 /dev/fd/63, dirname 是 /dev/fd —— 以前直接
+# cp -a /dev/fd/. 必炸 (cannot stat '/dev/fd/./4'), 一键从来装不上。
+_src_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
+if [[ -n "$_src_dir" && -f "$_src_dir/hy2-panel-b.sh" && -f "$_src_dir/kctl.sh" \
+      && -f "$_src_dir/src/server/server.sh" && -f "$_src_dir/src/client/client.sh" ]]; then
+    HY2_PANEL_ROOT="$_src_dir"
+    print_info "panel source: local $HY2_PANEL_ROOT"
+else
+    _tmp="$(mktemp -d)"
+    trap 'rm -rf "$_tmp"' EXIT
+    _tar="$_tmp/panel.tar.gz"
+    _ok=0
+    # 整包源链: codeload 直连优先 (实时), 镜像兜底
+    for _url in \
+        "https://codeload.github.com/${HY2_REPO}/tar.gz/refs/heads/${HY2_BRANCH}" \
+        "https://ghproxy.net/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz" \
+        "https://gh-proxy.com/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz"; do
+        print_info "downloading panel: $_url"
+        if curl -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar" \
+           && tar -tzf "$_tar" >/dev/null 2>&1; then
+            _ok=1; break
+        fi
+        print_warn "download failed, trying next source"
+    done
+    [[ "$_ok" -eq 1 ]] || { print_error "面板整包下载失败 (GitHub 与镜像都不通)"; exit 1; }
+    mkdir -p "$_tmp/x"
+    tar -xzf "$_tar" -C "$_tmp/x" --strip-components=1
+    HY2_PANEL_ROOT="$_tmp/x"
+    # 落盘前验关键文件齐全, 缺了宁可报错也不要装一个半成品面板
+    for _f in hy2-panel-b.sh kctl.sh src/server/server.sh src/client/client.sh; do
+        [[ -f "$HY2_PANEL_ROOT/$_f" ]] || { print_error "下载的整包缺文件: $_f"; exit 1; }
+    done
+    print_info "panel source: github ${HY2_REPO}@${HY2_BRANCH}"
+fi
+
 print_info "install root: $HY2_INSTALL_ROOT"
 mkdir -p "$HY2_INSTALL_ROOT"
-cp -a "$HY2_PANEL_ROOT"/. "$HY2_INSTALL_ROOT"/
-chmod +x "$HY2_INSTALL_ROOT/hy2-panel-b.sh" 2>/dev/null || true
+# 排除 .git: 本地源时别把仓库历史塞进安装目录
+( cd "$HY2_PANEL_ROOT" && tar --exclude='./.git' -cf - . ) | ( cd "$HY2_INSTALL_ROOT" && tar -xf - )
+chmod +x "$HY2_INSTALL_ROOT/hy2-panel-b.sh" "$HY2_INSTALL_ROOT/kctl.sh" \
+         "$HY2_INSTALL_ROOT/install.sh" "$HY2_INSTALL_ROOT/install-preset.sh" 2>/dev/null || true
 chmod +x "$HY2_INSTALL_ROOT/src/server/server.sh" "$HY2_INSTALL_ROOT/src/client/client.sh" 2>/dev/null || true
 
-cat > /usr/local/bin/catmihy2 <<SHIM
+mkdir -p "$(dirname "$HY2_SHIM")"
+cat > "$HY2_SHIM" <<SHIM
 #!/bin/bash
 exec bash "$HY2_INSTALL_ROOT/hy2-panel-b.sh" "\$@"
 SHIM
-chmod +x /usr/local/bin/catmihy2
-print_info "shortcut /usr/local/bin/catmihy2 created"
+chmod +x "$HY2_SHIM"
+print_info "shortcut $HY2_SHIM created"
 
 if [[ "$SKIP_KERNEL" -eq 0 ]]; then
     if [[ ! -x /usr/local/bin/hysteria ]]; then
@@ -45,12 +96,17 @@ fi
 
 print_info "install done"
 if [[ -z "$ROLE" ]]; then
-    if [[ -r /dev/tty ]]; then
-        echo "请选择角色: 1) 服务端  2) 客户端  0) 退出" >/dev/tty
-        read -r _sel </dev/tty || _sel=0
+    # -r /dev/tty 不够: 无控制终端时文件可读但 open 报 ENXIO, set -e 直接带走
+    if { exec 3<>/dev/tty; } 2>/dev/null; then
+        echo "请选择角色: 1) 服务端  2) 客户端  0) 退出" >&3
+        read -r _sel <&3 || _sel=0
+        exec 3>&- 3<&-
         case "$_sel" in 1) ROLE=server;; 2) ROLE=client;; 0) exit 0;; *) echo "无效选择" >&2; exit 2;; esac
     else
-        echo "usage: bash install.sh [server|client] [--skip-kernel]" >&2; exit 2
+        # 非交互 (ssh 无 tty / 脚本调用): 安装已经成功, 别用 exit 2 冒充失败
+        echo "usage: bash install.sh [server|client] [--skip-kernel]"
+        echo "面板入口: $HY2_SHIM [server|client]"
+        exit 0
     fi
 fi
 case "$ROLE" in
