@@ -178,7 +178,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.1.6 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.2.0 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -197,6 +197,21 @@ print_ok() {
 
 print_warning() {
     echo -e "${YELLOW}[Warning]${PLAIN} $1"
+}
+
+print_title() {
+    echo -e "\n${CYAN:-}==== $1 ====${PLAIN}"
+}
+
+# safe_read "提示" "默认值" -> stdout 只输出最终值, 提示走 stderr (供 $() 捕获)
+# 历史 bug: 此函数被多处调用却从未定义, 高级设置/Realms/新增节点高级项全拿到空值,
+# 还把空 quic.maxIdleTimeout 写进配置重启杀节点。EOF 时回落默认值, 不写空。
+safe_read() {
+    local prompt="$1" def="${2:-}" v=""
+    printf '%s [%s]: ' "$prompt" "$def" >&2
+    read -r v || v=""
+    v=$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    printf '%s' "${v:-$def}"
 }
 
 # URL percent-encode (分享链接 auth/obfs-password 等 base64 含 + / =; 不编码会被第三方 parse_qsl 吃掉)
@@ -2698,7 +2713,7 @@ node_list() {
 
 node_pick() {
     scan_nodes
-    ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点"; return 1; }
+    ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点" >&2; return 1; }
     local n c num
     echo "节点列表" >&2
     echo "----------------------" >&2
@@ -2717,13 +2732,13 @@ node_pick() {
     done
     printf "选择节点 (1-%d): " "${#NODE_NAMES[@]}" >&2
     if ! read -r c; then
-        print_error "输入流被中断, 已安全退出"; exit 130
+        print_error "输入流被中断, 已安全退出" >&2; return 1
     fi
     if [[ "$c" =~ ^[0-9]+$ ]] && (( c>=1 && c<=${#NODE_NAMES[@]} )); then
         echo "${NODE_NAMES[$((c-1))]}"
         return 0
     fi
-    print_error "无效的选项"; return 1
+    print_error "无效的选项" >&2; return 1
 }
 
 
@@ -2805,9 +2820,9 @@ traffic_stats_menu() {
     echo "1) 状态  2) 启用  3) 禁用  0) 返回"
     read -p "选择: " op || return
     case "$op" in
-        1) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats status --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
-        2) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats enable --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
-        3) bash "${INSTALL_DIR:-/root/catmi/hy2}/kctl.sh" server stats disable --name "$n" --json 2>/dev/null | python3 -m json.tool 2>/dev/null || true ;;
+        1|2|3)
+            local _op=status; [[ "$op" == 2 ]] && _op=enable; [[ "$op" == 3 ]] && _op=disable
+            panel_kctl_run server stats "$_op" --name "$n" ;;
         0) return ;;
         *) print_error "无效选项" ;;
     esac
@@ -2900,7 +2915,7 @@ node_menu() {
             6) node_show_client ;;
             7) server_edit_config ;;
             3)
-                local n=$(node_pick) || { print_warning "无节点"; continue; }
+                local n; n=$(node_pick) || { print_warning "无节点"; continue; }
                 local uf=$(node_file "$n")
                 local un="hysteria-server@${n}.service"
                 [[ "$n" == "default" ]] && un="hysteria-server.service"
@@ -2931,7 +2946,7 @@ node_menu() {
                     5) validate_node_cfg "$uf" && print_ok "配置验证通过" ;;
                 esac ;;
             4)
-                local n=$(node_pick) || continue
+                local n; n=$(node_pick) || continue
                 [[ "$n" == "default" ]] && { print_error "默认节点请用主菜单 2 (卸载)"; continue; }
                 printf "确认删除节点 %s? 输入大写 DEL 确认: " "$n"
                 read -r dc || dc=""
@@ -2979,6 +2994,11 @@ validate_node_cfg() {
         if ! python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" 2>/dev/null; then
             echo "YAML 语法错误"; errs=$((errs+1))
         fi
+    fi
+
+    # quic.maxIdleTimeout 空/非法 duration 内核会 FATAL (高级设置曾写空杀节点)
+    if grep -qE "^[[:space:]]*maxIdleTimeout:[[:space:]]*(''|\"\")?[[:space:]]*$" "$f"; then
+        echo "quic.maxIdleTimeout 为空 (内核 invalid duration)"; errs=$((errs+1))
     fi
 
     # listen
@@ -3090,11 +3110,16 @@ CLIENT_DIR="/root/catmi/hy2_client"
 
 # 本机局域网 IP (默认监听用; 取默认路由出口地址, 失败回落 0.0.0.0)
 detect_lan_ip() {
+    # 只认 RFC1918 私网地址: 公网 VPS 上默认路由 src 是公网 IP, 拿它当默认
+    # socks/http 监听 = 无认证开放代理暴露公网。无私网地址回落回环,
+    # 用户要局域网分发可在代理设置里显式改 (默认值可改, 不写死)。
     local ip
     ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {print $7; exit}')
-    [[ -z "$ip" ]] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [[ -z "$ip" ]] && ip="0.0.0.0"
-    echo "$ip"
+    case "$ip" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) echo "$ip"; return ;;
+    esac
+    ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' | head -1)
+    echo "${ip:-127.0.0.1}"
 }
 CLIENT_LAN_IP=$(detect_lan_ip)
 
@@ -3462,7 +3487,7 @@ client_node_pick() {
         CL+=("$(basename "$y" .yaml)")
     done
     shopt -u nullglob
-    ((${#CL[@]} == 0)) && { print_warning "暂无节点, 请先导入 (菜单 3)"; return 1; }
+    ((${#CL[@]} == 0)) && { print_warning "暂无节点, 请先导入 (菜单 3)" >&2; return 1; }
     local i=1
     echo "节点列表" >&2
     echo "----------------------" >&2
@@ -3475,13 +3500,13 @@ client_node_pick() {
     done
     printf "选择节点 (1-%d): " "${#CL[@]}" >&2
     if ! read -r c; then
-        print_error "输入流被中断, 已安全退出"; exit 130
+        print_error "输入流被中断, 已安全退出" >&2; return 1
     fi
     if [[ "$c" =~ ^[0-9]+$ ]] && (( c>=1 && c<=${#CL[@]} )); then
         echo "${CL[$((c-1))]}"
         return 0
     fi
-    print_error "无效的选项"; return 1
+    print_error "无效的选项" >&2; return 1
 }
 
 # systemd unit
@@ -4397,8 +4422,9 @@ client_kernel_version() {
 
 client_node_switch() {
     ensure_client_dirs
-    local n=$(client_node_pick) || return 1
-    cp "${CLIENT_NODE_DIR}/${n}.yaml" "${CLIENT_DIR}/current.yaml"
+    local n; n=$(client_node_pick) || return 1
+    [[ -f "${CLIENT_NODE_DIR}/${n}.yaml" ]] || { print_error "节点文件不存在: ${n}.yaml"; return 1; }
+    cp "${CLIENT_NODE_DIR}/${n}.yaml" "${CLIENT_DIR}/current.yaml" || { print_error "切换失败: 复制节点文件出错"; return 1; }
     print_ok "当前节点切换为: $n"
     client_write_lan_mihomo >/dev/null 2>&1 && print_info "已更新 LAN mihomo 文件: ${CLIENT_DIR}/out/mihomo-lan-hy2.yaml"
 }
@@ -5754,8 +5780,9 @@ relay_menu() {
 # =========================================================
 panel_kctl_bin() {
     local c
-    for c in "${PANEL_KCTL:-}" "$INSTALL_DIR/kctl.sh" \
-             /root/catmi/hy2/kctl.sh /usr/local/bin/kctl.sh; do
+    local _sd; _sd="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+    for c in "${PANEL_KCTL:-}" "${_sd:+$_sd/kctl.sh}" /opt/hy2-panel/kctl.sh \
+             "$INSTALL_DIR/kctl.sh" /root/catmi/hy2/kctl.sh /usr/local/bin/kctl.sh; do
         [[ -n "$c" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
     done
     c="$(command -v kctl 2>/dev/null)" && [[ -n "$c" ]] && { printf '%s' "$c"; return 0; }
@@ -6096,7 +6123,7 @@ one_click_deploy() {
         print_ok "默认节点配置已生成"
     fi
     # 3) 校验 + 启动
-    if validate_node_cfg default; then
+    if validate_node_cfg /etc/hysteria/config.yaml; then
         systemctl daemon-reload 2>/dev/null
         systemctl enable hysteria-server.service 2>/dev/null
         systemctl restart hysteria-server.service 2>/dev/null
@@ -6111,7 +6138,7 @@ one_click_deploy() {
     fi
     # 4) 输出连接信息
     echo ""
-    print_info "部署完成。默认节点端口 443, 伪装域名 bing.com"
+    print_info "部署完成。默认节点配置: /etc/hysteria/config.yaml (listen/masquerade 以该文件为准)"
     print_info "客户端分享链接请在 节点管理 → 导出 中获取"
     systemctl status hysteria-server.service --no-pager 2>/dev/null | head -5
 }
@@ -6405,7 +6432,7 @@ except Exception:
             [[ -n "$auth" ]] && _a+=(--auth "$auth")
             [[ -n "$sni" ]] && _a+=(--sni "$sni")
             panel_kctl_run "${_a[@]}" ;;
-        *) print_error "无效的选项"; return 1 ;;
+        *) print_error "无效的选项" >&2; return 1 ;;
     esac
     print_info "  提示: relay-server.conf 改完**不会自动生效** —— 需 apply 一次"
     print_info "    菜单 6 启动中继客户端（或 kctl server relay apply）才重新生成 client-relay.yaml 并重启单元"
@@ -9275,7 +9302,7 @@ show_status_overview() {
         done
         if [[ -n "$sym" ]]; then
             echo -e "  ${GREEN}→ 出网入口 $csr = 本机服务端节点 '$sym'${PLAIN}"
-        elif ((${#NODE_NAMES[@]:-0} > 0)); then
+        elif (( ${#NODE_NAMES[@]} > 0 )); then
             echo -e "  ${GREEN}→ 出网入口 $csr (来自第三方服务器, 不在本机节点表里)${PLAIN}"
         else
             echo -e "  ${GREEN}→ 出网入口 $csr (这是一台纯客户端机器)${PLAIN}"
@@ -10857,7 +10884,7 @@ if mim in ("true","false"):
     else:
         d.pop("mimic", None)
 q = d.get("quic") or {}
-q["maxIdleTimeout"] = qidle
+q["maxIdleTimeout"] = qidle or "30s"
 q["disablePathMTUDiscovery"] = (qp == "true")
 d["quic"] = q
 yaml.safe_dump(d, open(f, "w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
@@ -10868,7 +10895,10 @@ PYEOF
             print_ok "高级设置已写入并校验通过"
             local un="hysteria-server@${n}.service"
             [[ "$n" == "default" ]] && un="hysteria-server.service"
-            systemctl restart "$un" 2>/dev/null && print_ok "已重启 $n" || print_warning "重启失败, 请手动重启"
+            systemctl restart "$un" 2>/dev/null
+            sleep 1
+            if systemctl is-active --quiet "$un"; then print_ok "已重启 $n 并确认 active"
+            else print_error "重启后节点未 active, 请查 journalctl -u $un"; return 1; fi
         else
             print_error "配置校验失败"
         fi
