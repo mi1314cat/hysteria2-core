@@ -111,16 +111,18 @@ bash $K server node remove --name rnhy2-1            # 收尾，备份在 /tmp/h
 
 ## 6. 已知坑（踩过的，不是理论）
 
-### 6.1 多节点机器上「default 单元没跑」是正常态
+### 6.1 官方样本占位 default 不是真节点（2.2.2 已根治登记/状态污染）
 
-- 面板建节点是 `<name>.yaml` + `hysteria-server@<name>.service`，**从不改** `/etc/hysteria/config.yaml`；
-  很多机器上的 `config.yaml` 只是发行包留下的样例（`acme.domains: your.domain.net`），
-  按它启动必 FATAL。
-- 所以 `systemctl status hysteria-server.service` 是 `inactive/failed`、`server nodes` 里
-  `default` 那盏灯黄/红，都**不代表整机坏了**。判健康用
-  `bash kctl.sh server doctor --name <真实节点>`，或看 `data.nodes[]` 里对应 `--name` 的那条。
-- 反过来的坑：`server doctor` 不给 `--name` 时默认选 `default`（其次第一个在跑的节点），
-  在多节点机器上很容易「体检了一个根本不打算用的节点」。
+- 面板建命名节点是 `<name>.yaml` + `hysteria-server@<name>.service`；官方安装器
+  另会留样本 `/etc/hysteria/config.yaml`（`your.domain.net`/`your@email.com`，
+  listen 被注释→默认 UDP 443），按它启动必 FATAL/撞 443。
+- 2.2.2 起：样本占位不登记为 default 节点——`status`/`server nodes`/`doctor`/
+  面板状态只反映真节点，样本单列 `placeholder_default{counted:false}`；
+  `config validate --name default` 对样本报 NOT_FOUND，不报假失败项；
+  节点启停拒绝启样本。安装/更新/机器 install 时自动隔离：样本移为
+  `config.yaml.placeholder-bak-<时间>`（不删）+ 裸单元 stop/disable/reset-failed
+  （单元文件保留，`@` 真节点不动），开机不再误启。
+- 真 default 节点（非占位 config.yaml）不受影响，仍用裸单元。
 
 ### 6.2 没配 `trafficStats` 就读不到流量 —— 这是内核侧的硬前提
 

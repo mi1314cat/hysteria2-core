@@ -36,6 +36,16 @@ print_with_delay "**************Hysteria 2.catmi*************" 0.03
 print_with_delay "正在安装 Hysteria 2..." 0.03
 bash <(curl -fsSL https://get.hy2.sh/)
 
+# 官方安装器样本占位 config.yaml 不是真节点: 真配置写好前先禁用裸单元,
+# 免得中途退出/重启时误启样本撞默认 UDP 443 必 failed(真配置在下面覆盖)。
+if [[ -f /etc/hysteria/config.yaml ]] \
+   && grep -vE '^[[:space:]]*#' /etc/hysteria/config.yaml 2>/dev/null \
+        | grep -qE 'your\.domain\.net|your@email\.com'; then
+    systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+    systemctl disable hysteria-server.service >/dev/null 2>&1 || true
+    systemctl reset-failed hysteria-server.service >/dev/null 2>&1 || true
+fi
+
 # 生成自签证书
 print_with_delay "生成自签名证书..." 0.03
 openssl req -x509 -nodes -newkey ec:<(openssl ecparam -name prime256v1) \

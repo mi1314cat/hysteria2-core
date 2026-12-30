@@ -45,6 +45,13 @@ hy2_proxy_sanitize
 HY2_INSTALL_ROOT="${HY2_INSTALL_ROOT:-/root/catmi/hy2}"
 HY2_SHIM="${HY2_SHIM:-/usr/local/bin/catmihy2}"
 HY2_UNIT_DIR="${HY2_UNIT_DIR:-/etc/systemd/system}"
+# 节点配置目录: 生产 /etc/hysteria。自定义安装根(隔离测试)且未显式给
+# HY2_ETC 时, 占位隔离不碰真 /etc/hysteria。
+if [[ -n "${HY2_ETC:-}" ]]; then
+    HY2_ETC_EXPLICIT=1
+else
+    HY2_ETC="/etc/hysteria"; HY2_ETC_EXPLICIT=0
+fi
 if [[ "$HY2_INSTALL_ROOT" == "/root/catmi/hy2" ]]; then
     HY2_LEGACY_ROOT="${HY2_LEGACY_ROOT:-/opt/hy2-panel}"
     HY2_LEGACY_CLIENT="${HY2_LEGACY_CLIENT:-/root/catmi/hy2_client}"
@@ -88,6 +95,38 @@ hy2_migrate_legacy() { # $1=旧目录 $2=新目录
     else
         print_warn "旧路径 $legacy 未能换成软链 (数据已迁移到 $dst)"
     fi
+}
+
+# 官方内核安装器样本占位隔离: get.hy2.sh 会留 config.yaml 样本
+# (your.domain.net/your@email.com, listen 注释→默认 UDP 443) + 裸单元
+# hysteria-server.service。样本不是真 default 节点: 移走备份(不删)+
+# 停用/禁用/清 failed 裸单元, 免得状态污染与开机误启撞 443。
+# 真 default 节点(非占位)不动; @ 实例不动。幂等, 重装/更新自愈残留。
+hy2_quarantine_placeholder_default() {
+    if [[ "$HY2_INSTALL_ROOT" != "/root/catmi/hy2" && "$HY2_ETC_EXPLICIT" -eq 0 ]]; then
+        return 0    # 隔离/自定义根: 不碰真 /etc/hysteria
+    fi
+    local cfg="$HY2_ETC/config.yaml"
+    if [[ -f "$cfg" ]] && grep -vE '^[[:space:]]*#' "$cfg" 2>/dev/null \
+            | grep -qE 'your\.domain\.net|your@email\.com'; then
+        local bak="${cfg}.placeholder-bak-$(date +%Y%m%d%H%M%S)"
+        if mv -- "$cfg" "$bak" 2>/dev/null; then
+            print_info "官方样本 config.yaml 已隔离备份到 $bak (不是真节点)"
+        else
+            print_warn "官方样本 config.yaml 隔离失败(移不走): $cfg"
+            return 0
+        fi
+    elif [[ -f "$cfg" ]]; then
+        return 0    # 真 default 节点: 什么都不动
+    fi
+    if { [[ "$HY2_ETC" == "/etc/hysteria" ]] || [[ "${HY2_FORCE_SYSTEMCTL:-}" == "1" ]]; } \
+       && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+        systemctl disable hysteria-server.service >/dev/null 2>&1 || true
+        systemctl reset-failed hysteria-server.service >/dev/null 2>&1 || true
+        print_info "裸单元 hysteria-server.service 已停用并禁用 (无真 default 节点)"
+    fi
+    return 0
 }
 
 [[ $EUID -ne 0 ]] && { print_error "must be root"; exit 1; }
@@ -221,6 +260,8 @@ if [[ "$SKIP_KERNEL" -eq 0 ]]; then
         print_info "kernel already present, skip"
     fi
 fi
+# 无论内核新装/已存在/跳过: 样本占位残留一律隔离自愈(真节点不动)
+hy2_quarantine_placeholder_default
 
 print_info "install done"
 if [[ -z "$ROLE" ]]; then

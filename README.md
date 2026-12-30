@@ -9,15 +9,19 @@ Hysteria 2 服务端多节点面板 + 客户端面板 + 快速安装脚本。
 ## 面板版本
 
 当前唯一迭代版本：`hy2-panel-b.sh`（多节点 / 分流 / 客户端面板 / 状态诊断 / 带宽默认值）。
-新装机使用 `install.sh` 或 `hy2-panel-b.sh`；存量机器上的 `catmihy2` 快捷方式会自动指向 `hy2-panel-b.sh`。
+新装机一键入口是 `install.sh`（一条命令进去再选服务端/客户端）；`hy2-panel-b.sh` 是装好后的面板本体（存量机器上的 `catmihy2` 快捷方式指向它），不是新装机一键入口。
 
 ## 入口
 
 ```bash
-# 主菜单（交互，和以前一样）
-bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh)
+# 一键安装（新装机唯一入口：装面板+kctl+内核，然后选 1 服务端 / 2 客户端 / 0 退出）
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh)
 
-# 按角色直达（PCC / 快捷方式用：不再二次选择"服务端 / 客户端"）
+# 非交互直达角色（跳过选择；--skip-kernel 只铺面板不装内核）
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) server
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/hysteria2-core/main/install.sh) client
+
+# 已装机器 / 已克隆仓库：直接跑面板本体（不是新装机入口）
 bash hy2-panel-b.sh server   # 直接进服务端菜单 server_menu
 bash hy2-panel-b.sh client   # 直接进客户端面板 client_dashboard
 bash hy2-panel-b.sh          # 无参数 / 未知参数 → 主菜单（旧行为不变）
@@ -52,9 +56,10 @@ bash /root/catmi/hy2/install-preset.sh -f my.conf --profile mine --json  # 自�
 
 ## 非交互安装 / 卸载（kctl 机器入口）
 
-本仓库**没有、也不伪造 `install.sh`**：内核二进制由外部官方安装器
-`https://get.hy2.sh/`（`--kernel-installer FILE|URL` 可换成本地/镜像）安装，面板由下面的
-入口落盘；两者都保留原生的交互面板管理。
+一键入口是仓库根的 `install.sh`（见上「入口」）：它落盘面板/kctl 并调用外部官方安装器
+`https://get.hy2.sh/` 装内核二进制。下面的 `kctl.sh server install` 是给 PCC/CI 的机器
+入口（`--kernel-installer FILE|URL` 可换成本地/镜像），与一键入口装的是同一套东西；
+两者都保留原生的交互面板管理。
 
 ```bash
 # 安装面板/kctl/presets；默认再运行上游内核安装器（--skip-kernel 只铺面板）

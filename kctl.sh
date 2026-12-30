@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
-# DEPRECATED: kctl.sh 为 PCC 集成而加的 JSON 适配层, 现已废弃。
-# 统一接口为面板原生 CLI: bash hy2-panel-b.sh <subcommand> (deploy/status/check/...)
-# 环境变量 HY2_BATCH=1 / HY2_NONINTERACTIVE=1 驱动非交互。
-# 本文件保留兼容, 将在后续版本移除。
+# 正式契约: kctl.sh 是 PCC 调 HY2 的唯一机器接口（2026-12-30 定版保留），
+# PCC 只调本契约、不碰内部实现。面板原生 CLI (hy2-panel-b.sh) 是终端入口，
+# 两者同源实现；kctl 不废弃、不移除，能力以 capabilities 为准。
 # ============================================================================
 # kctl.sh —— hysteria2-core 的统一 CLI 薄适配层（PCC Core CLI v1.0）
 #
@@ -237,6 +236,16 @@ _kctl_version_file() {
   return 1
 }
 
+# 官方安装器样本占位 config.yaml (your.domain.net/your@email.com 未注释出现):
+# 不是真 default 节点。status/nodes/doctor/validate 一律不登记、不计入状态,
+# 与面板 hy2_placeholder_config 同口径(判定逻辑只此一份语义, 两处实现)。
+_kctl_placeholder_config() {  # $1=文件 → 0 样本占位 / 1 不是
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -vE '^[[:space:]]*#' "$f" 2>/dev/null \
+      | grep -qE 'your\.domain\.net|your@email\.com'
+}
+
 _kctl_is_installed() {
   local b; b="$(_kctl_bin_path)"
   [[ -n "$b" ]] && return 0
@@ -294,7 +303,10 @@ _kctl_cmd_capabilities() {
   [[ -d "$_etc_dir" ]] && _etc_exists="true"
   local _f
   for _f in "$_etc_dir"/*.yaml; do
-    [[ -f "$_f" ]] && _nodes_yaml=$((_nodes_yaml + 1))
+    # 样本占位 config.yaml 不算节点 yaml(真节点计数)
+    [[ -f "$_f" ]] || continue
+    [[ "$(basename -- "$_f")" == "config.yaml" ]] && _kctl_placeholder_config "$_f" && continue
+    _nodes_yaml=$((_nodes_yaml + 1))
   done
   if [[ -n "$_bin_path" && ( "$_nodes_yaml" -gt 0 || "$_etc_exists" == "true" ) ]]; then
     _server_installed="true"
@@ -836,6 +848,33 @@ cmds = {
         "note": "复用面板 shunt_clear_core：删 acl + outbounds 两段（其余配置保留，默认回到 direct）；"
                 "必须带 --yes-i-mean-it，否则 exit 2；先备份到 /tmp/hy2-shunt-bak",
     },
+    "share.create": {
+        "supported": True, "since": 20, "isolated": False, "isolation": iso,
+        "options": ["--content-file", "--all", "--name", "--format", "--ttl", "--max-uses"],
+        "root_required": True, "restarts_service": False, "idempotent": False,
+        "defaults": {"ttl": "86400 秒", "max_uses": "1", "format": "uri"},
+        "note": "联合公共 Share-Service(provider=hysteria2)，链接优先 public_base 域名。"
+                "内容来源三选一: --content-file F(不透明文件) | --all(全部当前 active 节点，现导出) | "
+                "--name N 可重复。--format uri(默认，一行一个 hysteria2://)|mihomo|sing-box|hysteria(仅单节点)。"
+                "已发分享内容不可变: 节点增删/改端点不会刷新旧分享，要含新节点必须重新 create 并吊销旧的。"
+                "ttl 单位秒(0=永久)，max_uses 默认 1 会被一次拉取耗尽，长期分享须显式传参。"
+                "回执 data{token,url,ttl,expires_at,max_uses,nodes,format,content_bytes}，顶层保留 url/token 兼容旧调用方。",
+    },
+    "share.list": {
+        "supported": True, "since": 20, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": True,
+        "note": "列 provider=hysteria2 的分享（data 与顶层 shares 同内容，兼容旧调用方）。",
+    },
+    "share.revoke": {
+        "supported": True, "since": 20, "isolated": False, "isolation": iso,
+        "options": ["--token"], "root_required": True, "idempotent": True,
+        "note": "吊销分享；token 不存在时 ok=true 但 data.revoked=false/already_gone=true（如实报，不假成功）。缺 --token exit 2。",
+    },
+    "share.ensure": {
+        "supported": True, "since": 20, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True,
+        "note": "检测公共 Share-Service 健康，缺失时自动安装（HY2_SHARE_AUTO_INSTALL=0 可关，关且缺失 exit 7）。",
+    },
     "service.start": ro, "service.stop": ro, "service.restart": ro,
     # ---- 客户端: 局域网监听（写能力只有这一条; 唯一实现在面板 client_lan_apply_core）----
     "client.lan": {
@@ -960,6 +999,8 @@ gate("server.shunt.rule.add", [SRV, marker_cond("__shunt_rule_add")])
 gate("server.shunt.rule.delete", [SRV, marker_cond("__shunt_rule_del")])
 gate("server.shunt.apply", [SRV, SYS, marker_cond("__shunt_apply")])
 gate("server.shunt.clear", [SRV, marker_cond("__shunt_clear")])
+for _k in ("share.create", "share.list", "share.revoke", "share.ensure"):
+    gate(_k, [SRV])
 gate("server.install", [marker_cond("__install")])
 gate("server.uninstall", [marker_cond("__uninstall")])
 for _k in ("client.lan", "client.lan.set"):
@@ -999,7 +1040,7 @@ PY
 # ------------------------------------------------------------------ status (service + nodes)
 _kctl_cmd_status() {
   _kctl_emit "$(python3 - "$(_kctl_etc_dir)" <<'PY'
-import json, subprocess, glob, os, shutil, sys
+import json, subprocess, glob, os, re, shutil, sys
 
 etc_dir = sys.argv[1]
 
@@ -1010,16 +1051,77 @@ def run(cmd):
     except Exception as e:
         return "", 1, str(e)
 
-# service
-active, rc, err = run(["systemctl", "is-active", "hysteria-server.service"])
-if rc != 0:
-    if "Failed to connect" in err or "not been booted" in err:
-        active = "unknown"
-    else:
-        active = active or "inactive"
-enabled, rc2, _ = run(["systemctl", "is-enabled", "hysteria-server.service"])
-if rc2 != 0:
-    enabled = enabled or "unknown"
+def is_placeholder(text):
+    # 官方样本占位: 未注释的 your.domain.net / your@email.com(与面板同口径)
+    for raw in text.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        if "your.domain.net" in raw or "your@email.com" in raw:
+            return True
+    return False
+
+def unit_state(unit):
+    active, rc, err = run(["systemctl", "is-active", unit])
+    if rc != 0:
+        if "Failed to connect" in err or "not been booted" in err:
+            active = "unknown"
+        else:
+            active = active or "inactive"
+    enabled, rc2, _ = run(["systemctl", "is-enabled", unit])
+    if rc2 != 0:
+        enabled = enabled or "unknown"
+    return active, enabled
+
+# nodes: 只登记真节点; 样本占位 config.yaml 单列 placeholder_default, 不计入
+nodes = []
+placeholder = None
+for path in sorted(glob.glob(os.path.join(etc_dir, "*.yaml"))):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        continue
+    base = os.path.splitext(os.path.basename(path))[0]
+    name = "default" if base == "config" else base
+    if name == "default" and is_placeholder(text):
+        b_active, b_enabled = unit_state("hysteria-server.service")
+        placeholder = {"present": True, "file": path,
+                       "unit": "hysteria-server.service",
+                       "active": b_active, "enabled": b_enabled,
+                       "counted": False,
+                       "note": "官方样本占位配置, 不是真节点; 不计入节点/服务状态, 安装/更新时自动隔离并禁用裸单元"}
+        continue
+    listen = ""
+    sni = ""
+    cert = ""
+    for raw in text.splitlines():
+        t = raw.strip()
+        if not t or t.startswith("#"):
+            continue
+        if t.startswith("listen:") and not listen:
+            listen = t.split(":", 1)[1].strip().strip('"').strip("'")
+        if t.startswith("sni:") and not sni:
+            sni = t.split(":", 1)[1].strip().strip('"').strip("'")
+        if t.startswith("cert:") and not cert:
+            cert = t.split(":", 1)[1].strip().strip('"').strip("'")
+    if not sni and cert and os.path.exists(cert):
+        # 与 server nodes/export 同口径: sni 取证书 SAN（yaml 里通常没有 sni 字段）
+        try:
+            _out = subprocess.run(["openssl", "x509", "-in", cert, "-noout",
+                                   "-ext", "subjectAltName"],
+                                  capture_output=True, text=True, timeout=5).stdout
+            for _part in _out.replace("\n", ",").split(","):
+                _part = _part.strip()
+                if _part.startswith("DNS:"):
+                    sni = _part[4:].strip().lower()
+                    break
+        except Exception:
+            pass
+    unit = "hysteria-server.service" if name == "default" else "hysteria-server@%s.service" % name
+    st, en = unit_state(unit)
+    nodes.append({"name": name, "file": path, "listen": listen, "sni": sni,
+                  "unit": unit, "state": st, "enabled": en})
+nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))
 
 out, rc3, _ = run(["systemctl", "list-units", "--all", "--plain", "hysteria-server@*"])
 instances = []
@@ -1030,28 +1132,25 @@ if rc3 == 0:
             instances.append(parts[0])
 instances = sorted(set(instances))
 
-# nodes
-nodes = []
-for path in sorted(glob.glob(os.path.join(etc_dir, "*.yaml"))):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except Exception:
-        continue
-    listen = ""
-    sni = ""
-    for raw in text.splitlines():
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            continue
-        if s.startswith("listen:"):
-            listen = s.split(":", 1)[1].strip().strip('"').strip("'")
-        if s.startswith("sni:") and not sni:
-            sni = s.split(":", 1)[1].strip().strip('"').strip("'")
-    nodes.append({"name": os.path.splitext(os.path.basename(path))[0],
-                  "file": path, "listen": listen, "sni": sni})
+# service 聚合只看真节点: 任一 active → active; 全 failed → failed; 否则 inactive/unknown
+# (模板裸单元 failed/enabled 只进 placeholder_default, 不污染这里)
+if any(n["state"] == "active" for n in nodes):
+    active = "active"
+elif nodes and all(n["state"] == "failed" for n in nodes):
+    active = "failed"
+elif nodes and all(n["state"] == "unknown" for n in nodes):
+    active = "unknown"
+else:
+    active = "inactive"
+if any(n["enabled"] == "enabled" for n in nodes):
+    enabled = "enabled"
+elif nodes and all(n["enabled"] == "unknown" for n in nodes):
+    enabled = "unknown"
+else:
+    enabled = "disabled"
+primary = next((n["unit"] for n in nodes if n["state"] == "active"),
+               nodes[0]["unit"] if nodes else "hysteria-server.service")
 
-# installed
 bin_found = False
 hy2_root = os.environ.get("HY2_ROOT", "")
 cands = []
@@ -1068,16 +1167,16 @@ if not bin_found:
             bin_found = True
     except Exception:
         pass
-config_found = bool(glob.glob(os.path.join(etc_dir, "*.yaml")))
-installed = bin_found or config_found
+installed = bin_found or bool(nodes)
 
 data = {
     "installed": installed,
     "service": {
-        "primary": "hysteria-server.service",
+        "primary": primary,
         "active": active,
         "enabled": enabled,
         "instances": instances,
+        "placeholder_default": placeholder,
     },
     "nodes": nodes,
 }
@@ -1089,7 +1188,7 @@ PY
 # ------------------------------------------------------------------ service
 _kctl_cmd_service_status() {
   _kctl_emit "$(python3 - "$(_kctl_etc_dir)" <<'PY'
-import json, subprocess, glob, os, shutil, sys
+import json, subprocess, glob, os, re, shutil, sys
 
 etc_dir = sys.argv[1]
 
@@ -1100,15 +1199,77 @@ def run(cmd):
     except Exception as e:
         return "", 1, str(e)
 
-active, rc, err = run(["systemctl", "is-active", "hysteria-server.service"])
-if rc != 0:
-    if "Failed to connect" in err or "not been booted" in err:
-        active = "unknown"
-    else:
-        active = active or "inactive"
-enabled, rc2, _ = run(["systemctl", "is-enabled", "hysteria-server.service"])
-if rc2 != 0:
-    enabled = enabled or "unknown"
+def is_placeholder(text):
+    # 官方样本占位: 未注释的 your.domain.net / your@email.com(与面板同口径)
+    for raw in text.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        if "your.domain.net" in raw or "your@email.com" in raw:
+            return True
+    return False
+
+def unit_state(unit):
+    active, rc, err = run(["systemctl", "is-active", unit])
+    if rc != 0:
+        if "Failed to connect" in err or "not been booted" in err:
+            active = "unknown"
+        else:
+            active = active or "inactive"
+    enabled, rc2, _ = run(["systemctl", "is-enabled", unit])
+    if rc2 != 0:
+        enabled = enabled or "unknown"
+    return active, enabled
+
+# nodes: 只登记真节点; 样本占位 config.yaml 单列 placeholder_default, 不计入
+nodes = []
+placeholder = None
+for path in sorted(glob.glob(os.path.join(etc_dir, "*.yaml"))):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        continue
+    base = os.path.splitext(os.path.basename(path))[0]
+    name = "default" if base == "config" else base
+    if name == "default" and is_placeholder(text):
+        b_active, b_enabled = unit_state("hysteria-server.service")
+        placeholder = {"present": True, "file": path,
+                       "unit": "hysteria-server.service",
+                       "active": b_active, "enabled": b_enabled,
+                       "counted": False,
+                       "note": "官方样本占位配置, 不是真节点; 不计入节点/服务状态, 安装/更新时自动隔离并禁用裸单元"}
+        continue
+    listen = ""
+    sni = ""
+    cert = ""
+    for raw in text.splitlines():
+        t = raw.strip()
+        if not t or t.startswith("#"):
+            continue
+        if t.startswith("listen:") and not listen:
+            listen = t.split(":", 1)[1].strip().strip('"').strip("'")
+        if t.startswith("sni:") and not sni:
+            sni = t.split(":", 1)[1].strip().strip('"').strip("'")
+        if t.startswith("cert:") and not cert:
+            cert = t.split(":", 1)[1].strip().strip('"').strip("'")
+    if not sni and cert and os.path.exists(cert):
+        # 与 server nodes/export 同口径: sni 取证书 SAN（yaml 里通常没有 sni 字段）
+        try:
+            _out = subprocess.run(["openssl", "x509", "-in", cert, "-noout",
+                                   "-ext", "subjectAltName"],
+                                  capture_output=True, text=True, timeout=5).stdout
+            for _part in _out.replace("\n", ",").split(","):
+                _part = _part.strip()
+                if _part.startswith("DNS:"):
+                    sni = _part[4:].strip().lower()
+                    break
+        except Exception:
+            pass
+    unit = "hysteria-server.service" if name == "default" else "hysteria-server@%s.service" % name
+    st, en = unit_state(unit)
+    nodes.append({"name": name, "file": path, "listen": listen, "sni": sni,
+                  "unit": unit, "state": st, "enabled": en})
+nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))
 
 out, rc3, _ = run(["systemctl", "list-units", "--all", "--plain", "hysteria-server@*"])
 instances = []
@@ -1118,6 +1279,25 @@ if rc3 == 0:
         if parts and parts[0].startswith("hysteria-server@") and parts[0].endswith(".service"):
             instances.append(parts[0])
 instances = sorted(set(instances))
+
+# service 聚合只看真节点: 任一 active → active; 全 failed → failed; 否则 inactive/unknown
+# (模板裸单元 failed/enabled 只进 placeholder_default, 不污染这里)
+if any(n["state"] == "active" for n in nodes):
+    active = "active"
+elif nodes and all(n["state"] == "failed" for n in nodes):
+    active = "failed"
+elif nodes and all(n["state"] == "unknown" for n in nodes):
+    active = "unknown"
+else:
+    active = "inactive"
+if any(n["enabled"] == "enabled" for n in nodes):
+    enabled = "enabled"
+elif nodes and all(n["enabled"] == "unknown" for n in nodes):
+    enabled = "unknown"
+else:
+    enabled = "disabled"
+primary = next((n["unit"] for n in nodes if n["state"] == "active"),
+               nodes[0]["unit"] if nodes else "hysteria-server.service")
 
 bin_found = False
 hy2_root = os.environ.get("HY2_ROOT", "")
@@ -1135,16 +1315,16 @@ if not bin_found:
             bin_found = True
     except Exception:
         pass
-config_found = bool(glob.glob(os.path.join(etc_dir, "*.yaml")))
-installed = bin_found or config_found
+installed = bin_found or bool(nodes)
 
 data = {
     "installed": installed,
     "service": {
-        "primary": "hysteria-server.service",
+        "primary": primary,
         "active": active,
         "enabled": enabled,
         "instances": instances,
+        "placeholder_default": placeholder,
     },
 }
 print(json.dumps(data, ensure_ascii=False))
@@ -1177,7 +1357,7 @@ _kctl_cert_facts_json() {
   install="$(_kctl_install_dir)"
   svc="${HY2_SERVICE_USER:-hysteria}"
   python3 - "$etc" "$install" "$svc" <<'PY'
-import datetime, glob, hashlib, json, os, pwd, subprocess, sys
+import datetime, glob, hashlib, json, os, pwd, re, subprocess, sys
 
 etc, install, svc = sys.argv[1:4]
 meta_dir = os.path.join(install, "certmeta")
@@ -1276,6 +1456,24 @@ def meta_lookup(path):
     return cands[0] if len(cands) == 1 else {}
 
 
+def cert_is_self_signed(path):
+    """issuer == subject 才算自签；读不到返回 None（不猜）。"""
+    try:
+        out = subprocess.run(["openssl", "x509", "-in", path, "-noout",
+                              "-subject", "-issuer", "-nameopt", "RFC2253"],
+                             capture_output=True, text=True, timeout=5).stdout
+        vals = {}
+        for ln in out.splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                vals[k.strip()] = v.strip()
+        if vals.get("subject") and vals.get("issuer"):
+            return vals["subject"] == vals["issuer"]
+    except Exception:
+        pass
+    return None
+
+
 def guess_source(domain, kind):
     """续期型目录里按域名猜源证书 (老节点没有 certmeta 元数据时用)"""
     if not domain:
@@ -1304,6 +1502,11 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         text = open(path, encoding="utf-8", errors="replace").read()
     except Exception:
         text = ""
+    # 样本占位 default 不是真节点: 不登记证书事实(免得报证书缺失/failed)
+    if name == "default" and any(
+            ("your.domain.net" in ln or "your@email.com" in ln)
+            for ln in text.splitlines() if not ln.lstrip().startswith("#")):
+        continue
     for raw in text.splitlines():
         s = raw.strip()
         if not s or s.startswith("#"):
@@ -1336,7 +1539,16 @@ def file_facts(path, kind):
     elif meta.get("mode"):
         mode, source, guessed = meta["mode"], (meta.get("cert_source") if kind != "key" else meta.get("key_source")) or "", False
     elif os.path.basename(path).startswith("server-"):
-        mode, source, guessed = "selfsigned", "", False
+        # server-<node>.crt 只是落盘命名: 公共 CA 证书复制进来也长这样，
+        # 不能按文件名判自签（LE 证书曾被误报 selfsigned）。按 issuer 实判。
+        _crt = path if kind != "key" else re.sub(r"\.key$", ".crt", path)
+        _ss = cert_is_self_signed(_crt) if os.path.exists(_crt) else None
+        if _ss is False:
+            mode, source, guessed = "public-ca", "", False
+        elif _ss is True:
+            mode, source, guessed = "selfsigned", "", False
+        else:
+            mode, source, guessed = "unknown", "", False
     elif os.path.basename(path).startswith("cert-") or os.path.basename(path).startswith("key-"):
         mode = "copy"
         source = guess_source(dom, kind)
@@ -1560,6 +1772,7 @@ def cert_domain(crt):
 install_dir = (os.environ.get("HY2_INSTALL_DIR") or os.environ.get("INSTALL_DIR")
               or "/root/catmi/hy2")
 nodes = []
+placeholder_default = None
 for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
     base = os.path.basename(path)[:-5]
     name = "default" if base == "config" else base
@@ -1568,6 +1781,19 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
         text = open(path, encoding="utf-8", errors="replace").read()
     except Exception:
         text = ""
+    # 样本占位 default 不是真节点: 不进 nodes/count, 单列 placeholder_default
+    # (counted=false), doctor/status 只反映真节点, 不误报无端口/证书/failed。
+    if name == "default" and any(
+            ("your.domain.net" in ln or "your@email.com" in ln)
+            for ln in text.splitlines() if not ln.lstrip().startswith("#")):
+        placeholder_default = {
+            "present": True, "file": path, "unit": "hysteria-server.service",
+            "state": run(["systemctl", "is-active", "hysteria-server.service"]) or "unknown",
+            "enabled": run(["systemctl", "is-enabled", "hysteria-server.service"]) or "unknown",
+            "counted": False,
+            "note": "官方样本占位配置, 不是真节点; 安装/更新时自动隔离并禁用裸单元",
+        }
+        continue
     for raw in text.splitlines():
         s = raw.strip()
         if not s or s.startswith("#"):
@@ -1830,7 +2056,8 @@ for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
 nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))   # default 恒在首位（与面板一致）
 # auth_source: 每节点 auth{} 的唯一来源是面板 node_auth_summary()；不可用时降级为空的 auth{}，
 # 且这里明说"读不到"，不把缺数据装成"这个节点没有用户"。
-doc = {"count": len(nodes), "nodes": nodes, "auth_source": auth_source}
+doc = {"count": len(nodes), "nodes": nodes, "auth_source": auth_source,
+       "placeholder_default": placeholder_default}
 if auth_error:
     doc["auth_error"] = auth_error
 print(json.dumps(doc, ensure_ascii=False))
@@ -2130,6 +2357,40 @@ def covered(port, proto):
     return None
 
 
+# INPUT 链 policy=accept 且该端口没有显式 drop = 已放行（没有 ACCEPT 规则也通）。
+# 只认显式 ACCEPT 会把 policy-accept 的机器误报成"没放行/连不上"（实测 RN 即此型:
+# INPUT policy accept、仅 8799 被 drop，节点 UDP 端口外部真连通却报 first_port_open=false）。
+_input_policies = []
+for _m in re.finditer(r"hook\s+input\b[^;{]*;\s*policy\s+(accept|drop)", nft_ruleset):
+    _input_policies.append(_m.group(1))
+for _ln in iptables_S.splitlines():
+    _m = re.match(r"^-P\s+INPUT\s+(ACCEPT|DROP)\b", _ln.strip())
+    if _m:
+        _input_policies.append(_m.group(1).lower())
+_input_policy_accept = bool(_input_policies) and all(p == "accept" for p in _input_policies)
+_dropped = []
+for _ln in (nft_ruleset + "\n" + iptables_S).splitlines():
+    if not re.search(r"\b(drop|reject|DROP|REJECT)\b", _ln):
+        continue
+    _m = re.search(r"(?:--dport|dport)\s+(\d+)(?:[:\-](\d+))?", _ln)
+    if not _m:
+        continue
+    _proto = "tcp" if re.search(r"\btcp\b|-p tcp", _ln) else ("udp" if re.search(r"\budp\b|-p udp", _ln) else "any")
+    _dropped.append((int(_m.group(1)), int(_m.group(2) or _m.group(1)), _proto))
+
+
+def port_open(port, proto):
+    """返回 (open_bool, via): explicit|policy-accept|dropped|None"""
+    if covered(port, proto):
+        return True, "explicit"
+    for a, b, p in _dropped:
+        if a <= port <= b and p in (proto, "any"):
+            return False, "dropped"
+    if _input_policy_accept:
+        return True, "policy-accept"
+    return False, None
+
+
 # ---- pcc-auto 标记规则: `kctl server firewall allow` 自己加的, `deny` 只删这些 ----
 #   标记写死成 pcc-auto-<port> 两个后端都认: ufw 的规则注释 / iptables 的 -m comment /
 #   nft 独立表 inet pcc_auto 里的 rule comment。deny 只按这个标记删 → 不碰用户手加的规则。
@@ -2183,16 +2444,20 @@ for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
         text = open(os.path.join(etc, fn), encoding="utf-8", errors="replace").read()
     except Exception:
         pass
+    if name == "default" and any(
+            ("your.domain.net" in ln or "your@email.com" in ln)
+            for ln in text.splitlines() if not ln.lstrip().startswith("#")):
+        continue    # 样本占位不是真节点, 不算端口/放行判定
     m = re.search(r'^[ \t]*listen:[ \t]*["\']?[^:"\']*:(\d+)(?:-(\d+))?', text, re.M)
     if not m:
         continue
     start = int(m.group(1)); end = int(m.group(2) or m.group(1))
-    first = covered(start, "udp")
+    first, first_via = port_open(start, "udp")
     if end == start:
         full = first
         missing = []
     else:
-        missing = [p for p in range(start, end + 1) if not covered(p, "udp")][:10]
+        missing = [p for p in range(start, end + 1) if not port_open(p, "udp")[0]][:10]
         full = first if not missing else None
     # 非 root 时 ufw/nft 往往读不到：那时 covered() 的 None 是"读不到"，**不是"没放行"**。
     # 两者必须区分（否则会把"非 root"说成"端口没开"）→ 非 root 一律 None，让上层判 unknown。
@@ -2201,6 +2466,7 @@ for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
         "name": name, "listen": "%d-%d" % (start, end) if end != start else str(start),
         "port": start, "hop": end != start,
         "first_port_open": (bool(first) if _root else None),
+        "first_port_open_via": (first_via if _root else None),
         "hop_range_open": ((bool(full) if end != start else bool(first)) if _root else None),
         "missing_sample": missing,
         # 这个节点区间内由 pcc-auto 标记的规则（kctl 自己加的，可被 deny 回收）
@@ -2217,10 +2483,12 @@ if installed["nft"]:
     if _rs:
         _hard = [ln.strip() for ln in _rs.splitlines()
                  if re.search(r"dport\s+\d+", ln) and re.search(r"\b(drop|reject)\b", ln)]
-        nft_shadow = {"policy_drop_present": bool(re.search(r"policy\s+drop", _rs)),
+        _input_drop = bool(re.search(r"hook\s+input\b[^;{]*;\s*policy\s+drop", _rs))
+        nft_shadow = {"policy_drop_present": _input_drop,
+                      "input_policy_drop": _input_drop,
                       "dport_drop_rule_count": len(_hard),
                       "dport_drop_rules": _hard[:5]}
-        nft_blocked = bool(nft_shadow["policy_drop_present"] or nft_shadow["dport_drop_rule_count"])
+        nft_blocked = _input_drop
 
 notes = []
 if not os.geteuid() == 0:
@@ -2386,6 +2654,7 @@ else:
             for k in ("ufw", "nftables", "iptables"):
                 if active_map.get(k):
                     native_list.append("nftables" if k == "nftables" else k)
+        writable = True
         reason = "检测到可写的本机防火墙后端 (%s): allow/deny 可按内置逻辑写入" % (",".join(native_list) or backend)
     elif firewalld_active:
         writable = False
@@ -3591,7 +3860,12 @@ others = [x for x in names if x != target_name]
 if not nodes:
     scope_note = "本机没有节点配置（%s/*.yaml 为空）：只有磁盘与 kctl 版本两项能查" % etc
 elif want and target is None:
-    scope_note = "节点 %r 不存在：节点相关的检查项全部标为 unknown（不拿别的节点顶替）" % want
+    _ph = (nodes_doc.get("data") or {}).get("placeholder_default")
+    if want == "default" and isinstance(_ph, dict) and _ph.get("present"):
+        scope_note = ("default 是官方样本占位配置, 不是真节点（不计入体检）: "
+                      "节点相关的检查项全部标为 unknown（不拿别的节点顶替）")
+    else:
+        scope_note = "节点 %r 不存在：节点相关的检查项全部标为 unknown（不拿别的节点顶替）" % want
 elif scope_mode == "auto" and len(names) > 1:
     scope_note = ("本机有 %d 个节点，本次针对 %s（用 --name 指定其它节点）；其它节点：%s"
                   % (len(names), target_name, "、".join(others)))
@@ -4012,6 +4286,12 @@ def ck_cert_mode():
                      "自签证书（不在续期链路上，没有副本落后问题）", ev, {"kind": "none"},
                      why="自签证书由本机生成，不涉及续期复制。",
                      docs="FEATURES.zh.md §3.5")
+    if mode == "public-ca":
+        return check("cert.mode", "warn", "证书模式与副本新鲜度",
+                     "公共 CA 证书副本（非自签，issuer 实判）：不在续期链路上，源证书续期后这份副本不会自动更新，过期前要重新复制/重建节点",
+                     ev, {"kind": "none"},
+                     why="副本不跟随续期；到期后客户端会报证书过期。link 直引源证书才自动跟随。",
+                     docs="FEATURES.zh.md §3.5.1")
     return check("cert.mode", "ok", "证书模式与副本新鲜度", "证书模式 %s，未发现副本落后" % mode,
                  ev, {"kind": "none"},
                  why="证书模式决定续期链路；当前未发现异常。",
@@ -7100,6 +7380,9 @@ _kctl_cmd_config_validate() {
     local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
     local msg; msg="$(_hy2_payload_field message)"
     [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    if [[ "$name" == "default" && "$code" == "NOT_FOUND" ]]; then
+      msg="没有 default 节点（官方样本占位 config.yaml 已隔离或不存在，不是真节点）；用 server nodes 看现有节点名"
+    fi
     local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
     [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
     # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
@@ -7141,7 +7424,10 @@ _kctl_cmd_server_auth_users() {
     for f in "$etc"/*.yaml; do
       [[ -f "$f" ]] || continue
       b="$(basename -- "$f" .yaml)"
-      [[ "$b" == "config" ]] && b="default"
+      if [[ "$b" == "config" ]]; then
+        _kctl_placeholder_config "$f" && continue   # 样本占位不登记
+        b="default"
+      fi
       names+=("$b")
     done
     if [[ ${#names[@]} -eq 0 ]]; then
@@ -7723,15 +8009,27 @@ _kctl_upgrade_add_error() {  # $1=一行错误 → 进 errors.json（多种失�
 #   停着的**不重启**，但状态要记录 —— 回退后要能核对它仍然是停着的（升级不改用户意图）。
 _kctl_upgrade_units_list() {
   local u
+  # 无真 default 节点(样本占位/无 config.yaml)时裸单元不进升级重启清单:
+  # 它是官方模板残留, 重启只会 failed 并污染升级结论。
+  local _etc="${HY2_ETC:-/etc/hysteria}"
+  [[ -n "${HY2_ROOT:-}" ]] && _etc="$HY2_ROOT/etc/hysteria"
+  local _bare_ok=0
+  if [[ -f "$_etc/config.yaml" ]] && ! _kctl_placeholder_config "$_etc/config.yaml"; then
+    _bare_ok=1
+  fi
   if [[ -n "${HY2_ROOT:-}" ]]; then
     for u in "$HY2_ROOT"/etc/systemd/system/hysteria-server*.service; do
-      [[ -f "$u" ]] && basename "$u" .service
+      [[ -f "$u" ]] || continue
+      [[ "$(basename -- "$u")" == "hysteria-server.service" && "$_bare_ok" -eq 0 ]] && continue
+      basename "$u" .service
     done 2>/dev/null | sort -u
     return 0
   fi
   {
-    systemctl list-units 'hysteria-server.service' --all --no-legend --no-pager 2>/dev/null \
-      | awk '{print $1}'
+    if [[ "$_bare_ok" -eq 1 ]]; then
+      systemctl list-units 'hysteria-server.service' --all --no-legend --no-pager 2>/dev/null \
+        | awk '{print $1}'
+    fi
     systemctl list-units 'hysteria-server@*.service' --all --no-legend --no-pager 2>/dev/null \
       | awk '{print $1}'
     # list-units 只列"已加载"的：磁盘上可能存在还没被加载的实例单元
@@ -9690,7 +9988,9 @@ _kctl_stats_order_files() {  # 设置 _ORD_FILES / _ORD_NAMES（调用方需先 
   etc="$(_kctl_etc_dir)"
   local -a all=()
   for f in "$etc"/*.yaml; do
-    [[ -f "$f" ]] && all+=("$f")
+    [[ -f "$f" ]] || continue
+    [[ "$(basename -- "$f")" == "config.yaml" ]] && _kctl_placeholder_config "$f" && continue
+    all+=("$f")
   done
   for pass in 0 1; do
     for f in ${all[@]+"${all[@]}"}; do
@@ -10781,7 +11081,11 @@ main() {
     server)
       _kctl_server "$@"; _rc=$? ;;
     share)
-      python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@"; _rc=$? ;;
+      if [[ "$JSON" == "1" ]]; then
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@" --json; _rc=$?
+      else
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@"; _rc=$?
+      fi ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
       _kctl_cmd_service "$op"; _rc=$? ;;
@@ -10807,14 +11111,21 @@ main() {
       echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
+      echo "      kctl.sh share {ensure|create|list|revoke} [--all|--name N|--content-file F] [--format uri|mihomo|sing-box|hysteria] [--ttl 秒] [--max-uses N] [--token T] [--json]" >&2
       echo "      kctl.sh server upgrade [--to latest|版本] [--allow-downgrade] [--reinstall] [--dry-run] [--from-file F]   # 内核升级: 备份→校验→预检→替换→重启→验证→失败自动回退" >&2
-      if [[ "$JSON" == "1" ]]; then
+      if [[ "$CMD" == "-h" || "$CMD" == "--help" ]]; then
+        if [[ "$JSON" == "1" ]]; then
+          _kctl_emit '{"usage":"kctl.sh {version|capabilities|status|client|server|service|share} [--json]"}' "ok"; _rc=0
+        else
+          _rc=0
+        fi
+      elif [[ "$JSON" == "1" ]]; then
         _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
       else
         _rc=2
       fi ;;
     *)
-      _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3; _rc=$? ;;
+      _json_fail INVALID_ARGUMENT "未知命令: $CMD" "null" 2; _rc=$? ;;
   esac
 
   # ---- 恢复调用方 shell 选项（sourced 场景 main 结束后不得残留 -u / pipefail）----

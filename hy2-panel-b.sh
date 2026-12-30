@@ -208,7 +208,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.2.1 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.2.3 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -1751,8 +1751,9 @@ EOF
 install_hysteria() {
     print_info "开始安装 Hysteria 2..."
 
-    # ---- 单节点防呆: 已有节点检测 + 确认替换 + 自动备份 ----
-    if [[ -f /etc/hysteria/config.yaml ]]; then
+    # ---- 单节点防呆: 已有真节点检测 + 确认替换 + 自动备份 ----
+    # 官方样本占位 config.yaml 不是真节点, 不弹替换确认(下面隔离清理)。
+    if [[ -f /etc/hysteria/config.yaml ]] && ! hy2_placeholder_config /etc/hysteria/config.yaml; then
         local old_port old_cert old_masq
         old_port=$(awk "/^listen:/{print \$2; exit}" /etc/hysteria/config.yaml 2>/dev/null | tr -d ':')
         old_cert=$(awk "/^  cert:/{print \$2; exit}" /etc/hysteria/config.yaml 2>/dev/null)
@@ -1787,6 +1788,8 @@ install_hysteria() {
     print_error "内核安装失败 (网络不通或安装源异常), 已中止配置生成; 请检查网络后重试"
     return 1
   fi
+    # 官方安装器会留样本 config.yaml + 裸单元: 先隔离, 后面生成真配置再启用。
+    hy2_quarantine_placeholder_default || true
 
     # 选择伪装域名
     select_masq_domain
@@ -2113,21 +2116,67 @@ sanitize_node_name() {
     local nm="$1"
     nm=$(echo "$nm" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g' | cut -c1-24)
     case "$nm" in
-        ""|config|default|hysteria|server)
+        ""|config|hysteria|server)
             echo "__illegal__"
             return;;
     esac
     echo "$nm"
 }
 
-# 官方内核安装器留下的样本 config.yaml (acme 占位域名 + listen 被注释):
-# 它不是真节点。把它算作 default 会让节点列表/一键部署误判"默认节点已存在",
-# 校验必失败还报部署完成。识别条件两个同时满足才算样本, 用户真配置不会误伤。
+# 官方内核安装器留下的样本 config.yaml (acme 占位域名/邮箱, listen 被注释
+# → 内核默认 UDP 443): 它不是真节点。把它算作 default 会让节点列表/状态/
+# 体检误判"默认节点无端口、证书失败、单元 failed", 一旦被 enable 还会在
+# 开机时撞 443 必失败。未注释的占位域名/邮箱任一出现即判样本: 真节点
+# 不可能用 your.domain.net / your@email.com 跑通 ACME, 不会误伤真配置
+# (注释里提到占位串不算)。
 hy2_placeholder_config() {  # $1=文件 → 0 是样本占位 / 1 不是
     local f="$1"
     [[ -f "$f" ]] || return 1
-    grep -q 'your\.domain\.net' "$f" 2>/dev/null || return 1
-    grep -qE '^listen:' "$f" 2>/dev/null && return 1
+    grep -vE '^[[:space:]]*#' "$f" 2>/dev/null \
+        | grep -qE 'your\.domain\.net|your@email\.com'
+}
+
+# 样本占位隔离清理: config.yaml 是官方样本(或根本不存在)时, default 不是
+# 真节点 —— 把样本移走备份(不删, 改名后不再被 *.yaml 扫描登记), 并停用+
+# 禁用+清 failed 裸单元 hysteria-server.service, 开机不再误启撞 443。
+# 只碰裸单元, 绝不碰 hysteria-server@<name> 真节点实例; 真 default 节点
+# (非占位 config.yaml) 直接返回不动。幂等: 无样本且裸单元已禁用时无副作用。
+# HY2_ROOT 伪根/非 /etc/hysteria 时只做文件隔离, 不碰真 systemd。
+# stdout: 一行说明(做了什么); 返回 0=已清理/无需清理, 1=清理失败。
+HY2_PLACEHOLDER_BAK=""
+hy2_quarantine_placeholder_default() {
+    HY2_PLACEHOLDER_BAK=""
+    local etc="$HY2_ETC"
+    # 伪根下 HY2_ETC 没被显式指向伪根时, 绝不碰真 /etc/hysteria
+    if [[ -n "${HY2_ROOT:-}" && "$etc" == "/etc/hysteria" ]]; then
+        etc="${HY2_ROOT}/etc/hysteria"
+    fi
+    local cfg="${etc}/config.yaml"
+    if [[ -f "$cfg" ]] && ! hy2_placeholder_config "$cfg"; then
+        return 0    # 真 default 节点: 什么都不动
+    fi
+    local did=""
+    if [[ -f "$cfg" ]]; then
+        local bak="${cfg}.placeholder-bak-$(date +%Y%m%d%H%M%S)"
+        if mv -- "$cfg" "$bak" 2>/dev/null; then
+            HY2_PLACEHOLDER_BAK="$bak"
+            did="官方样本 config.yaml 已隔离备份到 $bak"
+        else
+            echo "官方样本 config.yaml 隔离失败(移不走): $cfg" >&2
+            return 1
+        fi
+    fi
+    if { [[ "$etc" == "/etc/hysteria" && -z "${HY2_ROOT:-}" ]] \
+         || [[ "${HY2_FORCE_SYSTEMCTL:-}" == "1" ]]; } \
+       && command -v systemctl >/dev/null 2>&1; then
+        # 裸单元没有真 default 配置可跑: stop+disable+reset-failed,
+        # 单元文件保留(将来建真 default 还要用), 只是不再 enabled/failed。
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+        systemctl disable hysteria-server.service >/dev/null 2>&1 || true
+        systemctl reset-failed hysteria-server.service >/dev/null 2>&1 || true
+        did="${did:+$did; }裸单元 hysteria-server.service 已停用并禁用(无真 default 节点)"
+    fi
+    [[ -n "$did" ]] && printf '%s\n' "$did"
     return 0
 }
 
@@ -3048,6 +3097,11 @@ validate_node_cfg() {
     local f="$1"
     local errs=0
     [[ -f "$f" ]] || { echo "节点文件不存在: $f"; return 1; }
+    # 官方样本占位不是真节点: 如实报根因, 不报一串 listen/证书缺失误导排障。
+    if hy2_placeholder_config "$f"; then
+        echo "官方样本占位配置 (your.domain.net/your@email.com), 不是真节点: $f"
+        return 1
+    fi
 
     # YAML 语法 (python3 yaml 可用则深度校验)
     if command -v python3 >/dev/null && python3 -c "import yaml" 2>/dev/null; then
@@ -3384,6 +3438,72 @@ print("\n".join(lines), file=os.sys.stdout)
 PYEOF
 }
 
+# 从分享 URL 拉取全部 hysteria2:// URI (一行一个, 兼容 base64 订阅体)
+fetch_share_uris() {  # $1=url
+    python3 - "$1" <<'PYEOF'
+import base64, re, sys, urllib.request
+url = sys.argv[1]
+req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+try:
+    body = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+except Exception as e:
+    print(f"拉取分享链接失败: {e}", file=sys.stderr); sys.exit(1)
+uris = re.findall(r"hysteria2://[^\s\"'<>]+", body)
+if not uris:
+    try:
+        dec = base64.b64decode(body.strip() + "===").decode("utf-8", "replace")
+        uris = re.findall(r"hysteria2://[^\s\"'<>]+", dec)
+    except Exception:
+        pass
+if not uris:
+    print("分享内容里没有 hysteria2:// 节点", file=sys.stderr); sys.exit(1)
+print("\n".join(uris))
+PYEOF
+}
+
+# 批量导入分享 URL 里的全部节点; 名称取 URI #片段, 重名加后缀
+client_batch_import_url() {
+    ensure_client_dirs
+    printf "粘贴分享 URL (https://.../share/...): "
+    read -r url
+    [[ "$url" == http://* || "$url" == https://* ]] || { print_error "✗ 不是 http(s) 分享 URL"; return 1; }
+    local uris; uris=$(fetch_share_uris "$url") || return 1
+    local ok=0 fail=0 first="" uri frag name base i gen
+    while IFS= read -r uri; do
+        [[ -n "$uri" ]] || continue
+        frag="${uri##*#}"; [[ "$frag" == "$uri" ]] && frag=""
+        frag=$(printf '%s' "$frag" | python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.stdin.read()))')
+        base=$(sanitize_node_name "${frag:-hy2-$((ok+fail+1))}")
+        [[ "$base" == "__illegal__" || -z "$base" ]] && base="hy2-$((ok+fail+1))"
+        name="$base"; i=2
+        while [[ -f "${CLIENT_NODE_DIR}/${name}.yaml" ]]; do name="${base}-${i}"; i=$((i+1)); done
+        gen=$(client_parse_uri "${uri%%#*}") || { fail=$((fail+1)); print_error "✗ 解析失败跳过: ${base}"; continue; }
+        cat > "${CLIENT_NODE_DIR}/${name}.yaml" <<EOF
+# [${name}] (分享 URL 批量导入, "$(date +"%F %T")")
+${gen}
+socks5:
+  listen: ${CLIENT_LAN_IP}:26542
+http:
+  listen: ${CLIENT_LAN_IP}:26543
+EOF
+        ok=$((ok+1)); [[ -z "$first" ]] && first="$name"
+        print_ok "节点 $name 已导入"
+    done <<< "$uris"
+    print_info "批量导入完成: 成功 $ok, 失败 $fail"
+    [[ $ok -gt 0 ]] || return 1
+    if [[ ! -f "${CLIENT_DIR}/current.yaml" && -n "$first" ]]; then
+        cp "${CLIENT_NODE_DIR}/${first}.yaml" "${CLIENT_DIR}/current.yaml"
+        client_ensure_unit
+        systemctl enable hysteria-client.service >/dev/null 2>&1 || true
+        systemctl restart hysteria-client.service >/dev/null 2>&1 || true
+        if systemctl is-active --quiet hysteria-client.service; then
+            print_ok "✓ 当前节点已设为 $first, 客户端已启动"
+        else
+            print_warning "当前节点已设为 $first, 客户端未启动, 请到『客户端→启动』手动启动"
+        fi
+    fi
+}
+
 # 从 URI 或 yaml 导入节点到客户端
 client_node_import_menu() {
     ensure_client_dirs
@@ -3391,13 +3511,15 @@ client_node_import_menu() {
     echo "  1) 粘贴 hysteria2:// 分享链接"
     echo "  2) 导入已有的 yaml 文件 (服务器导出的 client.yaml 或自己写)"
     echo "  3) 粘贴 realms:// Realms P2P 链接"
+    echo "  4) 粘贴分享 URL 批量导入全部节点"
     read -p "选择 (默认1): " im
+    if [[ "${im:-1}" == "4" ]]; then client_batch_import_url; return $?; fi
     local name
     printf "节点名称 (标识用): "
     read -r name
     name=$(sanitize_node_name "${name:-n$(date +%H%M%S)}")
     if [[ "$name" == "__illegal__" || -z "$name" ]]; then
-        print_error "✗ 节点名称无效: 不能是 config / default / hysteria / server, 也不能为空"
+        print_error "✗ 节点名称无效: 不能是 config / hysteria / server, 也不能为空"
         return 1
     fi
     local fp="${CLIENT_NODE_DIR}/${name}.yaml"
@@ -4506,6 +4628,15 @@ client_node_switch() {
     cp "${CLIENT_NODE_DIR}/${n}.yaml" "${CLIENT_DIR}/current.yaml" || { print_error "切换失败: 复制节点文件出错"; return 1; }
     print_ok "当前节点切换为: $n"
     client_write_lan_mihomo >/dev/null 2>&1 && print_info "已更新 LAN mihomo 文件: ${CLIENT_DIR}/out/mihomo-lan-hy2.yaml"
+    # 切换后自动启动/重启客户端, 不让用户误以为已生效
+    client_ensure_unit
+    systemctl enable hysteria-client.service >/dev/null 2>&1 || true
+    systemctl restart hysteria-client.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet hysteria-client.service; then
+        print_ok "✓ 客户端已启动并使用节点 $n"
+    else
+        print_warning "客户端未启动, 请到『客户端→启动』手动启动后才生效"
+    fi
 }
 client_show_current() {
     if [[ -f "${CLIENT_DIR}/current.yaml" ]]; then
@@ -4611,6 +4742,8 @@ update_hysteria() {
         print_error "内核下载/安装失败 (网络问题?) —— 现有服务未动, 稍后再试"
         return 1
     fi
+    # 官方安装器可能(重新)留下样本 config.yaml: 隔离+禁用裸单元, 不误启撞 443。
+    hy2_quarantine_placeholder_default || true
     print_info "内核已更新, 正在重启运行中的节点实例..."
     # 只重启本来在跑的: 停着的实例不擅自拉起; 每个先过配置校验门禁。
     local un
@@ -8659,6 +8792,14 @@ node_ctl_core() {
     f=$(node_file "$name")
     NODE_CTL_FILE="$f"
     [[ -f "$f" ]] || { NODE_CTL_ERR="节点不存在: $f"; return 4; }
+    # 样本占位 default 不是真节点: 绝不 enable/start 裸单元(默认撞 UDP 443 必
+    # failed); 顺手隔离清理, 按节点不存在报, 不假装启停成功。
+    if [[ "$name" == "default" ]] && hy2_placeholder_config "$f"; then
+        hy2_quarantine_placeholder_default >/dev/null 2>&1 || true
+        NODE_CTL_UNIT="hysteria-server.service"
+        NODE_CTL_ERR="default 是官方样本占位配置, 不是真节点 (已隔离样本并禁用裸单元; 建真节点走一键部署/多节点管理)"
+        return 4
+    fi
     unit=$(node_unit "$name")
     NODE_CTL_UNIT="$unit"
     if ! command -v systemctl >/dev/null 2>&1; then
@@ -9337,15 +9478,23 @@ HY2_SERVER_STATE="unknown"    # active | inactive | unknown
 HY2_SERVER_TOTAL=0
 HY2_SERVER_ACTIVE=0
 
-hy2_server_units() {  # stdout: 一行一个服务端单元名（裸单元 + 全部 @ 实例，去重）
+hy2_server_units() {  # stdout: 一行一个真节点单元名（真 default 裸单元 + 全部 @ 实例，去重）
     local raw rc
     raw=$(systemctl list-units "$HY2_SRV_UNIT_GLOB" --type=service --all \
               --no-legend --no-pager 2>/dev/null)
     rc=$?
     (( rc != 0 )) && return "$rc"
-    printf '%s\n' "$raw" | awk '
+    # 无真 default 节点(样本占位/无 config.yaml)时裸单元不计入状态:
+    # 它 failed/enabled 只是官方模板残留, 不能把真节点状态污染成 1/2。
+    local bare_ok=0
+    if [[ -f "${HY2_ETC}/config.yaml" ]] && ! hy2_placeholder_config "${HY2_ETC}/config.yaml"; then
+        bare_ok=1
+    fi
+    printf '%s\n' "$raw" | awk -v bare_ok="$bare_ok" '
         { for (i = 1; i <= NF; i++)
-              if ($i ~ /^hysteria-server(@[^.]+)?\.service$/) { print $i; break } }' \
+              if ($i ~ /^hysteria-server(@[^.]+)?\.service$/) {
+                  if ($i == "hysteria-server.service" && !bare_ok) break
+                  print $i; break } }' \
         | sort -u
     return 0
 }
@@ -9715,6 +9864,10 @@ hy2_machine_config_validate() {
     fi
     local f; f=$(node_file "$name")
     [[ -f "$f" ]] || { hy2_machine_err NOT_FOUND "节点不存在: $f" 4; return 4; }
+    # 样本占位 default 不算节点: validate 报 NOT_FOUND, 不报一串假失败项。
+    if [[ "$name" == "default" ]] && hy2_placeholder_config "$f"; then
+        hy2_machine_err NOT_FOUND "default 是官方样本占位配置, 不是真节点: $f" 4; return 4
+    fi
 
     local out rc errs
     out=$(validate_node_cfg "$f" 2>&1); rc=$?
@@ -9742,6 +9895,10 @@ _hy2_machine_node_path() {
     [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || return 2
     f=$(node_file "$name")
     [[ -f "$f" ]] || return 4
+    # 样本占位 default 不是真节点(auth/shunt/export 等一律按不存在)
+    if [[ "$name" == "default" ]] && hy2_placeholder_config "$f"; then
+        return 4
+    fi
     printf '%s' "$f"
     return 0
 }
@@ -10292,7 +10449,8 @@ hy2_machine_relay_apply() {
 # 边界（与原生交互面板共存，不重写它的生成/节点逻辑）：
 #   * 内核安装器是**外部**的（默认 https://get.hy2.sh/）；这里先下载到临时文件再 bash 执行，
 #     便于审计（不 curl|bash）；--kernel-installer 可指本地文件/URL，--skip-kernel 只铺面板。
-#   * 只铺生产约定的面板/kctl/presets 分发文件；不生成节点配置、不创建证书、不启停服务。
+#   * 只铺生产约定的面板/kctl/presets 分发文件；不生成节点配置、不创建证书、不启停真节点
+#     (唯一例外: 官方样本占位 config.yaml 隔离备份 + 禁用裸单元, 见 hy2_quarantine_placeholder_default)。
 #     建节点继续走 kctl `server node create`（必须显式 --port 且 --domain 或 --cert/--key）。
 #   * 卸载必须显式 --yes-i-mean-it；先备份（/etc/hysteria、节点产物、二进制、unit 文件），
 #     备份不成功一个字节都不删；只动 HY2 自己的路径，保留面板/kctl/用户外部证书/nginx/其它内核。
@@ -10637,15 +10795,28 @@ PY
         _hy2_life_log "按 --skip-kernel 跳过内核安装；只铺面板/kctl/presets"
     fi
 
+    # 4) 样本占位隔离: 官方安装器留下的 config.yaml 不是真节点, 移走备份+
+    #    禁用裸单元, 免得 status/体检把模板 failed 算到真节点头上、开机撞 443。
+    #    真 default 节点不动; @ 实例不动。清理失败不假装成功: 如实进回执。
+    local placeholder_note="" placeholder_bak=""
+    # 不用 $() 子 shell: HY2_PLACEHOLDER_BAK 要带回当前 shell 进回执
+    if hy2_quarantine_placeholder_default >"$tmp/placeholder.note" 2>>"$_HY2_LIFE_LOG"; then
+        placeholder_note="$(cat "$tmp/placeholder.note" 2>/dev/null)"
+    else
+        placeholder_note="官方样本占位隔离失败, 请手工处理 /etc/hysteria/config.yaml 与 hysteria-server.service"
+    fi
+    placeholder_bak="${HY2_PLACEHOLDER_BAK:-}"
+    [[ -n "$placeholder_note" ]] && _hy2_life_log "$placeholder_note"
+
     local file_list
     file_list="$(printf '%s\n' "${updated[@]}" "${created[@]}" | sed '/^$/d')"
     local payload
     payload="$(python3 - "$install_dir" "$src_mode" "$src_dir" "$backup_archive" "$_HY2_LIFE_LOG" \
         "$kernel_ran" "$skip_kernel" "$kernel_installer" "$kernel_bin" "$kernel_version" \
-        "$kernel_log" "$file_list" "${#unchanged[@]}" <<'PY'
+        "$kernel_log" "$file_list" "${#unchanged[@]}" "$placeholder_bak" "$placeholder_note" <<'PY'
 import json, sys
 (install_dir, src_mode, src_dir, backup, log, kernel_ran, skip_kernel, installer,
- kernel_bin, kernel_version, klog, files, unchanged) = sys.argv[1:14]
+ kernel_bin, kernel_version, klog, files, unchanged, ph_bak, ph_note) = sys.argv[1:16]
 fl = [x for x in files.splitlines() if x]
 print(json.dumps({
     "ok": True, "action": "install", "changed": bool(fl), "dry_run": False,
@@ -10660,6 +10831,10 @@ print(json.dumps({
         "log": klog or None,
     },
     "log_file": log, "node_created": False,
+    "placeholder_default": {
+        "quarantined_backup": ph_bak or None,
+        "note": ph_note or None,
+    },
     "next_steps": [
         "显式建节点（必须给端口 + 证书/域名）：bash kctl.sh server node create --name <名字> --port <P> --domain <D>（或 --cert/--key） --json",
         "手工放行端口：bash kctl.sh server firewall allow --port <P> --proto udp --json",
@@ -10960,7 +11135,7 @@ main() {
         client) client_dashboard ;;
         deploy) one_click_deploy ;;
         status) sys_status 2>/dev/null; echo "节点:"; node_list 2>/dev/null ;;
-        check)  for f in /etc/hysteria/*.yaml; do [[ -f "$f" ]] || continue; n="$(basename "$f" .yaml)"; [[ "$n" == "config" ]] && n="default"; uf="$(node_file "$n")"; echo "== $n"; if validate_node_cfg "$uf" 2>/dev/null; then echo "  OK"; else echo "  FAIL"; fi; done ;;
+        check)  scan_nodes; for n in ${NODE_NAMES[@]+"${NODE_NAMES[@]}"}; do uf="$(node_file "$n")"; echo "== $n"; if validate_node_cfg "$uf" 2>/dev/null; then echo "  OK"; else echo "  FAIL"; fi; done ;;
         *)      while true; do show_menu; done ;;
     esac
     # <<< HY2_ARGV_ROUTE_END
