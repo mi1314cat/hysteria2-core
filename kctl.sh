@@ -150,6 +150,19 @@
 #          退出码: 0 OK / 2 参数 / 4 未安装客户端 / 5 端口冲突 / 6 非 root / 7 缺 systemctl /
 #                  1 ROLLED_BACK|ROLLBACK_FAILED
 #   kctl.sh client <其它>                        -> UNSUPPORTED（仍由面板交互管理）
+#   kctl.sh warp status|ensure|mark <node> on/off|landing <node> <host:port>|off|
+#                domain add/remove/list [域名]|fail-open on/off|
+#                landing-failover on/off|auto-install on/off|cleanup|
+#                uninstall-check|watchdog [status|start|stop]|menu [--json]
+#       -> WARP 可选增强（唯一实现 src/warp.py，转发同 share）：只调用 warp-core CLI；
+#          没装 warp-core 时建节点正常走原出口、不生成拥有配置；启用标记/域名/落地时
+#          ensure 自动一键安装+注册（独立 WARP_CORE_HOME=<install>/warp-core-home，
+#          HY2_WARP_AUTO_INSTALL=0 或 auto-install off 时明确 WARP_NOT_INSTALLED/exit 7）。
+#          形态: 节点 yaml acl -> warp_feeder(socks5 127.0.0.1:19093) -> 本地 sing-box
+#          feeder(selector[warp,warp-direct-v4]+watchdog 真查 trace，fail-open 默认开；
+#          closed 无直连回退)。顺序 落地>域名 suffix>标记>原acl/直连（IPv6护栏在feeder内）；
+#          出站 IPv4-only（feeder endpoint 单族+护栏），入站双栈不动。
+#          landing-failover HY2 不支持：默认开但开启明确 UNSUPPORTED/exit 3。
 #
 # 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
 #
@@ -875,6 +888,89 @@ cmds = {
         "options": [], "root_required": True,
         "note": "检测公共 Share-Service 健康，缺失时自动安装（HY2_SHARE_AUTO_INSTALL=0 可关，关且缺失 exit 7）。",
     },
+    # ---- WARP 可选增强（唯一实现 src/warp.py；只调用 warp-core CLI）----
+    "warp.status": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "restarts_service": False,
+        "note": "warp-core 安装/注册/标记/域名/落地/feeder/watchdog 状态；没装时"
+                " warnings 明确提示未安装、建节点正常走原出口，不假成功。",
+    },
+    "warp.ensure": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": False,
+        "note": "检测 warp-core（capabilities+status registered），缺失自动一键"
+                "安装 curl raw install.sh + register，独立账号 "
+                "WARP_CORE_HOME=<install>/warp-core-home；HY2_WARP_AUTO_INSTALL=0 "
+                "或 auto-install off 时 WARP_NOT_INSTALLED/exit 7。",
+    },
+    "warp.mark": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["<node>", "on|off"], "root_required": True,
+        "restarts_service": True, "idempotent": True,
+        "note": "标记节点全部流量经 warp_feeder(socks5 127.0.0.1:19093) 进本地 "
+                "sing-box feeder 出 WARP（IPv4-only+IPv6 护栏 reject）；"
+                "拥有段标记注释合并进节点 yaml，原 acl/outbounds 非 warp 段保留；"
+                "启用时 ensure 自动装 warp-core；删节点自动摘引用。",
+    },
+    "warp.landing": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["<node>", "<host:port>|off", "--user", "--password"],
+        "root_required": True, "restarts_service": True, "idempotent": True,
+        "note": "落地 socks5 出站 warp_landing，acl all 优先于域名/标记；"
+                "凭据只进 warp.json(0600)，status 只回 addr+has_auth。",
+    },
+    "warp.domain": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["add|remove|list", "<域名>"], "root_required": True,
+        "restarts_service": True, "idempotent": True,
+        "note": "域名 suffix 名单：全部节点 acl 前置 warp_feeder(suffix:域名)，"
+                "feeder 保留域名解析（ipv4_only 防 DNS 泄漏）；顺序落地>域名>标记>直连。",
+    },
+    "warp.fail-open": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["on|off"], "root_required": True, "restarts_service": True,
+        "defaults": {"fail_open": "开"},
+        "note": "默认开：feeder selector[warp,warp-direct-v4]+warp-core watchdog "
+                "真查 trace 切换，WARP 坏回原 IPv4、恢复切回；关=closed 坏时不通不泄漏。",
+    },
+    "warp.landing-failover": {
+        "supported": False, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["on|off"],
+        "reason": "HY2 无可靠落地优先级回退机制，落地故障自动切 WARP 不支持；"
+                  "landing-failover on 明确 UNSUPPORTED/exit 3（默认开仅为契约口径，"
+                  "落地优先本身生效，落地坏时不通不泄漏）",
+    },
+    "warp.auto-install": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["on|off"], "root_required": True, "restarts_service": False,
+        "defaults": {"auto_install": "开"},
+        "note": "启用标记/域名/落地时缺 warp-core 是否自动一键安装；关时明确报错不假成功。",
+    },
+    "warp.cleanup": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "idempotent": True,
+        "note": "清标记/域名/落地引用、摘节点 yaml 拥有段恢复直连、停 feeder/watchdog、"
+                "删 feeder 配置；之后可安全卸载 warp-core。",
+    },
+    "warp.uninstall-check": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "有标记/域名/落地/拥有段/feeder 配置引用时 can_uninstall=false 且 "
+                "exit 1，先 cleanup 再卸载，不留悬空配置。",
+    },
+    "warp.watchdog": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": ["status|start|stop"], "root_required": True,
+        "note": "fail-open 切换器（warp-core watchdog 真查 trace 经 Clash API 切 "
+                "selector）；未启用或 fail-open 关时 start 明确冲突报错。",
+    },
+    "warp.menu": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True,
+        "note": "终端 WARP 子菜单（面板服务端菜单 11 同入口）；没装时明确提示未安装。",
+    },
     "service.start": ro, "service.stop": ro, "service.restart": ro,
     # ---- 客户端: 局域网监听（写能力只有这一条; 唯一实现在面板 client_lan_apply_core）----
     "client.lan": {
@@ -1000,6 +1096,10 @@ gate("server.shunt.rule.delete", [SRV, marker_cond("__shunt_rule_del")])
 gate("server.shunt.apply", [SRV, SYS, marker_cond("__shunt_apply")])
 gate("server.shunt.clear", [SRV, marker_cond("__shunt_clear")])
 for _k in ("share.create", "share.list", "share.revoke", "share.ensure"):
+    gate(_k, [SRV])
+for _k in ("warp.ensure", "warp.mark", "warp.landing", "warp.domain",
+           "warp.fail-open", "warp.auto-install", "warp.cleanup",
+           "warp.watchdog", "warp.menu"):
     gate(_k, [SRV])
 gate("server.install", [marker_cond("__install")])
 gate("server.uninstall", [marker_cond("__uninstall")])
@@ -11086,11 +11186,17 @@ main() {
       else
         python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@"; _rc=$?
       fi ;;
+    warp)
+      if [[ "$JSON" == "1" ]]; then
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@" --json; _rc=$?
+      else
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@"; _rc=$?
+      fi ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
       _kctl_cmd_service "$op"; _rc=$? ;;
     ""|-h|--help)
-      echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      echo "用法: kctl.sh {version|capabilities|status|client|server|service|share|warp} [--json]" >&2
       echo "      kctl.sh client lan show [--json]        # 只读: 客户端 socks5/http 监听/范围/lan_urls/warning" >&2
       echo "      kctl.sh client lan --listen <addr:port> [--proto socks5|http|both] [--allow-lan]   # 改监听(备份→写→校验→重启→ss复核→失败回滚)" >&2
       echo "      kctl.sh server doctor [--name N] [--json]   # 一键体检: 一次读全 14 项 (只读, 不修)" >&2
@@ -11112,10 +11218,11 @@ main() {
       echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       echo "      kctl.sh share {ensure|create|list|revoke} [--all|--name N|--content-file F] [--format uri|mihomo|sing-box|hysteria] [--ttl 秒] [--max-uses N] [--token T] [--json]" >&2
+      echo "      kctl.sh warp {status|ensure|mark <node> on/off|landing <node> <host:port>|off|domain add/remove/list|fail-open on/off|landing-failover on/off|auto-install on/off|cleanup|uninstall-check|watchdog|menu} [--json]" >&2
       echo "      kctl.sh server upgrade [--to latest|版本] [--allow-downgrade] [--reinstall] [--dry-run] [--from-file F]   # 内核升级: 备份→校验→预检→替换→重启→验证→失败自动回退" >&2
       if [[ "$CMD" == "-h" || "$CMD" == "--help" ]]; then
         if [[ "$JSON" == "1" ]]; then
-          _kctl_emit '{"usage":"kctl.sh {version|capabilities|status|client|server|service|share} [--json]"}' "ok"; _rc=0
+          _kctl_emit '{"usage":"kctl.sh {version|capabilities|status|client|server|service|share|warp} [--json]"}' "ok"; _rc=0
         else
           _rc=0
         fi

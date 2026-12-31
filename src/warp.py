@@ -1,0 +1,1467 @@
+#!/usr/bin/env python3
+"""HY2 接入 warp-core（可选增强，kctl warp 的唯一实现）。
+
+只调用 warp-core CLI/JSON 契约，不实现注册/WireGuard。形态：
+  HY2 节点 yaml --acl--> warp_feeder(socks5 127.0.0.1:<feeder_port>)
+                --> 本地 sing-box feeder（socks inbound 保留域名 ->
+                    endpoint warp / selector[warp, warp-direct-v4]）
+fail-open 默认开：feeder selector + warp-core watchdog 真查 trace 切换；
+closed 时 feeder 直连 warp endpoint，无直连回退。落地故障切 WARP
+（landing-failover）HY2 无可靠优先级机制，明确报错不支持。
+规则顺序：落地 > 域名 suffix > 节点标记 > 原 acl/直连。
+出站 IPv4-only 由 feeder endpoint 严格单族 + feeder 内 IPv6 目标 reject 保证
+（HY2 acl 不能放 CIDR 护栏：reject(::/0) 会对域名目标解析后匹配、误杀有 AAAA 的域名，RN 真机实测）；
+入站 listen 双栈不动。没装 warp-core 时不生成拥有配置、不调用，
+建节点正常走原出口；启用标记/域名/落地时 ensure 自动一键安装（可关）。
+状态 <install>/warp.json（0600）；独立账号 WARP_CORE_HOME=<install>/warp-core-home。
+"""
+import argparse
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+META = {"schema": 1, "project": "hysteria2"}
+INSTALL_URL = "https://raw.githubusercontent.com/mi1314cat/warp-core/main/install.sh"
+FEEDER_TAG = "warp_feeder"      # HY2 ACL 出站名只认 [A-Za-z0-9_]，不能带 -
+LANDING_TAG = "warp_landing"
+OWNED_BEGIN = "warp-core owned begin (kctl warp; cleanup removes)"
+OWNED_END = "warp-core owned end"
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_UNSUPPORTED = 0, 1, 2, 3
+EXIT_NOT_FOUND, EXIT_CONFLICT, EXIT_MISSING = 4, 5, 7
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+_NODE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+class WarpError(Exception):
+    def __init__(self, code, message, rc=EXIT_FAIL, data=None):
+        super().__init__(message)
+        self.code, self.message, self.rc, self.data = code, message, rc, data
+
+
+# ------------------------------------------------------------------ 环境/路径
+class Env:
+    def __init__(self, environ=None):
+        e = os.environ if environ is None else environ
+        self.e = e
+        root = (e.get("HY2_ROOT") or "").strip()
+        install = (e.get("HY2_WARP_INSTALL_ROOT") or "").strip()
+        if not install:
+            install = (str(Path(root) / "root/catmi/hy2") if root
+                       else (e.get("INSTALL_DIR") or "/root/catmi/hy2"))
+        self.install = Path(install)
+        etc = (e.get("HY2_ETC") or "").strip()
+        if root and (not etc or etc == "/etc/hysteria"):
+            etc = str(Path(root) / "etc/hysteria")
+        self.etc = Path(etc or "/etc/hysteria")
+        home = (e.get("HY2_WARP_HOME") or "").strip()
+        self.warp_home = Path(home) if home else self.install / "warp-core-home"
+        self.production = str(self.etc) == "/etc/hysteria" and not root
+
+    @property
+    def state_path(self):
+        return self.install / "warp.json"
+
+    @property
+    def feeder_config(self):
+        return self.install / "warp-feeder.json"
+
+    @property
+    def watchdog_pid(self):
+        return self.install / "warp-watchdog.pid"
+
+    @property
+    def watchdog_log(self):
+        return self.install / "warp-watchdog.log"
+
+    @property
+    def watchdog_state(self):
+        return self.install / "warp-watchdog-state.json"
+
+    @property
+    def feeder_pid(self):
+        return self.install / "warp-feeder.pid"
+
+    @property
+    def feeder_log(self):
+        return self.install / "warp-feeder.log"
+
+
+def node_file(env, name):
+    return env.etc / ("config.yaml" if name == "default" else f"{name}.yaml")
+
+
+def _is_placeholder(path):
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            if "your.domain.net" in line or "your@email.com" in line:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def list_nodes(env):
+    names = []
+    if not env.etc.is_dir():
+        return names
+    cfg = env.etc / "config.yaml"
+    if cfg.is_file() and not _is_placeholder(cfg):
+        names.append("default")
+    for f in sorted(env.etc.glob("*.yaml")):
+        if f.name != "config.yaml":
+            names.append(f.stem)
+    return names
+
+
+# ------------------------------------------------------------------ 状态
+def default_state():
+    return {"version": 1, "marked_nodes": [], "domains": [],
+            "fail_open": True, "landing_failover": True,
+            "auto_install": True, "landing_nodes": {},
+            "feeder_port": 19093, "probe_port": 19094, "clash_port": 19095,
+            "clash_secret": ""}
+
+
+def normalize_domain(raw):
+    d = str(raw or "").strip().lower()
+    d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+    d = d.split("/")[0].split(":")[0].lstrip("*.").rstrip(".")
+    if not _DOMAIN_RE.match(d):
+        raise WarpError("INVALID_ARGUMENT",
+                        f"域名不合法: {raw!r}（要 example.com 形式，不要 IP/通配）",
+                        EXIT_USAGE)
+    return d
+
+
+def validate_listen_addr(raw):
+    """客户端 socks5/http listen 校验：host:port / [ipv6]:port / :port。
+
+    与 hy2-panel-b.sh client_listen_validate 同一套规则（改一处改两处）。
+    返回规范化地址；非法抛 WarpError(INVALID_ARGUMENT)。
+    """
+    s = str(raw or "").strip()
+    err = WarpError("INVALID_ARGUMENT",
+                    f"监听地址不合法: {raw!r}（要 host:port，如 127.0.0.1:1080、"
+                    "[::1]:1080，端口 1-65535）", EXIT_USAGE)
+    if not s or any(c.isspace() for c in s) or "://" in s or "/" in s:
+        raise err
+    if s.startswith("["):
+        m = re.fullmatch(r"\[([0-9A-Fa-f:]+)\]:(\d+)", s)
+        if not m:
+            raise err
+        host, port = m.group(1), int(m.group(2))
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise err
+    else:
+        if s.count(":") != 1:
+            raise err
+        host, _, p = s.partition(":")
+        if not p.isdigit():
+            raise err
+        port = int(p)
+        if host:
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError:
+                if not re.fullmatch(
+                        r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                        r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*", host):
+                    raise err
+    if not 1 <= port <= 65535:
+        raise err
+    return s
+
+
+def _normalize_landing(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise WarpError("INTERNAL", "warp.json landing_nodes 损坏，拒绝继续")
+    out = {}
+    for node, v in raw.items():
+        if isinstance(v, str):
+            v = {"addr": v}
+        if not isinstance(v, dict) or not v.get("addr"):
+            raise WarpError("INTERNAL", f"warp.json landing_nodes[{node}] 损坏")
+        entry = {"addr": validate_listen_addr(v["addr"])}
+        if v.get("username"):
+            entry["username"] = str(v["username"])
+        if v.get("password"):
+            entry["password"] = str(v["password"])
+        out[str(node)] = entry
+    return out
+
+
+def normalize_state(data, env=None):
+    if data is None:
+        out = default_state()
+    else:
+        if not isinstance(data, dict):
+            raise WarpError("INTERNAL", "warp.json 损坏（不是对象），拒绝继续")
+        out = default_state()
+        marked = data.get("marked_nodes", data.get("marked", []))
+        if isinstance(marked, dict):
+            marked = [k for k, v in marked.items() if v]
+        if not isinstance(marked, list) or not all(
+                isinstance(x, str) for x in marked):
+            raise WarpError("INTERNAL", "warp.json marked_nodes 损坏，拒绝继续")
+        out["marked_nodes"] = list(dict.fromkeys(marked))
+        domains = data.get("domains", [])
+        if isinstance(domains, str):
+            domains = [d for d in domains.split(",") if d.strip()]
+        if not isinstance(domains, list):
+            raise WarpError("INTERNAL", "warp.json domains 损坏，拒绝继续")
+        out["domains"] = list(dict.fromkeys(
+            normalize_domain(d) for d in domains))
+        if "fail_open" in data:
+            out["fail_open"] = bool(data["fail_open"])
+        elif data.get("fail_mode") in ("open", "closed"):
+            out["fail_open"] = data["fail_mode"] == "open"
+        out["landing_failover"] = bool(data.get("landing_failover", True))
+        out["auto_install"] = bool(data.get("auto_install", True))
+        out["landing_nodes"] = _normalize_landing(
+            data.get("landing_nodes", data.get("landing")))
+        out["clash_secret"] = str(data.get("clash_secret") or "")
+        for k in ("feeder_port", "probe_port", "clash_port"):
+            try:
+                v = int(data.get(k) or out[k])
+            except (TypeError, ValueError):
+                raise WarpError("INTERNAL", f"warp.json {k} 损坏，拒绝继续")
+            if not 1 <= v <= 65535:
+                raise WarpError("INTERNAL", f"warp.json {k} 不合法: {v}")
+            out[k] = v
+    if env is not None:
+        for k, var in (("feeder_port", "HY2_WARP_FEEDER_PORT"),
+                       ("probe_port", "HY2_WARP_PROBE_PORT"),
+                       ("clash_port", "HY2_WARP_CLASH_PORT")):
+            if env.e.get(var):
+                try:
+                    out[k] = int(env.e[var])
+                except ValueError:
+                    raise WarpError("INVALID_ARGUMENT",
+                                    f"{var} 不合法: {env.e[var]!r}", EXIT_USAGE)
+    return out
+
+
+def load_state(env):
+    p = env.state_path
+    if not p.exists():
+        return normalize_state(None, env)
+    try:
+        return normalize_state(json.loads(p.read_text(encoding="utf-8")), env)
+    except WarpError:
+        raise
+    except (OSError, json.JSONDecodeError) as ex:
+        raise WarpError("INTERNAL", f"warp.json 损坏，拒绝继续: {p}: {ex}")
+
+
+def _write_0600(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def save_state(env, data):
+    data = normalize_state(data, env)
+    _write_0600(env.state_path,
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return data
+
+
+def effective_auto_install(env, data):
+    if env.e.get("HY2_WARP_AUTO_INSTALL", "1") == "0":
+        return False
+    return bool(data.get("auto_install", True))
+
+
+def is_active(data):
+    return bool(data["marked_nodes"] or data["domains"]
+                or data["landing_nodes"])
+
+
+# ------------------------------------------------------------------ warp-core 调用
+def warp_binary(env):
+    v = (env.e.get("HY2_WARP_CORE_BIN") or "").strip()
+    if v:
+        p = Path(v)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    cand = env.warp_home / "bin" / "warp-core"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which("warp-core")
+
+
+def _run(env, cmd, timeout=60, extra_env=None):
+    e = dict(os.environ)
+    e.update({k: v for k, v in env.e.items() if isinstance(v, str)})
+    e["WARP_CORE_HOME"] = str(env.warp_home)
+    if extra_env:
+        e.update(extra_env)
+    return subprocess.run([str(c) for c in cmd], capture_output=True,
+                          text=True, timeout=timeout, env=e)
+
+
+def detect(env):
+    binary = warp_binary(env)
+    info = {"installed": False, "binary": binary, "version": None,
+            "registered": False, "home": str(env.warp_home)}
+    if not binary:
+        return info
+    try:
+        r = _run(env, [binary, "capabilities", "--json"], 30)
+        doc = json.loads(r.stdout)
+        if r.returncode == 0 and doc.get("ok"):
+            info["installed"] = True
+            info["version"] = doc.get("version") or (
+                doc.get("data") or {}).get("version")
+    except Exception:
+        return info
+    if info["installed"]:
+        try:
+            r = _run(env, [binary, "status", "--json"], 30)
+            doc = json.loads(r.stdout)
+            info["registered"] = bool(
+                (doc.get("data") or {}).get("registered"))
+        except Exception:
+            info["registered"] = False
+    return info
+
+
+def _warp_json(env, args, timeout=60):
+    binary = warp_binary(env)
+    if not binary:
+        raise WarpError(
+            "WARP_NOT_INSTALLED",
+            "warp-core 未安装：WARP 标记/域名不可用（建节点不受影响，走原出口）。"
+            f"手动一键安装: curl -fsSL {INSTALL_URL} | bash 后重试，"
+            "或开启自动安装（kctl warp auto-install on）", EXIT_MISSING)
+    try:
+        r = _run(env, [binary, *args, "--json"], timeout)
+    except (OSError, subprocess.SubprocessError) as ex:
+        raise WarpError("INTERNAL", f"warp-core 调用失败: {ex}")
+    try:
+        doc = json.loads(r.stdout)
+    except (json.JSONDecodeError, TypeError):
+        doc = None
+    if r.returncode != 0 or not isinstance(doc, dict) or not doc.get("ok"):
+        msg = (doc or {}).get("message") or (r.stderr or r.stdout).strip()
+        raise WarpError("INTERNAL",
+                        f"warp-core {' '.join(args)} 失败: {str(msg)[:300]}")
+    return doc.get("data") or {}
+
+
+def ensure(env, data=None):
+    data = load_state(env) if data is None else data
+    info = detect(env)
+    installed_now = registered_now = False
+    if not info["installed"]:
+        if not effective_auto_install(env, data):
+            raise WarpError(
+                "WARP_NOT_INSTALLED",
+                "warp-core 未安装，且自动安装已关闭"
+                "（HY2_WARP_AUTO_INSTALL=0 或 auto-install off）；"
+                "WARP 标记/域名不可用，建节点不受影响走原出口。手动安装: "
+                f"curl -fsSL {INSTALL_URL} | bash", EXIT_MISSING)
+        env.warp_home.mkdir(parents=True, exist_ok=True)
+        local = (env.e.get("HY2_WARP_INSTALLER") or "").strip()
+        if local:
+            if not Path(local).is_file():
+                raise WarpError("INTERNAL", f"本地 warp-core 安装器不存在: {local}")
+            cmd = ["bash", local]
+        else:
+            url = env.e.get("HY2_WARP_INSTALL_URL") or INSTALL_URL
+            cmd = ["bash", "-c", 'set -o pipefail; curl -fsSL "$1" | bash',
+                   "bash", url]
+        try:
+            r = _run(env, cmd, 300)
+        except (OSError, subprocess.SubprocessError) as ex:
+            raise WarpError("INTERNAL", f"warp-core 自动安装失败: {ex}")
+        if r.returncode != 0:
+            raise WarpError("INTERNAL", "warp-core 自动安装失败: "
+                            f"{(r.stderr or r.stdout).strip()[-300:]}")
+        installed_now = True
+        info = detect(env)
+        if not info["installed"]:
+            raise WarpError("INTERNAL",
+                            "warp-core 自动安装后仍检测不到，未启用 WARP")
+    if not info["registered"]:
+        _warp_json(env, ["register"], 180)
+        registered_now = True
+        info = detect(env)
+        if not info["registered"]:
+            raise WarpError("INTERNAL", "warp-core 注册后仍未注册，未启用 WARP")
+    return {**info, "installed_now": installed_now,
+            "registered_now": registered_now,
+            "auto_install": effective_auto_install(env, data)}
+
+
+def _provider(env, kind, **kw):
+    """warp-core gen 片段（provider 抽象供单测注入假片段）。"""
+    if kind == "sb_outbound":
+        return _warp_json(env, ["gen", "outbound", "--kernel", "sing-box",
+                                "--tag", "warp", "--ip-preference", "ipv4"])
+    if kind == "sb_dns":
+        return _warp_json(env, ["gen", "dns", "--kernel", "sing-box",
+                                "--inbound-tag", "warp-feeder",
+                                "--tag", "warp", "--ip-preference", "ipv4"])
+    if kind == "sb_route":
+        return _warp_json(env, ["gen", "route", "--kernel", "sing-box",
+                                "--inbound-tag", "warp-feeder",
+                                "--egress", "warp",
+                                "--fail-mode", kw["fail_mode"],
+                                "--ip-preference", "ipv4", "--tag", "warp",
+                                "--no-landing-failover"])
+    if kind == "hy2_outbound":
+        return _warp_json(env, ["gen", "outbound", "--kernel", "hy2",
+                                "--tag", FEEDER_TAG,
+                                "--socks-port", str(kw["feeder_port"]),
+                                "--ip-preference", "ipv4"])
+    if kind == "hy2_route":
+        args = ["gen", "route", "--kernel", "hy2",
+                "--inbound-tag", kw.get("node", "warp"),
+                "--egress", kw["egress"], "--fail-mode", kw["fail_mode"],
+                "--ip-preference", "ipv4", "--tag", FEEDER_TAG,
+                "--landing-tag", LANDING_TAG, "--no-landing-failover"]
+        if kw.get("landing_first"):
+            args.append("--landing-first")
+        if kw.get("domains"):
+            args += ["--domains", ",".join(kw["domains"])]
+        return _warp_json(env, args)
+    raise WarpError("INTERNAL", f"未知 fragment kind: {kind}")
+
+
+def _fragment(data):
+    if isinstance(data, dict) and "fragment" in data:
+        return data["fragment"], data.get("notes") or [], data.get("requires") or []
+    return data, [], []
+
+
+# ------------------------------------------------------------------ 节点 yaml 拥有段
+def _section_bounds(lines, key):
+    """顶层 key: 段的 (start, end) 行号；无此段 None。"""
+    start = None
+    for i, ln in enumerate(lines):
+        if start is None:
+            if re.match(rf"^{re.escape(key)}:[ \t]*(#.*)?$", ln.rstrip("\n")):
+                start = i
+        elif re.match(r"^[A-Za-z0-9_][^ \t]*:", ln) and not ln.startswith((" ", "\t")):
+            return start, i
+    return (start, len(lines)) if start is not None else None
+
+
+def acl_mode(text):
+    """none|inline|rules|file|rulesFile|mixed"""
+    lines = text.splitlines(keepends=True)
+    sec = _section_bounds(lines, "acl")
+    if sec is None:
+        return "none"
+    keys = []
+    for ln in lines[sec[0] + 1:sec[1]]:
+        m = re.match(r"^[ \t]+(inline|rules|file|rulesFile):", ln)
+        if m and m.group(1) not in keys:
+            keys.append(m.group(1))
+    if len(keys) > 1:
+        return "mixed"
+    return keys[0] if keys else "none"
+
+
+def _strip_marker_blocks(lines):
+    out, skipping = [], False
+    for ln in lines:
+        if OWNED_BEGIN in ln:
+            skipping = True
+            continue
+        if OWNED_END in ln:
+            skipping = False
+            continue
+        if not skipping:
+            out.append(ln)
+    return out
+
+
+def _strip_reserved_outbounds(lines):
+    sec = _section_bounds(lines, "outbounds")
+    if sec is None:
+        return lines
+    body = lines[sec[0] + 1:sec[1]]
+    kept, i = [], 0
+    while i < len(body):
+        m = re.match(r"^[ \t]*-[ \t]+name:[ \t]*[\"']?([\w]+)[\"']?[ \t]*$",
+                     body[i].rstrip("\n"))
+        if m and m.group(1) in (FEEDER_TAG, LANDING_TAG):
+            i += 1
+            while i < len(body) and not re.match(r"^[ \t]*-[ \t]+", body[i]) \
+                    and (body[i].startswith((" ", "\t")) or not body[i].strip()):
+                i += 1
+            continue
+        kept.append(body[i])
+        i += 1
+    return lines[:sec[0] + 1] + kept + lines[sec[1]:]
+
+
+def _drop_empty_section(lines, key, subkeys):
+    sec = _section_bounds(lines, key)
+    if sec is None:
+        return lines
+    leftover = [ln.strip() for ln in lines[sec[0] + 1:sec[1]] if ln.strip()]
+    if all(any(re.fullmatch(rf"{sk}:[ \t]*(#.*)?", s) for sk in subkeys)
+           for s in leftover):
+        return lines[:sec[0]] + lines[sec[1]:]
+    return lines
+
+
+def strip_owned(text):
+    """移除本接入层拥有段（标记块 + 保留名出站），恢复原 acl/outbounds。"""
+    lines = text.splitlines(keepends=True)
+    lines = _strip_marker_blocks(lines)
+    lines = _strip_reserved_outbounds(lines)
+    lines = _drop_empty_section(lines, "acl", ("inline", "rules"))
+    lines = _drop_empty_section(lines, "outbounds", ())
+    out = "".join(lines)
+    # 追加拥有段时垫的空行在摘除后会残留尾部空行；收敛到单换行，
+    # cleanup 后与启用前逐字节一致（先内核后 WARP 不重建的判据）
+    return out.rstrip("\n") + "\n" if out.strip() else out
+
+
+def owned_rules_for(node, data):
+    """该节点拥有 acl 规则（顺序：落地 > 域名 > 标记）。
+
+    IPv6 字面目标护栏不在 acl：HY2 acl CIDR 规则会对域名解析后匹配
+    （reject(::/0) 误杀有 AAAA 的域名、reject(ip:::/0) 直接 invalid CIDR），
+    改由 feeder sing-box route ip_version=6 reject 兜底，标记/域名流量
+    必经 feeder，字面 v6 进 feeder 即拒，不暴露服务器 IPv6。
+    """
+    rules = []
+    landing = data["landing_nodes"].get(node)
+    marked = node in data["marked_nodes"]
+    if landing:
+        rules.append(f"{LANDING_TAG}(all)")
+    rules += [f"{FEEDER_TAG}(suffix:{d})" for d in data["domains"]]
+    if marked and not landing:
+        rules.append(f"{FEEDER_TAG}(all)")
+    return rules
+
+
+def _yaml_scalar(v):
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def owned_outbounds_for(node, data, has_original_outbounds, has_original_acl):
+    """拥有出站条目文本行。feeder/landing 追加在原出站之后（不抢默认首项）。"""
+    entries = []
+    landing = data["landing_nodes"].get(node)
+    # 域名规则引用 feeder 出站（即使被落地 all 遮蔽也必须存在，否则 acl 悬空）
+    need_feeder = bool(data["domains"]) or (
+        node in data["marked_nodes"] and not landing)
+    if landing:
+        e = [f"  - name: {LANDING_TAG}", "    type: socks5", "    socks5:",
+             f"      addr: {_yaml_scalar(landing['addr'])}"]
+        if landing.get("username"):
+            e.append(f"      username: {_yaml_scalar(landing['username'])}")
+        if landing.get("password"):
+            e.append(f"      password: {_yaml_scalar(landing['password'])}")
+        entries.append(e)
+    if need_feeder:
+        entries.append([f"  - name: {FEEDER_TAG}", "    type: socks5",
+                        "    socks5:",
+                        f"      addr: 127.0.0.1:{data['feeder_port']}"])
+    return entries
+
+
+def apply_to_node_text(text, node, data):
+    """把拥有段合并进节点 yaml 文本；返回新文本。原非 warp 段原样保留。"""
+    mode = acl_mode(text)
+    if mode in ("file", "rulesFile", "mixed"):
+        raise WarpError(
+            "CONFLICT",
+            f"节点 {node} 用 acl.{mode} 引外部规则/混用，WARP 接入拒绝改写"
+            "（先把 acl 迁成 inline/rules 再启用）", EXIT_CONFLICT)
+    stripped = strip_owned(text)
+    rules = owned_rules_for(node, data)
+    lines0 = stripped.splitlines(keepends=True)
+    has_ob = _section_bounds(lines0, "outbounds") is not None
+    has_acl = _section_bounds(lines0, "acl") is not None
+    entries = owned_outbounds_for(node, data, has_ob, has_acl)
+    if rules and not entries and not has_ob:
+        entries = []
+    # 域名-only 且无原 outbounds/acl：补 direct(all) 兜底，未命中不进 feeder
+    if rules and not has_ob and not has_acl and node not in data["marked_nodes"] \
+            and node not in data["landing_nodes"]:
+        rules = rules + ["direct(all)"]
+    if not rules and not entries:
+        return stripped
+    lines = list(lines0)
+    # ---- outbounds：追加到段尾（原首项仍是默认出站）----
+    if entries:
+        block = [f"  # {OWNED_BEGIN}\n"]
+        for e in entries:
+            block += [ln + "\n" for ln in e]
+        block.append(f"  # {OWNED_END}\n")
+        sec = _section_bounds(lines, "outbounds")
+        if sec is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines += ["\noutbounds:\n"] + block
+        else:
+            pos = sec[1]
+            while pos > sec[0] + 1 and not lines[pos - 1].strip():
+                pos -= 1
+            lines[pos:pos] = block
+    # ---- acl：拥有规则前置，原规则保留其后 ----
+    if rules:
+        sec = _section_bounds(lines, "acl")
+        if sec is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            block = ["\nacl:\n", "  inline:\n", f"    # {OWNED_BEGIN}\n"]
+            block += [f"    - {r}\n" for r in rules]
+            block.append(f"    # {OWNED_END}\n")
+            lines += block
+        elif mode == "rules":
+            ridx = next(i for i in range(sec[0], sec[1])
+                        if re.match(r"^[ \t]+rules:", lines[i]))
+            block = [f"    # {OWNED_BEGIN}\n", "    - legacy: |\n"]
+            block += [f"        {r}\n" for r in rules]
+            block.append(f"    # {OWNED_END}\n")
+            lines[ridx + 1:ridx + 1] = block
+        else:  # inline / acl 段无子键
+            iidx = next((i for i in range(sec[0], sec[1])
+                         if re.match(r"^[ \t]+inline:", lines[i])), None)
+            block = [f"    # {OWNED_BEGIN}\n"]
+            block += [f"    - {r}\n" for r in rules]
+            block.append(f"    # {OWNED_END}\n")
+            if iidx is None:
+                lines[sec[0] + 1:sec[0] + 1] = ["  inline:\n"] + block
+            else:
+                lines[iidx + 1:iidx + 1] = block
+    out = "".join(lines)
+    return out if out.endswith("\n") else out + "\n"
+
+
+def has_owned(text):
+    return OWNED_BEGIN in text or re.search(
+        rf"-[ \t]+name:[ \t]*[\"']?({FEEDER_TAG}|{LANDING_TAG})[\"']?[ \t]*$",
+        text, re.M) is not None
+
+
+# ------------------------------------------------------------------ feeder 配置
+def build_feeder_config(data, provider):
+    """sing-box feeder：socks inbound(保留域名) + probe + endpoint warp +
+    selector[warp,warp-direct-v4](fail-open) + Clash API + DNS ipv4_only。"""
+    fail_mode = "open" if data["fail_open"] else "closed"
+    target = "warp-fallback" if data["fail_open"] else "warp"
+    notes, requires = [], []
+    ob_frag, n, r = _fragment(provider("sb_outbound"))
+    notes += n; requires += r
+    route_frag, n, r = _fragment(provider("sb_route", fail_mode=fail_mode))
+    notes += n; requires += r
+    dns_frag, n, r = _fragment(provider("sb_dns"))
+    notes += n; requires += r
+    # hy2 片段校验契约（acl 形态以 warp-core gen route --kernel hy2 为准）
+    rep = (data["marked_nodes"] or list(data["landing_nodes"])
+           or ["warp-domain"])[0]
+    egress = ("landing" if rep in data["landing_nodes"]
+              and rep not in data["marked_nodes"]
+              else "warp" if rep in data["marked_nodes"] else "direct")
+    hy2_frag, n, r = _fragment(provider(
+        "hy2_route", node=rep, egress=egress, fail_mode=fail_mode,
+        landing_first=rep in data["landing_nodes"],
+        domains=data["domains"]))
+    notes += n; requires += r
+    acl_lines = ((hy2_frag.get("acl") or {}).get("inline") or [])
+    if data["domains"] and not any("(suffix:" in x for x in acl_lines):
+        raise WarpError("INTERNAL", "warp-core hy2 route 片段缺域名 suffix 规则")
+    hy2_ob, n, r = _fragment(provider("hy2_outbound",
+                                      feeder_port=data["feeder_port"]))
+    notes += n; requires += r
+    ob_names = [o.get("name") for o in hy2_ob.get("outbounds") or []]
+    if FEEDER_TAG not in ob_names:
+        raise WarpError("INTERNAL", "warp-core hy2 outbound 片段异常")
+
+    outbounds = []
+    if data["fail_open"]:
+        for ob in route_frag.get("outbounds") or []:
+            outbounds.append(json.loads(json.dumps(ob)))
+        if not any(o.get("tag") == "warp-fallback" for o in outbounds):
+            raise WarpError("INTERNAL",
+                            "warp-core sing-box route 片段缺 warp-fallback selector")
+    else:
+        outbounds.append({"type": "direct", "tag": "warp-direct-v4",
+                          "domain_resolver": {"server": "local",
+                                              "strategy": "ipv4_only"}})
+    dns_servers = []
+    for s in (dns_frag.get("dns") or {}).get("servers") or []:
+        s = json.loads(json.dumps(s))
+        if s.get("tag") == "warp-dns":
+            s["detour"] = target
+        dns_servers.append(s)
+    if not any(s.get("tag") == "local" for s in dns_servers):
+        dns_servers.append({"type": "local", "tag": "local"})
+    cfg = {
+        "log": {"level": "warn"},
+        "dns": {"servers": dns_servers,
+                "rules": [{"domain": ["engage.cloudflareclient.com"],
+                           "server": "local"}],
+                "strategy": "ipv4_only", "final": "warp-dns"},
+        "inbounds": [
+            {"type": "socks", "tag": "warp-feeder", "listen": "127.0.0.1",
+             "listen_port": data["feeder_port"]},
+            {"type": "mixed", "tag": "warp-probe", "listen": "127.0.0.1",
+             "listen_port": data["probe_port"]},
+        ],
+        "endpoints": ob_frag.get("endpoints") or [],
+        "outbounds": outbounds,
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"inbound": ["warp-feeder"], "ip_version": 6,
+                 "action": "reject"},
+                {"inbound": ["warp-probe"], "outbound": "warp"},
+                {"inbound": ["warp-feeder"], "outbound": target},
+            ],
+            "final": target,
+            "default_domain_resolver": "local",
+        },
+        "experimental": {"clash_api": {
+            "external_controller": f"127.0.0.1:{data['clash_port']}",
+            "secret": data.get("clash_secret") or ""}},
+    }
+    if not cfg["endpoints"]:
+        raise WarpError("INTERNAL", "warp-core sing-box outbound 片段缺 endpoint")
+    report = {"target": target, "fail_mode": fail_mode,
+              "notes": list(dict.fromkeys(notes)),
+              "requires": list(dict.fromkeys(requires))}
+    return cfg, report
+
+
+def singbox_binary(env):
+    """feeder sing-box 探测: 显式 env > PATH > catmi 统一布局 > 常见路径。
+    catmi 布局服务端 /root/catmi/sing-box/sing-box 不在 PATH, 必须默认探测;
+    找不到返回 None, 调用方明确报错不假成功。"""
+    v = (env.e.get("HY2_WARP_SINGBOX_BIN") or "").strip()
+    if v:
+        return v if Path(v).is_file() and os.access(v, os.X_OK) else None
+    found = shutil.which("sing-box")
+    if found:
+        return found
+    parent = env.install.parent
+    candidates = [
+        parent / "sing-box" / "sing-box",
+        Path("/root/catmi/sing-box/sing-box"),
+        parent / "sing-box-client" / "sing-box",
+        Path("/root/catmi/sing-box-client/sing-box"),
+        Path("/usr/local/bin/sing-box"),
+        Path("/opt/sing-box/sing-box"),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _pid_running(pid_file, needle):
+    try:
+        pid = int(pid_file.read_text().strip())
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() \
+            .replace(b"\0", b" ").decode(errors="replace")
+        return pid if needle in cmdline else None
+    except Exception:
+        return None
+
+
+def _kill_pid(pid_file, needle):
+    pid = _pid_running(pid_file, needle)
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    pid_file.unlink(missing_ok=True)
+    return pid
+
+
+def _systemctl(env, *args, timeout=30):
+    return subprocess.run(["systemctl", *args], capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def feeder_mode(env):
+    mode = (env.e.get("HY2_WARP_FEEDER_MODE") or "auto").strip()
+    if mode != "auto":
+        return mode
+    return "systemd" if env.production else "process"
+
+
+def feeder_status(env, data):
+    mode = feeder_mode(env)
+    running, pid = False, None
+    if mode == "systemd" and shutil.which("systemctl"):
+        try:
+            running = _systemctl(env, "is-active", "--quiet",
+                                 "hy2-warp-feeder.service").returncode == 0
+        except Exception:
+            running = False
+    else:
+        pid = _pid_running(env.feeder_pid, "warp-feeder")
+        running = pid is not None
+    return {"config": str(env.feeder_config),
+            "config_present": env.feeder_config.is_file(),
+            "port": data["feeder_port"], "probe_port": data["probe_port"],
+            "clash_port": data["clash_port"], "mode": mode,
+            "running": running, "pid": pid,
+            "singbox": singbox_binary(env)}
+
+
+def _feeder_stop(env):
+    if feeder_mode(env) == "systemd" and shutil.which("systemctl"):
+        _systemctl(env, "stop", "hy2-warp-feeder.service")
+    _kill_pid(env.feeder_pid, "warp-feeder")
+
+
+def _feeder_start(env, data):
+    """启动/重启 feeder；返回状态。生产缺 sing-box 明确报错不假成功。"""
+    mode = feeder_mode(env)
+    if mode == "off":
+        return {**feeder_status(env, data), "skipped": "HY2_WARP_FEEDER_MODE=off"}
+    binary = singbox_binary(env)
+    if not binary:
+        if env.production:
+            raise WarpError(
+                "MISSING_DEPENDENCY",
+                "feeder 需要 sing-box 二进制（HY2 靠本地 sing-box feeder 出 WARP），"
+                "未找到；装 sing-box 或设 HY2_WARP_SINGBOX_BIN 后重试",
+                EXIT_MISSING)
+        return {**feeder_status(env, data),
+                "skipped": "sing-box 未找到（非生产环境跳过启动）"}
+    check = subprocess.run([binary, "check", "-c", str(env.feeder_config)],
+                           capture_output=True, text=True, timeout=30)
+    if check.returncode != 0:
+        raise WarpError("INTERNAL", "feeder 配置 sing-box check 失败: "
+                        f"{(check.stderr or check.stdout).strip()[-300:]}")
+    if mode == "systemd":
+        unit = Path("/etc/systemd/system/hy2-warp-feeder.service")
+        unit.write_text(
+            "[Unit]\nDescription=HY2 WARP feeder (sing-box, warp-core)\n"
+            "After=network-online.target\n\n[Service]\n"
+            f"ExecStart={binary} run -c {env.feeder_config}\n"
+            "Restart=on-failure\nRestartSec=3\n\n"
+            "[Install]\nWantedBy=multi-user.target\n", encoding="utf-8")
+        _systemctl(env, "daemon-reload")
+        _systemctl(env, "enable", "hy2-warp-feeder.service")
+        _systemctl(env, "restart", "hy2-warp-feeder.service")
+        for _ in range(20):
+            if _systemctl(env, "is-active", "--quiet",
+                          "hy2-warp-feeder.service").returncode == 0:
+                return feeder_status(env, data)
+            time.sleep(0.25)
+        raise WarpError("INTERNAL", "hy2-warp-feeder 启动后未 active，"
+                        "查 journalctl -u hy2-warp-feeder")
+    _kill_pid(env.feeder_pid, "warp-feeder")
+    env.install.mkdir(parents=True, exist_ok=True)
+    log_fh = open(env.feeder_log, "a", encoding="utf-8")
+    proc = subprocess.Popen([binary, "run", "-c", str(env.feeder_config)],
+                            stdout=log_fh, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    env.feeder_pid.write_text(str(proc.pid), encoding="utf-8")
+    os.chmod(env.feeder_pid, 0o600)
+    time.sleep(0.3)
+    if proc.poll() is not None:
+        raise WarpError("INTERNAL",
+                        f"feeder 启动后退出 rc={proc.returncode}，见 {env.feeder_log}")
+    return feeder_status(env, data)
+
+
+def watchdog_status(env):
+    pid = _pid_running(env.watchdog_pid, "watchdog")
+    state = {}
+    if env.watchdog_state.is_file():
+        try:
+            state = json.loads(env.watchdog_state.read_text())
+        except Exception:
+            state = {}
+    running = pid is not None
+    if not running and feeder_mode(env) == "systemd" \
+            and shutil.which("systemctl"):
+        try:
+            running = _systemctl(env, "is-active", "--quiet",
+                                 "hy2-warp-watchdog.service").returncode == 0
+        except Exception:
+            pass
+    return {"running": running, "pid": pid,
+            "current": state.get("current"), "healthy": state.get("healthy"),
+            "switches": state.get("switches")}
+
+
+def _watchdog_stop(env):
+    if feeder_mode(env) == "systemd" and shutil.which("systemctl"):
+        _systemctl(env, "stop", "hy2-warp-watchdog.service")
+    _kill_pid(env.watchdog_pid, "watchdog")
+
+
+def _watchdog_sync(env, data, active):
+    if not (active and data["fail_open"]):
+        _watchdog_stop(env)
+        return watchdog_status(env)
+    if watchdog_status(env)["running"]:
+        return watchdog_status(env)
+    if feeder_mode(env) == "off":
+        return {**watchdog_status(env), "skipped": "HY2_WARP_FEEDER_MODE=off"}
+    binary = warp_binary(env)
+    if not binary:
+        raise WarpError("WARP_NOT_INSTALLED",
+                        "fail-open watchdog 无法启动：warp-core 未安装",
+                        EXIT_MISSING)
+    cmd = [binary, "watchdog",
+           "--api", f"http://127.0.0.1:{data['clash_port']}",
+           "--selector", "warp-fallback",
+           "--probe-socks", f"127.0.0.1:{data['probe_port']}",
+           "--interval", "5", "--fail-threshold", "2",
+           "--recover-threshold", "2",
+           "--state-file", str(env.watchdog_state),
+           "--log-file", str(env.watchdog_log)]
+    if feeder_mode(env) == "systemd":
+        env_file = env.install / "warp-watchdog.env"
+        _write_0600(env_file, "WARP_WATCHDOG_API_SECRET="
+                    f"{data.get('clash_secret') or ''}\n")
+        unit = Path("/etc/systemd/system/hy2-warp-watchdog.service")
+        unit.write_text(
+            "[Unit]\nDescription=HY2 WARP fail-open watchdog (warp-core)\n"
+            "After=hy2-warp-feeder.service\n\n[Service]\n"
+            f"EnvironmentFile={env_file}\n"
+            f"Environment=WARP_CORE_HOME={env.warp_home}\n"
+            f"ExecStart={' '.join(cmd)}\n"
+            "Restart=on-failure\nRestartSec=3\n\n"
+            "[Install]\nWantedBy=multi-user.target\n", encoding="utf-8")
+        _systemctl(env, "daemon-reload")
+        _systemctl(env, "enable", "hy2-warp-watchdog.service")
+        _systemctl(env, "restart", "hy2-warp-watchdog.service")
+        return watchdog_status(env)
+    env.install.mkdir(parents=True, exist_ok=True)
+    log_fh = open(env.watchdog_log, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(c) for c in cmd], stdout=log_fh, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, start_new_session=True,
+        env={**os.environ, "WARP_CORE_HOME": str(env.warp_home),
+             "WARP_WATCHDOG_API_SECRET": data.get("clash_secret") or ""})
+    env.watchdog_pid.write_text(str(proc.pid), encoding="utf-8")
+    os.chmod(env.watchdog_pid, 0o600)
+    time.sleep(0.3)
+    if proc.poll() is not None:
+        raise WarpError("INTERNAL",
+                        f"watchdog 启动后退出 rc={proc.returncode}，见 {env.watchdog_log}")
+    return watchdog_status(env)
+
+
+# ------------------------------------------------------------------ apply 事务
+def _restart_nodes(env, names, no_restart):
+    restarted, skipped = [], []
+    if no_restart or env.e.get("HY2_WARP_NO_RESTART") == "1":
+        return restarted, list(names)
+    if not env.production or not shutil.which("systemctl"):
+        return restarted, list(names)
+    for name in names:
+        unit = ("hysteria-server.service" if name == "default"
+                else f"hysteria-server@{name}.service")
+        try:
+            active = _systemctl(env, "is-active", "--quiet", unit).returncode == 0
+        except Exception:
+            active = False
+        if not active:
+            skipped.append(name)
+            continue
+        _systemctl(env, "restart", unit, timeout=60)
+        ok = False
+        for _ in range(20):
+            if _systemctl(env, "is-active", "--quiet", unit).returncode == 0:
+                ok = True
+                break
+            time.sleep(0.25)
+        if not ok:
+            raise WarpError("INTERNAL",
+                            f"节点 {name} 重启后未 active（{unit}），已回滚配置")
+        restarted.append(name)
+    return restarted, skipped
+
+
+def apply_state(env, data, provider=None, no_restart=False):
+    """按 data 重建 feeder + 全部节点拥有段；失败回滚文件与状态由调用方负责。
+
+    无标记/域名/落地：只清理拥有段、停 feeder/watchdog、删 feeder 配置，
+    不调用 warp-core（没装也能建节点/清理）。
+    """
+    nodes = list_nodes(env)
+    data = normalize_state(data, env)
+    data["marked_nodes"] = [m for m in data["marked_nodes"] if m in nodes]
+    data["landing_nodes"] = {k: v for k, v in data["landing_nodes"].items()
+                             if k in nodes}
+    active = is_active(data)
+    if active and not data.get("clash_secret"):
+        data["clash_secret"] = secrets.token_urlsafe(24)
+    # 先在内存里算全部新文本，任一节点 acl 不可写则整体不落盘
+    new_texts, old_texts = {}, {}
+    for name in nodes:
+        f = node_file(env, name)
+        old = f.read_text(encoding="utf-8", errors="replace")
+        old_texts[name] = old
+        new = apply_to_node_text(old, name, data)
+        if new != old:
+            new_texts[name] = new
+    feeder_report, feeder_st = {}, None
+    old_feeder = (env.feeder_config.read_bytes()
+                  if env.feeder_config.is_file() else None)
+    try:
+        if active:
+            info = detect(env)
+            if info["installed"] and info["registered"]:
+                prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
+                cfg, feeder_report = build_feeder_config(data, prov)
+                _write_0600(env.feeder_config,
+                            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+            elif provider is not None:
+                cfg, feeder_report = build_feeder_config(data, provider)
+                _write_0600(env.feeder_config,
+                            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+            elif env.feeder_config.is_file():
+                feeder_report = {"warning": "warp-core 未安装/未注册，沿用现有 "
+                                  "feeder 配置；先 kctl warp ensure 或 cleanup"}
+            else:
+                raise WarpError(
+                    "WARP_NOT_INSTALLED",
+                    "warp-core 未安装且无 feeder 配置，拒绝生成悬空 WARP 引用；"
+                    "先 kctl warp ensure，或 kctl warp cleanup 回直连",
+                    EXIT_MISSING)
+            feeder_st = _feeder_start(env, data)
+        else:
+            _watchdog_stop(env)
+            _feeder_stop(env)
+            env.feeder_config.unlink(missing_ok=True)
+        for name, text in new_texts.items():
+            f = node_file(env, name)
+            tmp = f.with_name(f.name + ".warp-tmp")
+            tmp.write_text(text, encoding="utf-8")
+            try:
+                os.chmod(tmp, f.stat().st_mode & 0o777)
+            except OSError:
+                pass
+            os.replace(tmp, f)
+        restarted, skipped = _restart_nodes(env, sorted(new_texts), no_restart)
+        watchdog = _watchdog_sync(env, data, active)
+    except Exception:
+        for name in new_texts:
+            try:
+                node_file(env, name).write_text(old_texts[name], encoding="utf-8")
+            except OSError:
+                pass
+        if old_feeder is None:
+            env.feeder_config.unlink(missing_ok=True)
+        else:
+            _write_0600(env.feeder_config, old_feeder.decode("utf-8", "replace"))
+        raise
+    save_state(env, data)
+    return {"applied": active, "nodes_touched": sorted(new_texts),
+            "restarted": restarted, "restart_skipped": skipped,
+            "feeder": feeder_st or feeder_status(env, data),
+            "feeder_report": feeder_report, "watchdog": watchdog}
+
+
+def _apply_mutation(env, mutator, ensure_needed=False, no_restart=False,
+                    provider=None):
+    old = load_state(env)
+    if ensure_needed:
+        ensure(env, old)
+    data = json.loads(json.dumps(old))
+    result = mutator(data) or {}
+    try:
+        report = apply_state(env, data, provider=provider,
+                             no_restart=no_restart)
+    except Exception:
+        save_state(env, old)
+        raise
+    return {**result, **report, "warp": status_data(env)}
+
+
+# ------------------------------------------------------------------ status/命令
+def _masked_landing(data):
+    return {k: {"addr": v["addr"], "has_auth": bool(v.get("username"))}
+            for k, v in data["landing_nodes"].items()}
+
+
+def status_data(env):
+    data = load_state(env)
+    info = detect(env)
+    nodes = list_nodes(env)
+    marked = [m for m in data["marked_nodes"] if m in nodes]
+    stale = [m for m in data["marked_nodes"] if m not in nodes]
+    warnings = []
+    if not info["installed"]:
+        warnings.append(
+            "warp-core 未安装：WARP 标记/域名不可用，建节点正常走原出口；"
+            "启用标记/域名时"
+            + ("将自动一键安装" if effective_auto_install(env, data)
+               else "自动安装已关，需手动安装"))
+    elif not info["registered"]:
+        warnings.append("warp-core 已安装未注册：启用标记/域名时自动注册（独立账号）")
+    if stale:
+        warnings.append(f"标记引用了不存在的节点（已忽略）: {stale}")
+    if data["landing_failover"]:
+        warnings.append("landing-failover 默认开但 HY2 不支持落地故障切 WARP"
+                        "（开启明确报错）；落地优先本身生效，落地坏时不通不泄漏")
+    return {**info, "enabled": bool(marked or data["domains"]
+                                    or data["landing_nodes"]),
+            "nodes": nodes, "marked_nodes": marked,
+            "stale_marked_nodes": stale, "domains": data["domains"],
+            "landing_nodes": _masked_landing(data),
+            "fail_open": data["fail_open"],
+            "landing_failover": data["landing_failover"],
+            "landing_failover_supported": False,
+            "auto_install": effective_auto_install(env, data),
+            "state_path": str(env.state_path),
+            "feeder": feeder_status(env, data),
+            "watchdog": watchdog_status(env), "warnings": warnings}
+
+
+def _resolve_node(env, name):
+    if not name or not _NODE_RE.match(name):
+        raise WarpError("INVALID_ARGUMENT", f"节点名非法: {name!r}", EXIT_USAGE)
+    if name not in list_nodes(env):
+        raise WarpError("NOT_FOUND", f"节点不存在: {name}", EXIT_NOT_FOUND)
+    return name
+
+
+def _on_off(v, what):
+    if v not in ("on", "off"):
+        raise WarpError("INVALID_ARGUMENT", f"{what} 需要 on|off，收到 {v!r}",
+                        EXIT_USAGE)
+    return v == "on"
+
+
+def cmd_warp(env, args):
+    """返回 (rc, code, message, data)。"""
+    action = args.action
+    no_restart = bool(getattr(args, "no_restart", False))
+    if action == "status":
+        d = status_data(env)
+        return EXIT_OK, "OK", "；".join(d["warnings"]) or "ok", d
+    if action == "ensure":
+        d = ensure(env)
+        return EXIT_OK, "OK", f"warp-core 已就绪 {d.get('version') or ''}", d
+    if action == "mark":
+        node = _resolve_node(env, args.target) if _on_off(args.value, "mark") \
+            else args.target
+        on = args.value == "on"
+        if not on and (not node or not _NODE_RE.match(node)):
+            raise WarpError("INVALID_ARGUMENT", f"节点名非法: {node!r}",
+                            EXIT_USAGE)
+
+        def mutate(data):
+            if on and node not in data["marked_nodes"]:
+                data["marked_nodes"].append(node)
+            if not on:
+                data["marked_nodes"] = [m for m in data["marked_nodes"]
+                                        if m != node]
+            return {"node": node, "marked": on}
+        d = _apply_mutation(env, mutate, ensure_needed=on,
+                            no_restart=no_restart)
+        return EXIT_OK, "OK", f"节点 {node} WARP 标记 {'开' if on else '关'}", d
+    if action == "landing":
+        node = _resolve_node(env, args.target)
+        value = args.value
+        if value == "off":
+            def mutate(data):
+                data["landing_nodes"].pop(node, None)
+                return {"node": node, "landing": None}
+            d = _apply_mutation(env, mutate, no_restart=no_restart)
+            return EXIT_OK, "OK", f"节点 {node} 落地已取消", d
+        addr = validate_listen_addr(value)
+        entry = {"addr": addr}
+        if getattr(args, "user", ""):
+            entry["username"] = args.user
+        if getattr(args, "password", ""):
+            entry["password"] = args.password
+
+        def mutate(data):
+            data["landing_nodes"][node] = entry
+            return {"node": node, "landing": {"addr": addr,
+                                              "has_auth": bool(entry.get("username"))}}
+        d = _apply_mutation(env, mutate, ensure_needed=True,
+                            no_restart=no_restart)
+        return EXIT_OK, "OK", f"节点 {node} 落地 {addr}（优先于域名/标记）", d
+    if action == "domain":
+        sub = args.value
+        if sub == "list":
+            domains = load_state(env)["domains"]
+            return EXIT_OK, "OK", "域名名单: " + (", ".join(domains) or "（空）"), \
+                {"domains": domains}
+        if sub not in ("add", "remove"):
+            raise WarpError("INVALID_ARGUMENT",
+                            "warp domain 需要 add|remove|list", EXIT_USAGE)
+        domain = normalize_domain(args.target)
+        if sub == "add":
+            def mutate(data):
+                if domain not in data["domains"]:
+                    data["domains"].append(domain)
+                return {"domain": domain, "domains": list(data["domains"])}
+            d = _apply_mutation(env, mutate, ensure_needed=True,
+                                no_restart=no_restart)
+            return EXIT_OK, "OK", f"域名 {domain} 已加入 WARP 名单", d
+
+        def mutate(data):
+            if domain not in data["domains"]:
+                raise WarpError("NOT_FOUND", f"域名不在名单中: {domain}",
+                                EXIT_NOT_FOUND)
+            data["domains"] = [x for x in data["domains"] if x != domain]
+            return {"domain": domain, "domains": list(data["domains"])}
+        d = _apply_mutation(env, mutate, no_restart=no_restart)
+        return EXIT_OK, "OK", f"域名 {domain} 已移出 WARP 名单", d
+    if action in ("fail-open", "landing-failover", "auto-install"):
+        on = _on_off(args.value, action)
+        if action == "landing-failover" and on:
+            raise WarpError(
+                "UNSUPPORTED",
+                "HY2 无可靠落地优先级回退机制（feeder selector 只能切 WARP/直连，"
+                "切不了落地链），落地故障自动切 WARP 不支持；"
+                "落地优先本身仍生效，落地坏时该节点不通不泄漏", EXIT_UNSUPPORTED)
+        key = {"fail-open": "fail_open", "landing-failover": "landing_failover",
+               "auto-install": "auto_install"}[action]
+        if action in ("auto-install", "landing-failover"):
+            data = load_state(env)
+            data[key] = on
+            save_state(env, data)
+            return EXIT_OK, "OK", f"{action} {'开' if on else '关'}", \
+                {key: on, "warp": status_data(env)}
+
+        def mutate(data):
+            data[key] = on
+            return {key: on}
+        active = is_active(load_state(env))
+        d = _apply_mutation(env, mutate, ensure_needed=active,
+                            no_restart=no_restart)
+        return EXIT_OK, "OK", f"{action} {'开' if on else '关'}", d
+    if action == "cleanup":
+        before = load_state(env)
+
+        def mutate(data):
+            data["marked_nodes"] = []
+            data["domains"] = []
+            data["landing_nodes"] = {}
+            return {"removed_marked_nodes": before["marked_nodes"],
+                    "removed_domains": before["domains"],
+                    "removed_landing_nodes": sorted(before["landing_nodes"])}
+        d = _apply_mutation(env, mutate, no_restart=no_restart)
+        return EXIT_OK, "OK", "WARP 引用已清理，节点回原出口；现在可安全卸载 warp-core", d
+    if action == "uninstall-check":
+        st = status_data(env)
+        owned = [n for n in st["nodes"]
+                 if node_file(env, n).is_file()
+                 and has_owned(node_file(env, n).read_text(
+                     encoding="utf-8", errors="replace"))]
+        refs = {"marked_nodes": st["marked_nodes"], "domains": st["domains"],
+                "landing_nodes": sorted(st["landing_nodes"]),
+                "owned_in_nodes": owned,
+                "feeder_config": st["feeder"]["config_present"]}
+        can = not (refs["marked_nodes"] or refs["domains"]
+                   or refs["landing_nodes"] or owned
+                   or refs["feeder_config"])
+        d = {"can_uninstall": can, "references": refs,
+             "installed": st["installed"], "registered": st["registered"],
+             "home": st["home"],
+             "hint": ("无引用，可安全卸载 warp-core" if can else
+                      "先 kctl warp cleanup 清理引用回直连，再卸载 warp-core")}
+        if not can:
+            raise WarpError("CONFLICT", d["hint"], EXIT_FAIL, d)
+        return EXIT_OK, "OK", d["hint"], d
+    if action == "watchdog":
+        sub = args.value or "status"
+        if sub == "status":
+            d = watchdog_status(env)
+            return EXIT_OK, "OK", f"watchdog running={d['running']} " \
+                f"current={d['current']} healthy={d['healthy']}", d
+        if sub == "stop":
+            _watchdog_stop(env)
+            return EXIT_OK, "OK", "watchdog 已停", watchdog_status(env)
+        if sub == "start":
+            data = load_state(env)
+            if not is_active(data) or not data["fail_open"]:
+                raise WarpError("CONFLICT",
+                                "WARP 未启用或 fail-open 已关，watchdog 不需要运行",
+                                EXIT_CONFLICT)
+            return EXIT_OK, "OK", "watchdog 已启动", \
+                _watchdog_sync(env, data, True)
+        raise WarpError("INVALID_ARGUMENT",
+                        "warp watchdog 需要 status|start|stop", EXIT_USAGE)
+    if action == "prune-node":
+        return EXIT_OK, "OK", "已摘引用", prune_node(env, args.target)
+    if action == "validate-listen":
+        addr = validate_listen_addr(args.target)
+        return EXIT_OK, "OK", "ok", {"listen": addr}
+    raise WarpError("INVALID_ARGUMENT",
+                    "warp 需要 status|ensure|mark|landing|domain|fail-open|"
+                    "landing-failover|auto-install|cleanup|uninstall-check|"
+                    "watchdog|menu", EXIT_USAGE)
+
+
+def prune_node(env, name):
+    """删节点后摘标记/落地引用并同步拥有段（不依赖 warp-core 在线生成）。"""
+    if not env.state_path.exists():
+        return {"pruned": False}
+    data = load_state(env)
+    if name not in data["marked_nodes"] and name not in data["landing_nodes"]:
+        return {"pruned": False}
+    data["marked_nodes"] = [m for m in data["marked_nodes"] if m != name]
+    data["landing_nodes"].pop(name, None)
+    save_state(env, data)  # 先摘引用落盘；同步拥有段失败不回滚引用摘除
+    try:
+        report = apply_state(env, data)
+    except WarpError as ex:
+        return {"pruned": True, "apply_error": ex.message}
+    return {"pruned": True, **report}
+
+
+def warp_menu(env):
+    while True:
+        st = status_data(env)
+        print("\nWARP 管理（warp-core 可选增强）")
+        print(f" 已安装={st['installed']} 已注册={st['registered']} "
+              f"启用={st['enabled']} 标记={st['marked_nodes']} "
+              f"域名={st['domains']} 落地={sorted(st['landing_nodes'])} "
+              f"fail-open={st['fail_open']} 自动安装={st['auto_install']} "
+              f"feeder={st['feeder']['running']} "
+              f"watchdog={st['watchdog']['running']}")
+        for w in st["warnings"]:
+            print(f" 提示: {w}")
+        print(" 1 状态  2 标记节点  3 取消标记  4 添加域名  5 删除域名")
+        print(" 6 设置落地(socks5)  7 取消落地  8 fail-open 开关")
+        print(" 9 自动安装开关  10 卸载检查  11 清理引用回直连  0 返回")
+        try:
+            choice = input("请选择: ").strip()
+        except EOFError:
+            print()
+            return EXIT_OK
+        try:
+            def run(action, target="", value=""):
+                a = argparse.Namespace(action=action, target=target,
+                                       value=value, user="", password="",
+                                       no_restart=False)
+                print(cmd_warp(env, a)[2])
+            if choice in ("0", "q", "exit"):
+                return EXIT_OK
+            elif choice == "1":
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            elif choice in ("2", "3"):
+                run("mark", input("节点名: ").strip(),
+                    "on" if choice == "2" else "off")
+            elif choice in ("4", "5"):
+                run("domain", input("域名: ").strip(),
+                    "add" if choice == "4" else "remove")
+            elif choice == "6":
+                node = input("节点名: ").strip()
+                run("landing", node, input("落地 socks5 host:port: ").strip())
+            elif choice == "7":
+                run("landing", input("节点名: ").strip(), "off")
+            elif choice in ("8", "9"):
+                cur = st["fail_open"] if choice == "8" else st["auto_install"]
+                run("fail-open" if choice == "8" else "auto-install", "",
+                    "off" if cur else "on")
+            elif choice == "10":
+                run("uninstall-check")
+            elif choice == "11":
+                if input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
+                    run("cleanup")
+                else:
+                    print("已取消")
+            else:
+                print(f"无效选项 {choice}")
+        except WarpError as ex:
+            print(f"错误[{ex.code}]: {ex.message}")
+        except EOFError:
+            print()
+            return EXIT_OK
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="kctl warp", description=__doc__)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-restart", action="store_true",
+                   help="只写配置不重启节点（测试/批量）")
+    sub = p.add_subparsers(dest="action")
+    for name in ("status", "ensure", "cleanup", "uninstall-check", "menu"):
+        sub.add_parser(name)
+    sp = sub.add_parser("mark")
+    sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
+    sp = sub.add_parser("landing")
+    sp.add_argument("target"); sp.add_argument("value")
+    sp.add_argument("--user", default=""); sp.add_argument("--password", default="")
+    sp = sub.add_parser("domain")
+    sp.add_argument("value", choices=["add", "remove", "list"])
+    sp.add_argument("target", nargs="?", default="")
+    for name in ("fail-open", "landing-failover", "auto-install"):
+        sp = sub.add_parser(name)
+        sp.add_argument("value", choices=["on", "off"])
+    sp = sub.add_parser("watchdog")
+    sp.add_argument("value", nargs="?", default="status",
+                    choices=["status", "start", "stop"])
+    sp = sub.add_parser("prune-node")
+    sp.add_argument("target")
+    sp = sub.add_parser("validate-listen")
+    sp.add_argument("target")
+    for sp in sub.choices.values():
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        sp.add_argument("--no-restart", action="store_true",
+                        default=argparse.SUPPRESS)
+    return p
+
+
+def main(argv=None, env=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    json_out = "--json" in argv
+    env = env or Env()
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+        if not args.action:
+            raise WarpError("INVALID_ARGUMENT",
+                            "warp 需要 status|ensure|mark|landing|domain|"
+                            "fail-open|landing-failover|auto-install|cleanup|"
+                            "uninstall-check|watchdog|menu", EXIT_USAGE)
+        if args.action == "menu":
+            return warp_menu(env)
+        rc, code, message, data = cmd_warp(env, args)
+    except WarpError as ex:
+        rc, code, message, data = ex.rc, ex.code, ex.message, ex.data
+    except SystemExit as ex:  # argparse 参数错
+        if json_out:
+            print(json.dumps({"ok": False, "code": "INVALID_ARGUMENT",
+                              "message": "参数错误（--help 查看用法）",
+                              "data": None, "meta": META},
+                             ensure_ascii=False))
+            return EXIT_USAGE
+        return int(ex.code or EXIT_USAGE)
+    if json_out:
+        print(json.dumps({"ok": rc == 0, "code": code, "message": message,
+                          "data": data, "meta": META}, ensure_ascii=False))
+    else:
+        if rc == 0:
+            print(message)
+            if isinstance(data, dict) and data:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"错误[{code}]: {message}", file=sys.stderr)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

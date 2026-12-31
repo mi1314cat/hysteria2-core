@@ -63,6 +63,7 @@ HY2_DIST_FILES=(
   "presets/profiles.conf:644"
   "presets/_README.md:644"
   "tools/check_preset_install.sh:755"
+  "src/warp.py:644"
 )
 
 # =========================================================
@@ -208,7 +209,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.2.3 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.2.4 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -2891,7 +2892,10 @@ node_delete_core() {
         [[ -e "$f" ]] && pres+=("$f")
     done
     [[ -d "${NODES_OUT_DIR}/${n}" ]] && pres+=("${NODES_OUT_DIR}/${n}")
-    ((${#pres[@]} == 0)) && return 0        # 幂等: 没有任何残留 → 什么都不做
+    if ((${#pres[@]} == 0)); then
+        hy2_warp_prune_node "$n"   # 幂等: 文件没了也要摘 WARP 引用
+        return 0
+    fi
 
     HY2_DEL_EXISTED=true
     mkdir -p /tmp/hy2-node-del-bak
@@ -2919,6 +2923,7 @@ node_delete_core() {
         systemctl daemon-reload 2>/dev/null
     fi
     HY2_DEL_FILES=$(printf '%s,' "${pres[@]}"); HY2_DEL_FILES="${HY2_DEL_FILES%,}"
+    hy2_warp_prune_node "$n"
     return 0
 }
 
@@ -3467,6 +3472,8 @@ client_batch_import_url() {
     printf "粘贴分享 URL (https://.../share/...): "
     read -r url
     [[ "$url" == http://* || "$url" == https://* ]] || { print_error "✗ 不是 http(s) 分享 URL"; return 1; }
+    client_listen_validate "${CLIENT_LAN_IP}:26542" && client_listen_validate "${CLIENT_LAN_IP}:26543" \
+        || { print_error "本地代理监听地址不合法: ${CLIENT_LAN_IP}:26542 (未导入任何节点)"; return 1; }
     local uris; uris=$(fetch_share_uris "$url") || return 1
     local ok=0 fail=0 first="" uri frag name base i gen
     while IFS= read -r uri; do
@@ -3504,6 +3511,80 @@ EOF
     fi
 }
 
+# >>> CLIENT_LISTEN_VALIDATE_BEGIN
+# 客户端 socks5/http listen 校验: host:port / [ipv6]:port / :port, 端口 1-65535。
+# 与 src/warp.py validate_listen_addr 同一套规则 (改一处改两处)。
+# 写前校验: 输错不落盘, 不等切换节点重启才暴露坏 listen。
+client_listen_validate() {  # $1=地址 -> 0 合法 / 1 非法
+    local s="${1:-}" host port
+    [[ -n "$s" ]] || return 1
+    case "$s" in *[[:space:]]*|*://*|*/*) return 1 ;; esac
+    if [[ "$s" == \[* ]]; then
+        [[ "$s" =~ ^\[([0-9A-Fa-f:]+)\]:([0-9]+)$ ]] || return 1
+        host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+        case "$host" in *:*) ;; *) return 1 ;; esac
+    else
+        [[ "$s" =~ ^([^:]*):([0-9]+)$ ]] || return 1
+        host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+        if [[ -n "$host" && ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]]; then
+            return 1
+        fi
+    fi
+    (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+    return 0
+}
+# <<< CLIENT_LISTEN_VALIDATE_END
+
+# 带校验读一个 listen: 空回车=默认; 输错明确提示重输 (最多 3 次), EOF/超次返回 1 不落盘
+client_read_listen() {  # $1=提示 $2=默认值 $3=结果变量名
+    local _prompt="$1" _def="$2" _v="" _try
+    local -n _out="$3"
+    for _try in 1 2 3; do
+        if ! read -p "$_prompt" _v; then
+            echo "" >&2
+            print_error "输入被中断, 已取消导入 (未写入任何配置)"
+            return 1
+        fi
+        _v="${_v:-$_def}"
+        if client_listen_validate "$_v"; then
+            _out="$_v"
+            return 0
+        fi
+        print_error "监听地址不合法: '$_v' (要 host:port, 如 127.0.0.1:1080 / [::1]:1080, 端口 1-65535; 直接回车用默认 $_def)"
+    done
+    print_error "监听地址连续输错, 已取消导入 (未写入任何配置)"
+    return 1
+}
+
+# 代理设置专用读 listen: 纯端口自动补默认 host; 输错重输最多3次, EOF取消不落盘
+client_read_proxy_listen() {  # $1=提示 $2=默认值 $3=默认host $4=结果变量名
+    local _prompt="$1" _def="$2" _host="$3" _v="" _try
+    local -n _out="$4"
+    for _try in 1 2 3; do
+        if ! read -p "$_prompt" _v; then
+            echo "" >&2; print_error "输入被中断, 已取消代理设置 (未写入任何配置)"; return 1
+        fi
+        _v="${_v:-$_def}"
+        [[ "$_v" == *:* ]] || _v="${_host}:${_v}"
+        if client_listen_validate "$_v"; then _out="$_v"; return 0; fi
+        print_error "监听地址不合法: '$_v' (填 host:port 或纯端口, 端口 1-65535; 直接回车用默认 $_def)"
+    done
+    print_error "监听地址连续输错, 已取消代理设置 (未写入任何配置)"; return 1
+}
+
+# 校验节点文件 socks5/http listen (切换/导入共用): 坏值返回1并报错, 不落盘
+client_node_listen_check() {  # $1=yaml文件
+    local _lk _lv
+    while read -r _lk _lv; do
+        [[ -n "$_lv" ]] || continue
+        if ! client_listen_validate "$_lv"; then
+            print_error "节点 $_lk listen 不合法: '$_lv' (要 host:port, 端口 1-65535)"
+            return 1
+        fi
+    done < <(awk '/^socks5:/{s="socks5"} /^http:/{s="http"} /^[A-Za-z]/{if($0!~/^(socks5|http):/)s=""} s&&/^[ \t]+listen:/{print s, $2}' "$1")
+    return 0
+}
+
 # 从 URI 或 yaml 导入节点到客户端
 client_node_import_menu() {
     ensure_client_dirs
@@ -3536,10 +3617,18 @@ client_node_import_menu() {
             local d_s5="${CLIENT_LAN_IP}:26542" d_hp="${CLIENT_LAN_IP}:26543"
             cc_addr_free "$d_s5" || { d_s5=$(cc_find_free "$d_s5"); print_info "默认 socks5 10808 被占用, 已自动调节为空闲端口 $d_s5"; }
             cc_addr_free "$d_hp" || { d_hp=$(cc_find_free "$d_hp"); print_info "默认 http 8080 被占用, 已自动调节为空闲端口 $d_hp"; }
-            read -p "socks5 监听 (默认 $d_s5, 直接回车即用): " s5
-            read -p "http   监听 (默认 $d_hp , 直接回车即用): " hp
-            s5="${s5:-${d_s5}}"; hp="${hp:-${d_hp}}"
-            [[ "${s5:-${CLIENT_LAN_IP}:26542}" == 0.0.0.0:* || "${hp:-${CLIENT_LAN_IP}:26543}" == 0.0.0.0:* ]] && \
+            echo ""
+            echo "---- 本地代理监听 (socks5 / http) ----"
+            local s5="" hp=""
+            client_read_listen "socks5 监听 (默认 $d_s5, 直接回车即用): " "$d_s5" s5 || return 1
+            client_read_listen "http   监听 (默认 $d_hp, 直接回车即用): " "$d_hp" hp || return 1
+            if [[ "$s5" == "$hp" ]]; then
+                print_error "socks5 与 http 监听不能相同: $s5 (未写入任何配置)"
+                return 1
+            fi
+            echo "本地代理: socks5=$s5  http=$hp"
+            echo "------------------------------------"
+            [[ "$s5" == 0.0.0.0:* || "$s5" == :* || "$hp" == 0.0.0.0:* || "$hp" == :* ]] && \
                 print_warning "监听 0.0.0.0 = 本机全接口暴露, 请自行确认!"
             # —— 高级客户端流量设置 (bandwidth/congestion/Chrome Parrot), 空回车=保持链接默认 (parrot on) ——
             local atvb=""
@@ -3607,6 +3696,7 @@ PYEOF
         2)
             read -p "yaml 文件路径: " yp
             [[ -f "$yp" ]] || { print_error "文件不存在: $yp"; return 1; }
+            client_node_listen_check "$yp" || { print_error "未导入, 先改好 yaml 再来"; return 1; }
             cp "$yp" "${CLIENT_NODE_DIR}/${name}.yaml"
             print_ok "节点 $name 已从文件导入";;
         3)
@@ -3851,20 +3941,14 @@ client_ports_edit() {
     cur_hp=$(awk '/^http:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml")
     print_info "当前: socks5=${cur_s5:-未设置}  http=${cur_hp:-未设置}"
     local lanip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    read -p "socks5 监听 [输入: host:port 或纯端口, 默认: ${cur_s5:-${lanip:-127.0.0.1}]:26540}]: " s5
-    read -p "http   监听 [同上, 默认: ${cur_hp:-${lanip:-127.0.0.1}:26541}]: " hp
-    s5="${s5:-${cur_s5:-${lanip:-127.0.0.1}:26540}}"
-    hp="${hp:-${cur_hp:-${lanip:-127.0.0.1}:26541}}"
-    # 规范化: 只输入端口时补 LAN IP (默认, 其他设备可直接连); 端口必须 1-65535 数字
-    _norm_listen() {   # $1 = 输入, $2 = 默认 host
-        local v="$1" h="${2:-127.0.0.1}" p
-        [[ "$v" == *:* ]] || v="${h}:${v}"          # 只有端口 -> 补 host
-        h="${v%%:*}"; p="${v##*:}"
-        [[ "$p" =~ ^[0-9]+$ && $p -ge 1 && $p -le 65535 ]] || { echo "INVALID:$v"; return 1; }
-        echo "$h:$p"
-    }
-    s5=$(_norm_listen "$s5" "${lanip:-127.0.0.1}"); [[ "$s5" == INVALID:* ]] && { print_error "socks5 监听非法: ${s5#INVALID:} (填 host:port 或纯端口)"; return 1; }
-    hp=$(_norm_listen "$hp" "${lanip:-127.0.0.1}"); [[ "$hp" == INVALID:* ]] && { print_error "http 监听非法: ${hp#INVALID:}"; return 1; }
+    local def_host="${lanip:-127.0.0.1}" def_s5 def_hp s5="" hp=""
+    def_s5="$cur_s5"; client_listen_validate "$def_s5" || def_s5="${def_host}:26542"
+    def_hp="$cur_hp"; client_listen_validate "$def_hp" || def_hp="${def_host}:26543"
+    client_read_proxy_listen "socks5 监听 [host:port 或纯端口, 默认: ${def_s5}]: " "$def_s5" "$def_host" s5 || return 1
+    client_read_proxy_listen "http   监听 [host:port 或纯端口, 默认: ${def_hp}]: " "$def_hp" "$def_host" hp || return 1
+    if [[ "$s5" == "$hp" ]]; then
+        print_error "socks5 与 http 监听不能相同: $s5 (未写入任何配置)"; return 1
+    fi
     # 占用预检 (排除 hysteria 自身; 若已占用给候选空闲端口)
     if ! cc_addr_free "$s5"; then
         local alt=$(cc_find_free "$s5")
@@ -4625,6 +4709,7 @@ client_node_switch() {
     ensure_client_dirs
     local n; n=$(client_node_pick) || return 1
     [[ -f "${CLIENT_NODE_DIR}/${n}.yaml" ]] || { print_error "节点文件不存在: ${n}.yaml"; return 1; }
+    client_node_listen_check "${CLIENT_NODE_DIR}/${n}.yaml" || { print_error "已取消切换 (当前节点未改动); 先在代理设置/导入时修好 listen 再切换"; return 1; }
     cp "${CLIENT_NODE_DIR}/${n}.yaml" "${CLIENT_DIR}/current.yaml" || { print_error "切换失败: 复制节点文件出错"; return 1; }
     print_ok "当前节点切换为: $n"
     client_write_lan_mihomo >/dev/null 2>&1 && print_info "已更新 LAN mihomo 文件: ${CLIENT_DIR}/out/mihomo-lan-hy2.yaml"
@@ -6757,10 +6842,11 @@ server_menu() {
   ${GREEN}8.${PLAIN} 流量统计 (trafficStats 开关/状态)
   ${GREEN}9.${PLAIN} 一键部署 (安装内核 + 默认节点 + 启动)
   ${GREEN}10.${PLAIN} Realms P2P 中转 (无公网 IP 场景)
+  ${GREEN}11.${PLAIN} WARP 管理 (warp-core 可选增强: 标记/域名/落地出口)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-10]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-11]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -6773,6 +6859,7 @@ server_menu() {
             8) traffic_stats_menu ;;
             9) one_click_deploy ;;
             10) realms_menu ;;
+            11) warp_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -6860,6 +6947,34 @@ diag_menu() {
         esac
         echo && read -p "按回车键继续..." && echo
     done
+}
+
+# ========= WARP 管理 (warp-core 可选增强, 唯一实现 src/warp.py) =========
+hy2_warp_py() {
+    local d
+    d="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+    if [[ -f "$INSTALL_DIR/src/warp.py" ]]; then printf '%s' "$INSTALL_DIR/src/warp.py"
+    elif [[ -n "$d" && -f "$d/src/warp.py" ]]; then printf '%s' "$d/src/warp.py"
+    else return 1; fi
+}
+
+warp_menu() {
+    local py
+    if ! py=$(hy2_warp_py); then
+        print_warning "WARP 接入模块 src/warp.py 不在安装根 (更新面板后重试); 建节点不受影响走原出口"
+        return 1
+    fi
+    INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" python3 "$py" menu
+}
+
+# 删节点后摘 WARP 标记/落地引用并同步拥有段; 失败只警告不挡删除 (status 会报 stale)
+hy2_warp_prune_node() {  # $1=节点名
+    local py
+    py=$(hy2_warp_py) || return 0
+    [[ -f "$INSTALL_DIR/warp.json" ]] || return 0
+    INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" \
+        python3 "$py" prune-node "$1" --json >/dev/null 2>&1 \
+        || print_warning "WARP 引用摘除未完成 (节点 $1); 跑 kctl warp status 查看, cleanup 可清理"
 }
 
 # ========= 服务端分流 (ACL + Outbounds) =========
