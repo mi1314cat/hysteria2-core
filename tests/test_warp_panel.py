@@ -59,6 +59,10 @@ class WarpPanelTest(unittest.TestCase):
         self.assertNotIn("True", out)
         self.assertNotIn("False", out)
         self.assertNotIn("fail-open=", out)
+        # 样式照服务端主菜单: 分隔线 / 绿色标题 / 两空格缩进
+        self.assertIn("  ----------------------", out)
+        self.assertIn("\033[32mWARP 管理\033[0m", out)
+        self.assertNotIn("landing-failover", out)
 
     def test_rotate_before_after_persisted(self):
         ips = iter(["198.51.100.7", "198.51.100.99"])
@@ -124,6 +128,26 @@ class WarpPanelTest(unittest.TestCase):
             warp.print_warp_status(st)
         self.assertIn("标记节点实际出口 IP: 203.0.113.9", buf.getvalue())
         self.assertIn("不是 WARP，当前走直连", buf.getvalue())
+
+    def test_menu_style_like_server_menu(self):
+        # 菜单编号带点逐行, 不挤一行; 提示语同主菜单
+        with mock.patch.object(warp, "status_data", return_value={
+                "installed": True, "registered": True, "enabled": True,
+                "marked_nodes": [], "pending_nodes": [], "domains": [],
+                "landing_nodes": {}, "fail_open": True,
+                "auto_install": True, "feeder": {"running": True},
+                "watchdog": {"running": True}, "warnings": [],
+                "egress": {}}), \
+             mock.patch("builtins.input", return_value="0") as inp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                warp.warp_menu(self.env)
+        out = buf.getvalue()
+        for n in range(1, 13):
+            self.assertIn(f"\033[32m{n}.\033[0m", out)
+        self.assertIn("\033[32m0.\033[0m 返回", out)
+        self.assertEqual(inp.call_args[0][0], "请输入选项 [0-12]: ")
+        self.assertNotIn("1 刷新", out)
 
     def test_cli_rotate_parser(self):
         args = warp.build_parser().parse_args(["rotate", "--json"])

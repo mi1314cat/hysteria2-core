@@ -1347,9 +1347,6 @@ def status_data(env):
     if pending:
         warnings.append(f"WARP 待定节点（当前走直连，装好 warp-core 后在"
                         f"节点出口里重新选 WARP 生效）: {pending}")
-    if data["landing_failover"]:
-        warnings.append("landing-failover 默认开但 HY2 不支持落地故障切 WARP"
-                        "（开启明确报错）；落地优先本身生效，落地坏时不通不泄漏")
     feeder = feeder_status(env, data)
     egress = egress_data(env, data, info, feeder)
     if marked and egress.get("actual_warp") == "off":
@@ -1646,51 +1643,69 @@ def _yn(v):
 def _onoff(v):
     return "开" if v else "关"
 
+GREEN = "\033[32m"
+PLAIN = "\033[0m"
+
 def print_warp_status(st):
+    # 样式照面板服务端主菜单: 绿色标题 / 分隔线 / 编号带点 / 括号说明
     eg = st.get("egress") or {}
-    print("\nWARP 管理")
-    print(f" 状态: {'已安装' if st['installed'] else '未安装'} · "
+    print(f"\n  {GREEN}WARP 管理{PLAIN} (标记节点走 WARP 出口, 其余走原出口)")
+    print("  ----------------------")
+    print(f"  状态: {'已安装' if st['installed'] else '未安装'} · "
           f"{'已注册' if st['registered'] else '未注册'} · "
           f"{'已启用' if st['enabled'] else '未启用'}")
-    print(f" 当前 WARP 出口 IP: {eg.get('warp_ip') or '未测到'}"
-          + (f"（warp={eg['warp_on']}"
-             + (f"，{eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
-             + "）" if eg.get("warp_ip") else
-             f"（{eg.get('warp_probe_error') or '未实测'}）"))
+    print(f"  当前 WARP 出口 IP: {eg.get('warp_ip') or '未测到'}"
+          + (f" (warp={eg['warp_on']}"
+             + (f", {eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
+             + ")" if eg.get("warp_ip") else
+             f" ({eg.get('warp_probe_error') or '未实测'})"))
     if st.get("marked_nodes"):
-        print(f" 标记节点实际出口 IP: {eg.get('actual_ip') or '未测到'}"
-              + (f"（warp={eg['actual_warp']}）" if eg.get("actual_ip") else
-                 f"（{eg.get('actual_probe_error') or '未实测'}）")
+        print(f"  标记节点实际出口 IP: {eg.get('actual_ip') or '未测到'}"
+              + (f" (warp={eg['actual_warp']})" if eg.get("actual_ip") else
+                 f" ({eg.get('actual_probe_error') or '未实测'})")
               + ("  ⚠ 不是 WARP，当前走直连" if eg.get("actual_warp") == "off"
                  else ""))
-    print(f" 上次 WARP 出口 IP: {eg.get('previous_warp_ip') or '无记录'}")
-    print(f" 原出口 IP（直连）: {eg.get('direct_ip') or '未测到'}")
+    print(f"  上次 WARP 出口 IP: {eg.get('previous_warp_ip') or '无记录'}")
+    print(f"  原出口 IP（直连）: {eg.get('direct_ip') or '未测到'}"
+          + ("" if eg.get("direct_ip") else
+             f" ({eg.get('direct_probe_error') or '未实测'})"))
     lr = eg.get("last_rotate") or {}
     if lr:
-        print(f" 上次换 IP: {lr.get('before_ip') or '?'} -> "
-              f"{lr.get('after_ip') or '?'}（{lr.get('at') or ''}）")
-    print(f" 走 WARP 的节点: {', '.join(st['marked_nodes']) or '无'}")
+        print(f"  上次换 IP: {lr.get('before_ip') or '?'} -> "
+              f"{lr.get('after_ip') or '?'} ({lr.get('at') or ''})")
+    print(f"  走 WARP 的节点: {', '.join(st['marked_nodes']) or '无'}")
     if st.get("pending_nodes"):
-        print(f" 待定节点（当前直连）: {', '.join(st['pending_nodes'])}")
-    print(f" 走 WARP 的域名: {', '.join(st['domains']) or '无'}")
-    print(f" 落地节点: {', '.join(sorted(st['landing_nodes'])) or '无'}")
-    print(f" WARP 坏时回直连: {_onoff(st['fail_open'])} · "
+        print(f"  待定节点 (当前直连): {', '.join(st['pending_nodes'])}")
+    print(f"  走 WARP 的域名: {', '.join(st['domains']) or '无'}")
+    print(f"  落地节点: {', '.join(sorted(st['landing_nodes'])) or '无'}")
+    print(f"  WARP 坏时回直连: {_onoff(st['fail_open'])} · "
           f"自动安装: {_onoff(st['auto_install'])} · "
           f"转发进程: {'运行中' if st['feeder']['running'] else '未运行'} · "
           f"健康监测: {'运行中' if st['watchdog']['running'] else '未运行'}")
     for w in st["warnings"]:
-        print(f" 提示: {w}")
+        print(f"  提示: {w}")
 
 def warp_menu(env):
     while True:
         st = status_data(env)
         print_warp_status(st)
-        print(" 1 刷新状态/IP  2 换 WARP 出口 IP  3 标记节点走 WARP  4 取消标记")
-        print(" 5 添加域名走 WARP  6 删除域名  7 设置落地(socks5)  8 取消落地")
-        print(" 9 WARP坏时回直连 开关  10 自动安装 开关  11 卸载检查")
-        print(" 12 清理全部引用回直连  0 返回")
+        print("  ----------------------")
+        print(f"  {GREEN}1.{PLAIN} 刷新状态 / IP")
+        print(f"  {GREEN}2.{PLAIN} 换 WARP 出口 IP  (换后显示新旧对比)")
+        print(f"  {GREEN}3.{PLAIN} 标记节点走 WARP")
+        print(f"  {GREEN}4.{PLAIN} 取消标记  (恢复原出口)")
+        print(f"  {GREEN}5.{PLAIN} 添加域名走 WARP")
+        print(f"  {GREEN}6.{PLAIN} 删除域名")
+        print(f"  {GREEN}7.{PLAIN} 设置落地出口  (socks5)")
+        print(f"  {GREEN}8.{PLAIN} 取消落地出口")
+        print(f"  {GREEN}9.{PLAIN} WARP 坏时回直连  (开关)")
+        print(f"  {GREEN}10.{PLAIN} 自动安装  (开关)")
+        print(f"  {GREEN}11.{PLAIN} 卸载检查")
+        print(f"  {GREEN}12.{PLAIN} 清理全部引用  (全部恢复直连)")
+        print(f"  {GREEN}0.{PLAIN} 返回")
+        print("  ----------------------")
         try:
-            choice = input("请选择: ").strip()
+            choice = input("请输入选项 [0-12]: ").strip()
         except EOFError:
             print()
             return EXIT_OK
