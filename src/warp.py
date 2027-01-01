@@ -132,7 +132,7 @@ def default_state():
             "fail_open": True, "landing_failover": True,
             "auto_install": True, "landing_nodes": {},
             "feeder_port": 19093, "probe_port": 19094, "clash_port": 19095,
-            "clash_secret": "", "ip_history": {}}
+            "clash_secret": "", "ip_history": {}, "recovery": {}}
 
 
 def normalize_domain(raw):
@@ -253,6 +253,8 @@ def normalize_state(data, env=None):
         out["clash_secret"] = str(data.get("clash_secret") or "")
         hist = data.get("ip_history") or {}
         out["ip_history"] = hist if isinstance(hist, dict) else {}
+        rec = data.get("recovery") or {}
+        out["recovery"] = rec if isinstance(rec, dict) else {}
         for k in ("feeder_port", "probe_port", "clash_port"):
             try:
                 v = int(data.get(k) or out[k])
@@ -1155,6 +1157,17 @@ def reconcile(env, no_restart=False, provider=None):
             "domains": data["domains"],
             "landing_nodes": sorted(data["landing_nodes"])}
     if healthy:
+        # 进程在跑 != 隧道通：有标记时实测实际出口，off 就自动恢复
+        if data["marked_nodes"] and env.e.get("HY2_WARP_PROBE") != "0" \
+                and env.e.get("HY2_WARP_AUTO_RECOVER") != "0":
+            eg = egress_data(env, data, info, feeder)
+            if eg.get("actual_warp") != "on":
+                rec = recover_warp(env, no_restart=no_restart)
+                return {**base, "reconciled": True,
+                        "healed": bool(rec.get("recovered")),
+                        "already_ok": False, "recovery": rec,
+                        "feeder": feeder_status(env, load_state(env)),
+                        "watchdog": watchdog_status(env)}
         return {**base, "reconciled": True, "healed": False,
                 "already_ok": True, "feeder": feeder, "watchdog": watchdog}
     ensure_info, warning = None, None
@@ -1184,6 +1197,27 @@ def _masked_landing(data):
 
 # ------------------------------------------------------------------ 出口 IP
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+def humanize_probe_error(raw):
+    """probe 原始异常 -> 人话。原始串只进 error_raw，不直接糊用户脸上。"""
+    t = str(raw or "")
+    low = t.lower()
+    if "探测已关" in t or "未实测" in t or "无 curl" in t:
+        return t
+    if "handshake" in low and ("timed out" in low or "timeout" in low):
+        return "WARP 隧道连不上（握手超时，多为网络 UDP 出站被拦或 WARP 入口暂时不可达）"
+    if "timed out" in low or "timeout" in low or "curl: (28)" in low:
+        return "连接 WARP 超时（隧道没通或入口不可达）"
+    if "connection refused" in low or "curl: (7)" in low:
+        return "本地转发口连不上（转发进程可能没在监听）"
+    if "name or service not known" in low or "temporary failure in name" in low \
+            or "curl: (6)" in low:
+        return "域名解析失败（本机 DNS 暂时不可用）"
+    if "ssl" in low or "certificate" in low or "curl: (35)" in low:
+        return "加密连接失败（隧道没通时常见）"
+    if "trace 无 ip" in t:
+        return "出口检测没返回 IP（隧道可能没通）"
+    return "出口检测失败（隧道可能没通）"
 
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1215,7 +1249,8 @@ def _trace_probe(env, proxy_port=None):
                 "error": None, "checked_at": _now()}
     except Exception as ex:
         return {"ip": None, "warp": None, "loc": None, "colo": None,
-                "error": f"{type(ex).__name__}: {ex}"[:200],
+                "error": humanize_probe_error(f"{type(ex).__name__}: {ex}"),
+                "error_raw": f"{type(ex).__name__}: {ex}"[:200],
                 "checked_at": _now()}
 
 def _trace_probe_socks(env, socks_port):
@@ -1242,7 +1277,8 @@ def _trace_probe_socks(env, socks_port):
                 "error": None, "checked_at": _now()}
     except Exception as ex:
         return {"ip": None, "warp": None, "loc": None, "colo": None,
-                "error": f"{type(ex).__name__}: {ex}"[:200],
+                "error": humanize_probe_error(f"{type(ex).__name__}: {ex}"),
+                "error_raw": f"{type(ex).__name__}: {ex}"[:200],
                 "checked_at": _now()}
 
 def egress_data(env, data, info, feeder):
@@ -1276,13 +1312,15 @@ def egress_data(env, data, info, feeder):
             "warp_loc": (warp_probe or {}).get("loc"),
             "warp_colo": (warp_probe or {}).get("colo"),
             "warp_probe_error": (warp_probe or {}).get(
-                "error", "feeder 未运行，未实测"),
+                "error", "转发进程未运行，未实测"),
+            "warp_probe_error_raw": (warp_probe or {}).get("error_raw"),
             "actual_ip": (actual_probe or {}).get("ip"),
             "actual_warp": (actual_probe or {}).get("warp"),
             "actual_loc": (actual_probe or {}).get("loc"),
             "actual_colo": (actual_probe or {}).get("colo"),
             "actual_probe_error": (actual_probe or {}).get(
-                "error", "feeder 未运行，未实测"),
+                "error", "转发进程未运行，未实测"),
+            "actual_probe_error_raw": (actual_probe or {}).get("error_raw"),
             "direct_ip": direct_probe.get("ip"),
             "direct_probe_error": direct_probe.get("error"),
             "previous_warp_ip": hist.get("previous_warp_ip"),
@@ -1326,6 +1364,135 @@ def rotate_warp(env, no_restart=False):
                  "changed": hist["last_rotate"]["changed"],
                  "egress": after, "rotate": result, "apply": report}
 
+# ------------------------------------------------------------------ 自动恢复
+def _selector_switch(env, data, value="warp"):
+    """经 Clash API 把 feeder selector 切回 warp（watchdog 切直连后
+    若它自己切不回，实际出口会一直 off，隧道通了也没用）。"""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{data['clash_port']}/proxies/warp-fallback",
+        data=json.dumps({"name": value}).encode(), method="PUT",
+        headers={"Content-Type": "application/json"})
+    if data.get("clash_secret"):
+        req.add_header("Authorization", f"Bearer {data['clash_secret']}")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        r.read()
+    return True
+
+
+def _egress_now(env, data):
+    return egress_data(env, load_state(env), detect(env),
+                       feeder_status(env, data))
+
+
+def _wait_actual_on(env, data, wait_s):
+    """等实际出口变 warp=on（watchdog 防抖/隧道握手都要几秒）。"""
+    eg = _egress_now(env, data)
+    deadline = time.time() + max(0, wait_s)
+    while eg.get("actual_warp") != "on" and time.time() < deadline:
+        time.sleep(2)
+        eg = _egress_now(env, data)
+    return eg
+
+
+def recover_warp(env, no_restart=False, force=False):
+    """实际出口 warp=off/测不到时自动恢复，有限步不死循环：
+    1) 隧道通但 selector 卡直连 -> 切回 warp
+    2) 重建 feeder 重连（重解析 WARP 入口、重握手）
+    3) rotate 换账号/入口再重建
+    每步复测实际出口，通了就停；全失败明说人话原因+下一步。
+    自动触发带冷却（默认 900 秒，HY2_WARP_RECOVER_COOLDOWN 可调，
+    HY2_WARP_AUTO_RECOVER=0 关）；手动 warp recover / 菜单修复 force。"""
+    data = load_state(env)
+    nodes = list_nodes(env)
+    marked = [m for m in data["marked_nodes"] if m in nodes]
+    if not marked and not data["domains"]:
+        return {"recovered": False, "needed": False,
+                "reason": "没有走 WARP 的节点/域名，无需恢复"}
+    info = detect(env)
+    if not (info["installed"] and info["registered"]):
+        return {"recovered": False, "needed": True,
+                "reason": "WARP 还没装好/没注册，先在节点出口里重新选一次 WARP 自动安装"}
+    eg = _egress_now(env, data)
+    if eg.get("actual_warp") == "on":
+        return {"recovered": True, "needed": False, "egress": eg,
+                "reason": "实际出口已是 WARP，无需恢复"}
+    if env.e.get("HY2_WARP_PROBE") == "0":
+        return {"recovered": False, "needed": True, "egress": eg,
+                "reason": "出口探测已关，无法判断是否走 WARP，未自动恢复"}
+    rec = dict(data.get("recovery") or {})
+    cooldown = int(env.e.get("HY2_WARP_RECOVER_COOLDOWN") or 900)
+    if not force and rec.get("last_at") and \
+            time.time() - float(rec["last_at"]) < cooldown:
+        return {"recovered": False, "needed": True, "egress": eg,
+                "cooldown": True,
+                "reason": f"刚自动恢复过仍未通，{cooldown // 60} 分钟内不重复折腾；"
+                          "可在 WARP 管理选「修复 WARP 出口」立即重试"}
+    wait_s = int(env.e.get("HY2_WARP_RECOVER_WAIT") or 20)
+    steps = []
+
+    def finish(ok, eg, reason):
+        data2 = load_state(env)
+        data2["recovery"] = {"last_at": time.time(), "last_ok": ok,
+                             "last_reason": reason,
+                             "attempts_total": int(rec.get("attempts_total") or 0) + 1}
+        try:
+            save_state(env, data2)
+        except Exception:
+            pass
+        return {"recovered": ok, "needed": True, "steps": steps,
+                "egress": eg, "reason": reason}
+
+    # 1) 隧道通（probe 口 on）但实际 off = selector 卡直连
+    if eg.get("warp_on") == "on" and data["fail_open"]:
+        try:
+            _selector_switch(env, data, "warp")
+            steps.append("切回 WARP 出口（之前被自动切到直连后没切回来）")
+            eg = _wait_actual_on(env, data, wait_s)
+            if eg.get("actual_warp") == "on":
+                return finish(True, eg, "已切回 WARP，实际出口恢复")
+        except Exception as ex:
+            steps.append(f"切回 WARP 出口失败（{humanize_probe_error(ex)}）")
+    # 2) 重建 feeder 重连
+    try:
+        apply_state(env, load_state(env), no_restart=no_restart)
+        steps.append("重启转发进程重新连接 WARP")
+        eg = _wait_actual_on(env, data, wait_s)
+        if eg.get("actual_warp") == "on":
+            return finish(True, eg, "重连后实际出口已恢复 WARP")
+        if eg.get("warp_on") == "on" and data["fail_open"]:
+            try:
+                _selector_switch(env, data, "warp")
+                eg = _wait_actual_on(env, data, wait_s)
+                if eg.get("actual_warp") == "on":
+                    return finish(True, eg, "重连后已切回 WARP，实际出口恢复")
+            except Exception:
+                pass
+    except Exception as ex:
+        steps.append(f"重启转发进程失败（{getattr(ex, 'message', ex)}）")
+    # 3) rotate 换账号/入口
+    try:
+        rotate_warp(env, no_restart=no_restart)
+        steps.append("换 WARP 入口（新账号重新连接）")
+        eg = _wait_actual_on(env, data, wait_s)
+        if eg.get("actual_warp") == "on":
+            return finish(True, eg, "换入口后实际出口已恢复 WARP")
+        if eg.get("warp_on") == "on" and data["fail_open"]:
+            try:
+                _selector_switch(env, data, "warp")
+                eg = _wait_actual_on(env, data, wait_s)
+                if eg.get("actual_warp") == "on":
+                    return finish(True, eg, "换入口后已切回 WARP，实际出口恢复")
+            except Exception:
+                pass
+    except Exception as ex:
+        steps.append(f"换 WARP 入口失败（{getattr(ex, 'message', ex)}）")
+    why = eg.get("warp_probe_error") or eg.get("actual_probe_error") or "隧道没通"
+    return finish(False, eg,
+                  f"自动恢复没成功：{why}。下一步：确认这台机器 UDP 出站没被拦"
+                  "（家里网络/防火墙常见），稍后在 WARP 管理选「修复 WARP 出口」重试；"
+                  "仍不行把 WARP 管理页截图发回排查")
+
+
 def status_data(env):
     data = load_state(env)
     info = detect(env)
@@ -1349,11 +1516,32 @@ def status_data(env):
                         f"节点出口里重新选 WARP 生效）: {pending}")
     feeder = feeder_status(env, data)
     egress = egress_data(env, data, info, feeder)
-    if marked and egress.get("actual_warp") == "off":
+    recovery = None
+    # 生产环境发现实际没走 WARP 就当场自动恢复（带冷却），不只报警；
+    # 非生产/探测关/HY2_WARP_AUTO_RECOVER=0 不触发，status 保持只读
+    if (marked and egress.get("actual_warp") != "on"
+            and env.production
+            and env.e.get("HY2_WARP_AUTO_RECOVER") != "0"
+            and env.e.get("HY2_WARP_PROBE") != "0"
+            and info["installed"] and info["registered"]):
+        try:
+            recovery = recover_warp(env)
+            egress = recovery.get("egress") or egress
+            feeder = feeder_status(env, load_state(env))
+        except Exception as ex:
+            recovery = {"recovered": False,
+                        "reason": f"自动恢复出错：{getattr(ex, 'message', ex)}"}
+    if recovery and recovery.get("recovered") and recovery.get("needed"):
+        warnings.append("已自动恢复 WARP 出口：" + str(recovery.get("reason")))
+    elif marked and egress.get("actual_warp") == "off":
         warnings.append(
-            "⚠ 标记节点实际出口不是 WARP（实测 warp=off，当前走直连）："
-            "多为 WARP 连不上被 fail-open 切回直连，或 feeder 未生效；"
-            "查 journalctl -u hy2-warp-feeder 与 WARP 管理页实际出口行")
+            "⚠ 标记节点实际出口不是 WARP，当前走直连："
+            + str((recovery or {}).get("reason")
+                  or ("WARP 隧道是通的，但出口被切到直连后没切回来"
+                      if egress.get("warp_on") == "on"
+                      else egress.get("warp_probe_error")
+                      or "WARP 隧道没通"))
+            + "；可在 WARP 管理选「修复 WARP 出口」立即重试")
     elif marked and not egress.get("actual_ip"):
         warnings.append(
             "⚠ 标记节点实际出口未测到（"
@@ -1371,6 +1559,7 @@ def status_data(env):
             "state_path": str(env.state_path),
             "feeder": feeder,
             "egress": egress,
+            "recovery": recovery,
             "watchdog": watchdog_status(env), "warnings": warnings}
 
 
@@ -1399,6 +1588,13 @@ def cmd_warp(env, args):
     if action == "rotate":
         msg, d = rotate_warp(env, no_restart=no_restart)
         return EXIT_OK, "OK", msg, d
+    if action == "recover":
+        d = recover_warp(env, no_restart=no_restart, force=True)
+        ok = bool(d.get("recovered")) or not d.get("needed")
+        msg = ("；".join(d.get("steps") or []) + "；" if d.get("steps") else "") \
+            + str(d.get("reason") or "")
+        return (EXIT_OK if ok else EXIT_FAIL,
+                "OK" if ok else "WARP_RECOVER_FAILED", msg, d)
     if action == "reconcile":
         d = reconcile(env, no_restart=no_restart)
         msg = ("原 WARP 标记已自动恢复" if d.get("healed")
@@ -1766,10 +1962,11 @@ def warp_menu(env):
         print(f"  {GREEN}10.{PLAIN} 自动安装  (开关)")
         print(f"  {GREEN}11.{PLAIN} 卸载检查")
         print(f"  {GREEN}12.{PLAIN} 清理全部引用  (全部恢复直连)")
+        print(f"  {GREEN}13.{PLAIN} 修复 WARP 出口  (实际没走 WARP 时自动重连/换入口)")
         print(f"  {GREEN}0.{PLAIN} 返回")
         print("  ----------------------")
         try:
-            choice = input("请输入选项 [0-12]: ").strip()
+            choice = input("请输入选项 [0-13]: ").strip()
         except EOFError:
             print()
             return EXIT_OK
@@ -1832,6 +2029,8 @@ def warp_menu(env):
                     "off" if cur else "on")
             elif choice == "11":
                 run("uninstall-check")
+            elif choice == "13":
+                run("recover")
             elif choice == "12":
                 if input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
                     run("cleanup")
@@ -1852,7 +2051,7 @@ def build_parser():
     p.add_argument("--no-restart", action="store_true",
                    help="只写配置不重启节点（测试/批量）")
     sub = p.add_subparsers(dest="action")
-    for name in ("status", "ensure", "reconcile", "cleanup", "uninstall-check", "rotate", "menu"):
+    for name in ("status", "ensure", "reconcile", "cleanup", "uninstall-check", "rotate", "recover", "menu"):
         sub.add_parser(name)
     sp = sub.add_parser("mark")
     sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
@@ -1890,8 +2089,8 @@ def main(argv=None, env=None):
         args = parser.parse_args(argv)
         if not args.action:
             raise WarpError("INVALID_ARGUMENT",
-                            "warp 需要 status|ensure|reconcile|mark|landing|domain|"
-                            "fail-open|landing-failover|auto-install|cleanup|rotate|"
+                            "warp 需要 status|ensure|reconcile|recover|mark|landing|domain|"
+                            "fail-open|landing-failover|auto-install|cleanup|rotate|recover|"
                             "uninstall-check|watchdog|menu", EXIT_USAGE)
         if args.action == "menu":
             return warp_menu(env)

@@ -153,10 +153,10 @@ class WarpPanelTest(unittest.TestCase):
             with redirect_stdout(buf):
                 warp.warp_menu(self.env)
         out = buf.getvalue()
-        for n in range(1, 13):
+        for n in range(1, 14):
             self.assertIn(f"\033[32m{n}.\033[0m", out)
         self.assertIn("\033[32m0.\033[0m 返回", out)
-        self.assertEqual(inp.call_args[0][0], "请输入选项 [0-12]: ")
+        self.assertEqual(inp.call_args[0][0], "请输入选项 [0-13]: ")
         self.assertNotIn("1 刷新", out)
 
     def _menu_status(self, **kw):
@@ -221,6 +221,122 @@ class WarpPanelTest(unittest.TestCase):
         self.assertIn("没有走 WARP 的节点", plain)
         self.assertIn("没有走 WARP 的域名", plain)
         self.assertIn("没有设置落地出口的节点", plain)
+
+    def test_probe_error_humanized(self):
+        raw = ("URLError: <urlopen error _ssl.c:1012: "
+               "The handshake operation timed out>")
+        out = warp.humanize_probe_error(raw)
+        self.assertIn("握手超时", out)
+        self.assertNotIn("URLError", out)
+        self.assertNotIn("_ssl", out)
+        self.assertIn("转发口", warp.humanize_probe_error(
+            "URLError: <urlopen error [Errno 111] Connection refused>"))
+
+    def _recover_env(self):
+        self.env.e["HY2_WARP_RECOVER_WAIT"] = "0"
+        return self.env
+
+    def test_recover_feeder_restart_heals(self):
+        # 隧道断(probe 超时/actual off) -> 重启 feeder 后 actual on, 不 rotate
+        state = {"on": False}
+        def fake_probe(env, proxy_port=None):
+            if proxy_port:
+                return ({"ip": "198.51.100.7", "warp": "on", "loc": "JP",
+                         "colo": "NRT", "error": None, "checked_at": "t"}
+                        if state["on"] else
+                        {"ip": None, "warp": None, "loc": None, "colo": None,
+                         "error": warp.humanize_probe_error(
+                             "URLError: handshake timed out"),
+                         "checked_at": "t"})
+            return {"ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        def fake_socks(env, port):
+            return ({"ip": "198.51.100.7", "warp": "on", "loc": "JP",
+                     "colo": "NRT", "error": None, "checked_at": "t"}
+                    if state["on"] else
+                    {"ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                     "colo": "NRT", "error": None, "checked_at": "t"})
+        def fake_apply(env, data, provider=None, no_restart=False):
+            state["on"] = True
+            return {"applied": True}
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe", side_effect=fake_probe), \
+             mock.patch.object(warp, "_trace_probe_socks",
+                               side_effect=fake_socks), \
+             mock.patch.object(warp, "apply_state", side_effect=fake_apply), \
+             mock.patch.object(warp, "rotate_warp") as rot:
+            d = warp.recover_warp(self._recover_env(), force=True)
+        self.assertTrue(d["recovered"])
+        self.assertEqual(d["egress"]["actual_warp"], "on")
+        rot.assert_not_called()
+
+    def test_recover_rotate_after_restart_fails_and_cooldown(self):
+        # 重启仍 off -> rotate 后 on; 失败路径人话+冷却不重复
+        state = {"on": False}
+        def fake_probe(env, proxy_port=None):
+            if proxy_port and not state["on"]:
+                return {"ip": None, "warp": None, "loc": None, "colo": None,
+                        "error": "WARP 隧道连不上（握手超时）",
+                        "checked_at": "t"}
+            return {"ip": "198.51.100.7" if proxy_port else "203.0.113.9",
+                    "warp": "on" if proxy_port else "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        def fake_socks(env, port):
+            return {"ip": "198.51.100.7" if state["on"] else "203.0.113.9",
+                    "warp": "on" if state["on"] else "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        def fake_rotate(env, no_restart=False):
+            state["on"] = True
+            return "ok", {}
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe", side_effect=fake_probe), \
+             mock.patch.object(warp, "_trace_probe_socks",
+                               side_effect=fake_socks), \
+             mock.patch.object(warp, "apply_state",
+                               return_value={"applied": True}), \
+             mock.patch.object(warp, "rotate_warp", side_effect=fake_rotate):
+            d = warp.recover_warp(self._recover_env(), force=True)
+        self.assertTrue(d["recovered"])
+        self.assertTrue(any("换 WARP 入口" in x for x in d["steps"]))
+
+    def test_recover_all_fail_human_next_step(self):
+        def fake_probe(env, proxy_port=None):
+            if proxy_port:
+                return {"ip": None, "warp": None, "loc": None, "colo": None,
+                        "error": warp.humanize_probe_error(
+                            "URLError: <urlopen error _ssl.c:1012: "
+                            "The handshake operation timed out>"),
+                        "checked_at": "t"}
+            return {"ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe", side_effect=fake_probe), \
+             mock.patch.object(warp, "_trace_probe_socks", return_value={
+                 "ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                 "colo": "NRT", "error": None, "checked_at": "t"}), \
+             mock.patch.object(warp, "apply_state",
+                               return_value={"applied": True}), \
+             mock.patch.object(warp, "rotate_warp",
+                               return_value=("ok", {})):
+            d = warp.recover_warp(self._recover_env(), force=True)
+            self.assertFalse(d["recovered"])
+            self.assertIn("UDP 出站", d["reason"])
+            self.assertNotIn("URLError", d["reason"])
+            # 非 force 立即再来应被冷却挡住, 不重复 rotate
+            d2 = warp.recover_warp(self.env)
+            self.assertTrue(d2.get("cooldown"))
 
     def test_cli_rotate_parser(self):
         args = warp.build_parser().parse_args(["rotate", "--json"])

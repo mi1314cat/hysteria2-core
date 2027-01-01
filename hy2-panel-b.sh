@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.11 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.12 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -13871,8 +13871,8 @@ cmds = {
     # ---- WARP 可选增强（唯一实现 src/warp.py；只调用 warp-core CLI）----
     "warp.status": {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
-        "options": [], "readonly": True, "root_required": False,
-        "restarts_service": False,
+        "options": [], "readonly": False, "root_required": False,
+        "restarts_service": True,
         "note": "warp-core 安装/注册/标记/域名/落地/feeder/watchdog 状态，含 egress"
                 " 当前 WARP 出口 IP（trace 实测 warp=on）/原出口 IP/上次 IP/上次换 IP；没装时"
                 " warnings 明确提示未安装、建节点正常走原出口，不假成功。",
@@ -13883,6 +13883,13 @@ cmds = {
         "note": "换 WARP 出口 IP：记旧 IP→warp-core rotate→重建 feeder→trace 复测，"
                 "回执 before_ip/after_ip/changed 与 egress 新旧对比；"
                 "未安装/未注册明确 WARP_NOT_INSTALLED 不假成功。",
+    },
+    "warp.recover": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "note": "实际出口 warp=off/测不到时自动恢复：切回 selector→重启 feeder 重连→"
+                "rotate 换入口，有限步每步复测；生产 status/reconcile 发现 off 自动触发"
+                "（冷却 900 秒，HY2_WARP_AUTO_RECOVER=0 关），失败回人话原因+下一步不假成功。",
     },
     "warp.ensure": {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
