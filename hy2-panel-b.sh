@@ -49,7 +49,11 @@ CORE_ARCH=$(arch)
 
 # 配置目录 (在 /root/catmi 下为本脚本单独建立)
 # 允许外部覆盖: hy2-panel-b.sh 用 HY2_ROOT 做伪根回归测试时把产物也收进伪根, 生产环境不设置=原值。
-INSTALL_DIR="${INSTALL_DIR:-/root/catmi/hy2}"
+if [[ -n "${HY2_ROOT:-}" && -z "${INSTALL_DIR:-}" ]]; then
+    INSTALL_DIR="$HY2_ROOT/root/catmi/hy2"
+else
+    INSTALL_DIR="${INSTALL_DIR:-/root/catmi/hy2}"
+fi
 
 # =========================================================
 # 无交互预设安装产物 (install-preset.sh / presets/ / tools/check_preset_install.sh)
@@ -76,7 +80,11 @@ HY2_DIST_FILES=(
 # hy2-panel-b.sh 在 HY2_ROOT 伪根下调用机器入口时把它指向 $HY2_ROOT/etc/hysteria。
 # ★ 不允许把生产节点搬到别的目录: catmihy2 / 包提供的 @ 模板 / 卸载流程都写死 /etc/hysteria。
 # =========================================================
-HY2_ETC="${HY2_ETC:-/etc/hysteria}"
+if [[ -n "${HY2_ROOT:-}" && -z "${HY2_ETC:-}" ]]; then
+    HY2_ETC="$HY2_ROOT/etc/hysteria"
+else
+    HY2_ETC="${HY2_ETC:-/etc/hysteria}"
+fi
 
 # =========================================================
 # 带宽参数 (唯一持久化默认值源; 单位 Mbps, 数值型)
@@ -213,7 +221,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.14 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.15 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -1930,16 +1938,24 @@ cert_key_type() {
 }
 
 # ========= 带宽输入: 接受 bps/kbps/mbps/gbps (1000 进制, 官方语义), 空为未设置 =========
-bw_read_field() { # $1=字段名(Up_BAND/…) $2=提示默认值
+bw_read_field() { # $1=字段名 $2=提示默认值 → stdout=值; rc 0=ok 1=EOF 2=取消
+    # 在 $() 里调用: 提示/错误必须走 stderr, 否则错误文本拼进带宽值写进
+    # 配置 (FED-001/9)。输错重问 (循环不递归), 0/q 取消, EOF 单独报。
     local v
-    printf "%s (如 100 mbps / 2 gbps / 500000 kbps, 直接回车=不设置): " "$1" >&2
-    if ! read -r v; then return 1; fi
-    v=$(echo "$v" | tr 'A-Z' 'a-z' | xargs)
-    if [[ -z "$v" ]]; then echo ""; return 0; fi
-    if [[ -z $(echo "$v" | tr -d ' ') ]] || ! echo "$v" | grep -qE '^[0-9]+(\.[0-9]+)? ?(bps|kbps|mbps|gbps)$'; then
-        print_error "格式无效: $v (应为 数字 + bps/kbps/mbps/gbps)"; bw_read_field "$1" "$2"; return 0
-    fi
-    echo "$v"
+    while true; do
+        printf "%s (如 100 mbps / 2 gbps / 500000 kbps, 直接回车=不设置, 0=取消): " "$1" >&2
+        if ! read -r v; then
+            echo "" >&2; print_error "输入流已结束 (EOF), 带宽未设置" >&2; return 1
+        fi
+        v=$(echo "$v" | tr 'A-Z' 'a-z' | xargs)
+        [[ "$v" == "0" || "$v" == "q" ]] && return 2
+        if [[ -z "$v" ]]; then echo ""; return 0; fi
+        # 拒绝 shell/YAML 特殊字符与非法格式, 只认 数字+单位
+        if echo "$v" | grep -qE '^[0-9]+(\.[0-9]+)? ?(bps|kbps|mbps|gbps)$'; then
+            echo "$v"; return 0
+        fi
+        print_error "格式无效: $v (应为 数字 + bps/kbps/mbps/gbps, 如 100 mbps; 0=取消)" >&2
+    done
 }
 
 # ========= 服务端: 拥塞控制 + bandwidth (v2.8.0 语义, 实测内核 v2.12.3) =========
@@ -1969,9 +1985,9 @@ ask_srv_congestion() {
     printf "  设置服务端 bandwidth (up/down)? (默认: 否, y/N): " >&2
     read -r yn || return 0
     case "$(clean_input2 "$yn")" in y|Y)
-        SRV_BW_UP=$(bw_read_field "  上传 (服务端 up, 即客户端的上传方向)") || return 0
+        SRV_BW_UP=$(bw_read_field "  上传 (服务端 up, 即客户端的上传方向)") || { print_info "已取消带宽设置"; return 1; }
         [[ -z "$SRV_BW_UP" ]] && { print_warning "bandwidth 需同时设置 up/down, 已跳过"; return 0; }
-        SRV_BW_DOWN=$(bw_read_field "下载 (服务端 down, 注意: 与客户端上传方向相对)") || return 0
+        SRV_BW_DOWN=$(bw_read_field "下载 (服务端 down, 注意: 与客户端上传方向相对)") || { print_info "已取消带宽设置"; return 1; }
         [[ -z "$SRV_BW_DOWN" ]] && { print_warning "bandwidth 需同时设置 up/down, 已跳过"; return 0; }
         printf "  ignoreClientBandwidth (忽略客户端带宽提示)? (y/N): " >&2
         read -r yn || return 0
@@ -2006,10 +2022,10 @@ ask_cli_traffic() {
     read -r yn || return 0
     case "$(clean_input2 "$yn")" in y|Y)
         printf "  上传 (客户端 up, 默认 %s Mbps, 回车保留): " "$CLIENT_BW_UP" >&2
-        CLI_BW_UP=$(bw_read_field "上传" "") || CLI_BW_UP=$CLIENT_BW_UP
+        CLI_BW_UP=$(bw_read_field "上传" "") || { print_info "已取消带宽设置"; return 1; }
         [[ -z "$CLI_BW_UP" ]] && CLI_BW_UP=$CLIENT_BW_UP
         printf "  下载 (客户端 down, 默认 %s Mbps, 回车保留): " "$CLIENT_BW_DOWN" >&2
-        CLI_BW_DOWN=$(bw_read_field "下载" "") || CLI_BW_DOWN=$CLIENT_BW_DOWN
+        CLI_BW_DOWN=$(bw_read_field "下载" "") || { print_info "已取消带宽设置"; return 1; }
         [[ -z "$CLI_BW_DOWN" ]] && CLI_BW_DOWN=$CLIENT_BW_DOWN
         printf "  Brutal 丢包补偿 (有丢包时略微提速硬凑设定值)? 1) 启用(默认)  2) 停用: " >&2
         read -r yn || return 0
@@ -2092,11 +2108,24 @@ CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"
 # 为什么是"自铺"而不是加进某个 manifest: hy2 没有 install.sh（见 docs/PROJECT.md
 # §3），安装入口就是本面板；面板由 curl 执行，不落盘，所以仓库根文件不会自动
 # 出现在 $INSTALL_DIR。全新装机/整机重装后靠这里补齐；幂等，已就位就不联网。
-_hy2_dist_self_dir() {
-    local s="${BASH_SOURCE[0]:-$0}" d
-    d="$(cd -P "$(dirname "$s")" 2>/dev/null && pwd)" || return 1
+# 本脚本真实目录: 经软链 (catmihy2 -> 安装根/hy2-panel-b.sh) 调用时
+# BASH_SOURCE 是软链路径, dirname 只会得到 /usr/local/bin, src/ 等资源
+# 找不到 (FED-001/2)。readlink -f 解析真实路径, 无 readlink 时逐级追。
+hy2_self_dir() {
+    local s="${BASH_SOURCE[0]:-$0}" real d
+    real=$(readlink -f "$s" 2>/dev/null) || real=""
+    if [[ -z "$real" ]]; then
+        real="$s"
+        while [[ -L "$real" ]]; do
+            local _t; _t=$(readlink "$real") || break
+            case "$_t" in /*) real="$_t" ;; *) real="$(dirname "$real")/$_t" ;; esac
+        done
+    fi
+    d="$(cd -P "$(dirname "$real")" 2>/dev/null && pwd)" || return 1
     printf '%s' "$d"
 }
+
+_hy2_dist_self_dir() { hy2_self_dir; }
 
 _hy2_dist_local_src() {
     local d self=""
@@ -2181,15 +2210,27 @@ CATMIHY2_PATH="${CATMIHY2_PATH:-/usr/local/bin/catmihy2}"
 
 create_shortcut() {
     local target="$CATMIHY2_PATH" panel="$INSTALL_DIR/hy2-panel-b.sh" tmp
-    # 已是软链 (统一方案) 或用户自备文件: 不动。旧 curl wrapper 且本地面板
-    # 已就位时换成软链, 命令随安装根更新, 不再每次联网拉面板。
+    # 同名已存在不得静默覆盖/静默跳过 (FED-001/2): 指向本面板=幂等不动;
+    # 指向别处/普通文件/目录=明说未改动, 让用户自己决定; 旧 curl wrapper
+    # 换软链前先备份原文件。
     if [[ -L "$target" ]]; then
+        local _cur; _cur=$(readlink -f "$target" 2>/dev/null)
+        if [[ "$_cur" == "$(readlink -f "$panel" 2>/dev/null)" ]]; then
+            return 0
+        fi
+        print_warning "快捷方式 $target 已是软链 -> $(readlink "$target") (不是本面板 $panel)，未改动；要换成本面板请先删掉它再重进面板"
         return 0
     fi
     if [[ -e "$target" ]]; then
-        if [[ -f "$panel" ]] && grep -q 'raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh' "$target" 2>/dev/null; then
-            ln -sfn "$panel" "$target" 2>/dev/null \
-                && print_info "快捷方式 'catmihy2' 已改为软链 -> $panel"
+        if [[ -f "$target" && -f "$panel" ]] && grep -q 'raw.githubusercontent.com/mi1314cat/hysteria2-core/main/hy2-panel-b.sh' "$target" 2>/dev/null; then
+            local _bak="${target}.bak-$(date +%Y%m%d%H%M%S)"
+            if cp -a "$target" "$_bak" 2>/dev/null && ln -sfn "$panel" "$target" 2>/dev/null; then
+                print_info "快捷方式 'catmihy2' 已改为软链 -> $panel (旧 wrapper 已备份 $_bak)"
+            else
+                print_warning "快捷方式 $target 是旧 wrapper 但备份/换链失败，未改动"
+            fi
+        else
+            print_warning "快捷方式 $target 已存在 (普通文件/目录，不是本面板创建的)，未覆盖；要换成本面板请先移走它再重进面板"
         fi
         return 0
     fi
@@ -2289,7 +2330,7 @@ install_hysteria() {
     ask_obfs; [[ $? -eq 2 ]] && return 1
     ask_ech; [[ $? -eq 2 ]] && return 1
     echo ""
-    ask_srv_congestion    # 拥塞控制 / 服务端 bandwidth (v2.8.0+ 语义)
+    ask_srv_congestion || { print_info "已取消安装 (未落盘)"; return 1; }  # 拥塞/bandwidth
 
     # 获取公网 IP 地址
     PUBLIC_IP_V4=$(curl -s https://api.ipify.org)
@@ -3015,7 +3056,7 @@ share_delivery_enabled() {
     return 0
 }
 share_client_py() {
-    local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+    local d; d="$(hy2_self_dir 2>/dev/null)"
     for d in "$d" "$INSTALL_DIR" "/root/catmi/hy2" "$(pwd)"; do
         [[ -f "$d/src/share_client.py" ]] && { printf '%s' "$d/src/share_client.py"; return 0; }
     done
@@ -3114,7 +3155,7 @@ print_share_service_delivery() {  # $1=节点 [$2=mode] [$3=host] [$4=user]
 
 
 # ---- 分享服务管理菜单 (陈平 2027-01-01 实测: 找不到分享服务入口) ----
-# 服务端菜单 12 / 多节点管理 14 同入口。复用 share CLI (src/share_client.py)
+# 服务端菜单 12 / 多节点管理 12 同入口。复用 share CLI (src/share_client.py)
 # 与导出完成页同一交付实现; 选节点/选链接一律列表编号, 不手打名字/token。
 share_cli_run() {  # $@=share 子命令参数 → stdout 单行 JSON; 退出码透传
     local py; py=$(share_client_py)
@@ -3211,7 +3252,7 @@ except Exception: print("password")' 2>/dev/null)"
         users="$(printf '%s' "$summary" | python3 -c 'import json,sys
 try: print("\n".join(str(u) for u in (json.load(sys.stdin).get("users") or [])))
 except Exception: print("")' 2>/dev/null)"
-        [[ -n "$users" ]] || { print_error "该节点是多用户认证但没有用户, 先在 多节点管理→12 添加"; return; }
+        [[ -n "$users" ]] || { print_error "该节点是多用户认证但没有用户, 先在 多节点管理→10 添加"; return; }
         echo "该节点是多用户认证, 用哪个用户生成链接?"
         local i=1 u
         while IFS= read -r u; do echo "  ${i}) ${u}"; i=$((i+1)); done <<< "$users"
@@ -3663,6 +3704,34 @@ else:
 PY
 }
 
+# 列表出口列要与实际一致 (FED-001/9): 标记意图 + watchdog 当前值。
+# watchdog 切直连时标 WARP⚠当前直连, 不拿标记意图冒充实际出口。
+hy2_egress_label_actual() {  # $1=节点名
+    python3 - "$INSTALL_DIR/warp.json" "$INSTALL_DIR/warp-watchdog-state.json" "$1" <<'PY' 2>/dev/null || echo "直连"
+import json, sys
+def load(p):
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return {}
+d, wd, n = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
+if n in (d.get("landing_nodes") or {}):
+    print("落地")
+elif n in (d.get("marked_nodes") or []):
+    cur = wd.get("current")
+    if cur and cur != "warp":
+        print("WARP⚠当前直连")
+    elif cur == "warp":
+        print("WARP")
+    else:
+        print("WARP(实际未测)")
+elif n in (d.get("pending_nodes") or []):
+    print("WARP待定")
+else:
+    print("直连")
+PY
+}
+
 hy2_warp_landing_addrs() {  # 已有落地地址, 每行一个 (去重)
     python3 - "$INSTALL_DIR/warp.json" <<'PY' 2>/dev/null
 import json, sys
@@ -3960,7 +4029,7 @@ PY
 
 node_add() {
     ensure_node_dirs
-    # 高级项先吃全局默认值快照; 创建时只问一句是否修改 (多节点菜单 11 可预设)
+    # 高级项先吃全局默认值快照; 创建时只问一句是否修改 (多节点菜单 9 可预设)
     load_adv_defaults
     apply_adv_defaults
     printf "节点名称 (默认 hnode%s, 0=返回): " "$(date +%H%M)"
@@ -4013,9 +4082,9 @@ node_add() {
         # bandwidth 只在改高级时问 (默认不设置)
         ask_yn "设置服务端 bandwidth 限速 (up/down)?" false || return 1
         if [[ "$ASK_YN" == "true" ]]; then
-            SRV_BW_UP=$(bw_read_field "  上传 (服务端 up)") || SRV_BW_UP=""
+            SRV_BW_UP=$(bw_read_field "  上传 (服务端 up)") || { print_info "已取消新增节点 (未落盘)"; return 1; }
             if [[ -n "$SRV_BW_UP" ]]; then
-                SRV_BW_DOWN=$(bw_read_field "  下载 (服务端 down)") || SRV_BW_DOWN=""
+                SRV_BW_DOWN=$(bw_read_field "  下载 (服务端 down)") || { print_info "已取消新增节点 (未落盘)"; return 1; }
             fi
             if [[ -z "$SRV_BW_UP" || -z "$SRV_BW_DOWN" ]]; then
                 print_warning "bandwidth 需同时设置 up/down, 已跳过限速"
@@ -4023,7 +4092,7 @@ node_add() {
             fi
         fi
     else
-        print_info "高级配置按默认值走 (想改默认去 多节点管理→11 高级设置默认值)"
+        print_info "高级配置按默认值走 (想改默认去 多节点管理→9 高级设置默认值)"
     fi
     if [[ "$MIMIC_ENABLED" == "true" ]]; then
         # 默认值里开了 mimic 也要过门禁, 不带坏配置启动
@@ -4389,7 +4458,7 @@ node_list() {
         num=$(printf "%02d" "$i")
         local ob="无"
         [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]] && ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" && -z "$ob" ]] && ob="salamander"
-        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-27s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(printf '%-8s' "$(hy2_egress_label "$n")") 混淆: $(printf '%-10s' "$ob") 伪装: $(node_get "$uf" masq 2>/dev/null)"
+        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-27s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(printf '%-8s' "$(hy2_egress_label_actual "$n")") 混淆: $(printf '%-10s' "$ob") 伪装: $(node_get "$uf" masq 2>/dev/null)"
         ((i++))
     done
 }
@@ -4406,7 +4475,7 @@ node_pick() {
         st=$(node_unit_state "$n")
         num=$(printf "%02d" "$i")
         ob="无"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]] && ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" && -z "$ob" ]] && ob="salamander"
-        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-24s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(hy2_egress_label "$n")  混淆: $ob" >&2
+        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-24s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(hy2_egress_label_actual "$n")  混淆: $ob" >&2
         ((i++))
     done
     echo "  0) 返回" >&2
@@ -4665,15 +4734,13 @@ node_menu() {
   6. 导出某节点配置 + 分享链接 (选 IPv4/IPv6/手动地址, 其余默认全给)
   7. 修改节点配置 (改出口 / 改高级配置)
   8. 证书清单 (只读: 每个证书/私钥的 copy|link、源路径、副本是否落后、被哪个节点用)
-  9. 单节点导出 (已合并到 6)
-  10. 单节点导出/分享 (已合并到 6)
-  11. 高级设置默认值 (只影响新建节点; 改某节点去 7)
-  12. 多用户管理 (auth.userpass)
-  13. 节点日志 (选节点看最近 40 行)
-  14. 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
+  9. 高级设置默认值 (只影响新建节点; 改某节点去 7)
+  10. 多用户管理 (auth.userpass)
+  11. 节点日志 (选节点看最近 40 行)
+  12. 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-14]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-12]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -4736,12 +4803,10 @@ node_menu() {
                 node_export_all
                 ;;
             8) cert_list_menu ;;
-            9) node_export_menu ;;
-            10) node_export_share_menu ;;
-            11) adv_defaults_menu ;;
-            12) node_auth_manage ;;
-            13) node_logs_menu ;;
-            14) share_service_menu ;;
+            9) adv_defaults_menu ;;
+            10) node_auth_manage ;;
+            11) node_logs_menu ;;
+            12) share_service_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -5035,24 +5100,22 @@ client_kernel_install() {
 realms_parse_link() {
     local link="$1"
     python3 - "$link" <<'PY'
-import sys, urllib.parse
+import json, re, sys, urllib.parse
 link = sys.argv[1].strip()
-# realms://token@host/realm-name?auth=...&insecure=1&pin=...
+def fail(msg):
+    print("链接解析失败: " + msg, file=sys.stderr); sys.exit(1)
+if not link.startswith("realms://"):
+    fail("不是 realms:// 链接")
 body = link.split("://", 1)[1]
-# split auth? realms link has token@host, no auth in userinfo (auth is query param)
-if "@" in body.split("?",1)[0]:
-    userinfo, rest = body.split("@", 1)
-    token = userinfo
-else:
-    token = ""
-    rest = body
+if "@" not in body.split("?", 1)[0]:
+    fail("缺 token@host (格式 realms://token@host/realm-name?auth=...)")
+userinfo, rest = body.split("@", 1)
+token = urllib.parse.unquote(userinfo)
 hostpart, _, query = rest.partition("?")
-hostpart = hostpart.rstrip("/")  # hysteria2://auth@host:port/?query 形态
-if "/" in hostpart:
-    host, realm_name = hostpart.split("/", 1)
-else:
-    host, realm_name = hostpart, ""
-# parse query
+hostpart = hostpart.rstrip("/")
+if "/" not in hostpart:
+    fail("缺 realm-name (格式 realms://token@host/realm-name?auth=...)")
+host, realm_name = hostpart.split("/", 1)
 q = {}
 for kv in query.split("&"):
     if "=" in kv:
@@ -5060,18 +5123,29 @@ for kv in query.split("&"):
         q[k] = urllib.parse.unquote(v)
 auth = q.get("auth", "")
 insecure = q.get("insecure", "1")
-pin = q.get("pin", "")
+pin = q.get("pin", "").replace(":", "")
 sni = q.get("sni", host)
-if not host or not realm_name:
-    print("链接解析失败: 缺少 host 或 realm-name", file=sys.stderr); sys.exit(1)
-import json
+if not token:
+    fail("token 为空")
+if not host or any(c.isspace() for c in host) or "/" in host:
+    fail("host 不合法: %r" % host)
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{5,63}", realm_name or ""):
+    fail("realm-name 不合法 (6-64 字符, 字母/数字/-/_): %r" % realm_name)
+if not auth:
+    fail("缺 auth 参数 (realms 链接必须带 ?auth=口令)")
+if insecure not in ("0", "1", "true", "false"):
+    fail("insecure 参数不合法: %r (只认 0/1)" % insecure)
+if pin and not re.fullmatch(r"[0-9A-Fa-f]{64}", pin):
+    fail("pin 参数不合法 (应为 64 位十六进制 SHA256)")
+if not sni or any(c.isspace() for c in sni):
+    fail("sni 不合法: %r" % sni)
 lines = []
 lines.append("server: " + json.dumps(f"realm://{token}@{host}/{realm_name}"))
 lines.append("auth: " + json.dumps(auth))
 lines.append("")
 lines.append("tls:")
 lines.append("  sni: " + json.dumps(sni))
-lines.append(f"  insecure: {'true' if insecure in ('1','true') else 'false'}")
+lines.append(f"  insecure: {'true' if insecure in ('1', 'true') else 'false'}")
 if pin:
     pinctr = ':'.join(pin[i:i+2] for i in range(0, len(pin), 2))
     lines.append(f"  pinSHA256: {pinctr.upper()}")
@@ -5082,70 +5156,111 @@ PY
 client_parse_uri() {
     local uri="$1"
     python3 - "$uri" "$CLIENT_DIR" <<'PYEOF'
-import sys, urllib.parse, json, base64, os
+import sys, urllib.parse, json, re, ipaddress
 uri = sys.argv[1].strip()
-outdir = sys.argv[2]
-# 手动分拆: auth(base64 含 / + =) 与 host:port?query 分离; base64 不含 @,所以首个 @ 之后必是 host
-uri = uri.split("#", 1)[0]          # 去掉 #fragment 标签
-body = uri.split("://", 1)[1]
+def fail(msg):
+    print("链接解析失败: " + msg, file=sys.stderr); sys.exit(1)
+if not uri.startswith("hysteria2://"):
+    fail("不是 hysteria2:// 链接")
+uri_nofrag = uri.split("#", 1)[0]
+body = uri_nofrag.split("://", 1)[1]
+if "@" not in body:
+    fail("缺认证@主机 (格式 hysteria2://密码@host:port?...)")
 auth_part, rest = body.split("@", 1)
 hostpart, _, query = rest.partition("?")
-hostpart = hostpart.rstrip("/")  # hysteria2://auth@host:port/?query 形态
-# IPv6 literal minors [addr]:port
+hostpart = hostpart.rstrip("/")
+if "/" in hostpart:
+    fail("主机段含多余路径: %r" % hostpart)
 if hostpart.startswith("["):
-    _addr, _, _rest = hostpart[1:].partition("]")
+    _addr, sep, _rest = hostpart[1:].partition("]")
+    if not sep:
+        fail("IPv6 主机缺 ] : %r" % hostpart)
     host = _addr
+    if _rest and not _rest.startswith(":"):
+        fail("IPv6 主机后格式非法: %r" % hostpart)
     port_s = _rest[1:] if _rest.startswith(":") else ""
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        fail("IPv6 主机不合法: %r" % host)
 elif ":" in hostpart:
     host, port_s = hostpart.rsplit(":", 1)
 else:
     host, port_s = hostpart, ""
-port = int(port_s) if port_s.isdigit() else 443
+if not host:
+    fail("缺主机 (hysteria2://密码@:port 这种坏链接不导入)")
+if any(c.isspace() for c in host):
+    fail("主机含空白: %r" % host)
+if port_s == "":
+    port = 443
+elif not port_s.isdigit():
+    fail("端口不合法: %r (应为 1-65535 数字)" % port_s)
+else:
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        fail("端口超出范围: %d (应为 1-65535)" % port)
 auth = urllib.parse.unquote(auth_part)
-# 手动解析: 不用 parse_qsl (会把 base64 的 + 当空格), unquote 不做 + 转空格
+if not auth:
+    fail("缺认证密码 (hysteria2://@host 这种坏链接不导入)")
 q = {}
 for _kv in query.split("&"):
-    if "=" in _kv:
-        _k, _v = _kv.split("=", 1)
-        q[_k] = urllib.parse.unquote(_v)
+    if not _kv:
+        continue
+    if "=" not in _kv:
+        fail("参数格式非法: %r (应为 key=value)" % _kv)
+    _k, _v = _kv.split("=", 1)
+    q[_k] = urllib.parse.unquote(_v)
 get = lambda k, d="": q.get(k, d)
 mport = get("mport")
 sni = get("sni", host)
 insecure = get("insecure", "0")
-pin = get("pin", "")
+pin = get("pin", "").replace(":", "")
 ech = get("ech", "")
 obfs = get("obfs", "none")
 obfspw = get("obfs-password", "")
-if not auth or not host:
-    print("链接解析失败: 缺认证或主机", file=sys.stderr); sys.exit(1)
-# server 地址
-import re as _re
-server = f"{host}:{port}"
+if insecure not in ("0", "1", "true", "false"):
+    fail("insecure 参数不合法: %r (只认 0/1)" % insecure)
+if pin and not re.fullmatch(r"[0-9A-Fa-f]{64}", pin):
+    fail("pin 参数不合法 (应为 64 位十六进制 SHA256)")
+if obfs not in ("none", "salamander", "gecko"):
+    fail("obfs 参数不合法: %r (只认 salamander/gecko)" % obfs)
+if obfs != "none" and not obfspw:
+    fail("obfs=%s 但缺 obfs-password 参数" % obfs)
+if not sni or any(c.isspace() for c in sni):
+    fail("sni 不合法: %r" % sni)
+for _k in ("upmbps", "downmbps"):
+    _v = get(_k)
+    if _v and not re.fullmatch(r"[0-9]+(\.[0-9]+)?", _v):
+        fail("%s 参数不合法: %r (应为数字 Mbps)" % (_k, _v))
+server = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 if mport:
-    if not _re.fullmatch(r"\d+(?:-\d+)?", mport):
-        print(f"链接解析失败: mport 格式非法 '{mport}' (应为 数字 或 数字-数字, 如 45200-45300)", file=sys.stderr); sys.exit(1)
-    server = f"{host}:{mport}"
+    if not re.fullmatch(r"\d+(?:-\d+)?", mport):
+        fail("mport 格式非法 '%s' (应为 数字 或 数字-数字, 如 45200-45300)" % mport)
+    _ps = [int(x) for x in mport.split("-")]
+    if any(not 1 <= x <= 65535 for x in _ps) or (len(_ps) == 2 and _ps[0] > _ps[1]):
+        fail("mport 范围非法 '%s' (1-65535 且起<=止)" % mport)
+    server = f"[{host}]:{mport}" if ":" in host else f"{host}:{mport}"
 lines = []
-lines.append(f"server: {server}")
-lines.append(f"auth: {auth}")
+lines.append("server: " + json.dumps(server))
+lines.append("auth: " + json.dumps(auth))
 lines.append("")
 lines.append("tls:")
-lines.append(f"  sni: {sni}")
-lines.append(f"  insecure: {'true' if insecure in ('1','true') else 'false'}")
+lines.append("  sni: " + json.dumps(sni))
+lines.append(f"  insecure: {'true' if insecure in ('1', 'true') else 'false'}")
 if pin:
-    # hex -> colon-separated form per doc
     pinctr = ':'.join(pin[i:i+2] for i in range(0, len(pin), 2))
     lines.append(f"  pinSHA256: {pinctr.upper()}")
 if ech:
-    lines.append(f"  ech: {ech}")
-lines.append("")
-if obfs != "none" and obfspw:
-    lines.append(f"obfs:\n  type: {obfs}\n  {obfs}:\n    password: {obfspw}")
-# hopInterval: 若 mport 是 range
-if get("mport"):
+    lines.append("  ech: " + json.dumps(ech))
+if obfs != "none":
+    lines.append("")
+    lines.append("obfs:")
+    lines.append(f"  type: {obfs}")
+    lines.append(f"  {obfs}:")
+    lines.append("    password: " + json.dumps(obfspw))
+if mport:
     lines.append("")
     lines.append("transport:\n  udp:\n    hopInterval: 30s")
-# 带宽 (服务端分享链接有值可直接用; 支持单方向 Brutal)
 up = get("upmbps"); down = get("downmbps")
 bw_lines = []
 if up:
@@ -5155,7 +5270,7 @@ if down:
 if bw_lines:
     lines.append("")
     lines.append("bandwidth:\n" + "\n".join(bw_lines))
-print("\n".join(lines), file=os.sys.stdout)
+print("\n".join(lines))
 PYEOF
 }
 
@@ -5301,6 +5416,40 @@ client_node_listen_check() {  # $1=yaml文件
     return 0
 }
 
+# 同名导入不得静默覆盖 (FED-001/3): 已存在时问 覆盖/改名/取消。
+# 结果放 CLIENT_IMPORT_NAME; 取消/EOF 返回 1 且不写任何文件。
+client_import_resolve_name() {  # $1=拟用名
+    CLIENT_IMPORT_NAME="$1"
+    while [[ -f "${CLIENT_NODE_DIR}/${CLIENT_IMPORT_NAME}.yaml" ]]; do
+        print_warning "客户端节点 $CLIENT_IMPORT_NAME 已存在，导入会覆盖它"
+        echo "  1) 覆盖已有节点"
+        echo "  2) 改个名字导入"
+        echo "  0) 取消导入 (不覆盖)"
+        local _c
+        printf "选择 [0-2]: "
+        if ! read -r _c; then
+            echo ""; print_info "已取消导入，未覆盖已有节点 $CLIENT_IMPORT_NAME"; return 1
+        fi
+        case "$(clean_input2 "$_c")" in
+            1) print_info "将覆盖已有节点 $CLIENT_IMPORT_NAME"; return 0 ;;
+            2)
+                local _nn
+                printf "新节点名称: "
+                if ! read -r _nn; then
+                    echo ""; print_info "已取消导入，未覆盖"; return 1
+                fi
+                _nn=$(sanitize_node_name "$_nn")
+                if [[ "$_nn" == "__illegal__" || -z "$_nn" ]]; then
+                    print_error "✗ 节点名称无效: 不能是 config / hysteria / server, 也不能为空"
+                    return 1
+                fi
+                CLIENT_IMPORT_NAME="$_nn" ;;
+            *) print_info "已取消导入，未覆盖已有节点 $CLIENT_IMPORT_NAME"; return 1 ;;
+        esac
+    done
+    return 0
+}
+
 # 从 URI 或 yaml 导入节点到客户端
 client_node_import_menu() {
     ensure_client_dirs
@@ -5319,8 +5468,9 @@ client_node_import_menu() {
         print_error "✗ 节点名称无效: 不能是 config / hysteria / server, 也不能为空"
         return 1
     fi
+    client_import_resolve_name "$name" || return 1
+    name="$CLIENT_IMPORT_NAME"
     local fp="${CLIENT_NODE_DIR}/${name}.yaml"
-    if [[ ! -d "$fp" ]]; then :; fi
     case "${im:-1}" in
         1)
             printf "粘贴链接: "
@@ -5413,6 +5563,7 @@ PYEOF
         2)
             read -p "yaml 文件路径: " yp
             [[ -f "$yp" ]] || { print_error "文件不存在: $yp"; return 1; }
+            grep -qE '^server:[[:space:]]*\S' "$yp" || { print_error "✗ 不是合法客户端 yaml (缺 server), 未导入"; return 1; }
             client_node_listen_check "$yp" || { print_error "未导入, 先改好 yaml 再来"; return 1; }
             cp "$yp" "${CLIENT_NODE_DIR}/${name}.yaml"
             print_ok "节点 $name 已从文件导入";;
@@ -5710,6 +5861,72 @@ client_stop()     { systemctl stop hysteria-client.service; }
 client_restart()  { client_ensure_unit; systemctl restart hysteria-client.service; }
 client_status()   { systemctl status hysteria-client.service --no-pager | head -12; }
 
+# 当前节点名: current.yaml 与节点文件逐字节一致才算 (切换/导入同步的形态)
+client_current_name() {
+    [[ -f "$CLIENT_DIR/current.yaml" ]] || return 0
+    local f
+    for f in "$CLIENT_NODE_DIR"/*.yaml; do
+        [[ -f "$f" ]] || continue
+        if cmp -s "$f" "$CLIENT_DIR/current.yaml"; then
+            local n="${f##*/}"; printf '%s' "${n%.yaml}"; return 0
+        fi
+    done
+}
+
+# 实际出口探测 (FED-001/10): 经本地 socks5 代理打 trace, 回 ip/warp/loc;
+# 测不到明说原因, 不拿 server 地址冒充出口。HY2_CLIENT_EGRESS_PROBE=0 关。
+client_egress_probe_json() {
+    python3 - "$CLIENT_DIR/current.yaml" <<'PY'
+import json, os, re, shutil, subprocess, sys
+out = {"ip": None, "warp": None, "loc": None, "colo": None,
+       "error": None, "via": None}
+cur = sys.argv[1]
+if os.environ.get("HY2_CLIENT_EGRESS_PROBE") == "0":
+    out["error"] = "出口探测已关 (HY2_CLIENT_EGRESS_PROBE=0)"
+    print(json.dumps(out, ensure_ascii=False)); raise SystemExit
+try:
+    text = open(cur, encoding="utf-8").read()
+except OSError:
+    out["error"] = "尚未设置当前节点"
+    print(json.dumps(out, ensure_ascii=False)); raise SystemExit
+m = re.search(r'^socks5:\s*\n\s+listen:\s*"?([^"\s]+)', text, re.M)
+listen = m.group(1) if m else ""
+if not listen:
+    out["error"] = "当前配置没有 socks5 listen, 无法经本地代理测出口"
+    print(json.dumps(out, ensure_ascii=False)); raise SystemExit
+out["via"] = "socks5://" + listen
+curl = shutil.which("curl")
+if not curl:
+    out["error"] = "本机无 curl, 未实测实际出口"
+    print(json.dumps(out, ensure_ascii=False)); raise SystemExit
+url = os.environ.get("HY2_CLIENT_TRACE_URL") or \
+    "https://www.cloudflare.com/cdn-cgi/trace"
+try:
+    r = subprocess.run([curl, "-fsS", "--max-time", "8", "-x",
+                        "socks5h://" + listen, url],
+                       capture_output=True, text=True, timeout=12)
+    kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
+    if r.returncode != 0 or not kv.get("ip"):
+        raise ValueError((r.stderr or "trace 无 ip").strip()[-120:])
+    out.update(ip=kv["ip"], warp=kv.get("warp"), loc=kv.get("loc"),
+               colo=kv.get("colo"))
+except Exception as ex:
+    out["error"] = "实际出口测不到 (客户端可能没启动或节点不通): %s" % str(ex)[:120]
+print(json.dumps(out, ensure_ascii=False))
+PY
+}
+
+client_egress_line() {  # 人话一行: 实际出口 IP + warp on/off 或测不到原因
+    client_egress_probe_json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("ip"):
+    print("实际出口: %s (warp=%s%s)" % (d["ip"], d.get("warp") or "未知",
+          ", " + d["loc"] if d.get("loc") else ""))
+else:
+    print("实际出口: 未测到 (%s)" % (d.get("error") or "未知原因"))'
+}
+
 # 客户端节点列表 (nodes/*.yaml)
 client_node_list() {
     ensure_client_dirs
@@ -5722,22 +5939,26 @@ client_node_list() {
         name="${f##*/}"; name="${name%.yaml}"
         num=$(printf "%02d" "$i")
         local srv bwup bwdn obfs sni
-        srv=$(awk '/^server:/{print $2; exit}' "$f")
+        srv=$(awk '/^server:/{print $2; exit}' "$f" | tr -d '"')
         bwup=$(awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2; exit}' "$f")
         bwdn=$(awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2; exit}' "$f")
         obfs=$(awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit}' "$f")
         sni=$(awk '/^tls:/{f=1;next} f&&/^  sni:/{print $2; exit}' "$f")
         local obs="无"
         [[ "$obfs" == "salamander" ]] && obs="Salamander"
-        printf "  ${GREEN}%s${PLAIN}) %-16s ${BLUE}%-26s${PLAIN} 上/下: ${YELLOW}%-9s${PLAIN} 混淆: ${CYAN}%-9s${PLAIN} 伪装: %s\n" \
-            "$num" "$name" "${srv:-?}" "${bwup:-自动}/${bwdn:-自动}" "$obs" "${sni:-?}"
+        local mark="  "
+        [[ "$name" == "$(client_current_name)" ]] && mark="${GREEN}★${PLAIN} "
+        printf "  ${GREEN}%s${PLAIN}) %s%-16s ${BLUE}%-26s${PLAIN} 上/下: ${YELLOW}%-9s${PLAIN} 混淆: ${CYAN}%-9s${PLAIN} 伪装: %s\n" \
+            "$num" "$mark" "$name" "${srv:-?}" "${bwup:-自动}/${bwdn:-自动}" "$obs" "${sni:-?}"
         has=1; ((i++))
     done
-    [[ -f "${CLIENT_DIR}/current.yaml" ]] && {
-        local cur
-        cur=$(awk '/^server:/{print $2; exit}' "${CLIENT_DIR}/current.yaml")
-        echo "  当前节点出口 : ${cur:-?}"
-    }
+    if [[ -f "${CLIENT_DIR}/current.yaml" ]]; then
+        local cur cname
+        cur=$(awk '/^server:/{print $2; exit}' "${CLIENT_DIR}/current.yaml" | tr -d '"')
+        cname=$(client_current_name)
+        echo "  当前节点: ${cname:-未匹配到节点文件} (服务器 ${cur:-?})"
+        echo "  $(client_egress_line)"
+    fi
 }
 
 client_logs()     { journalctl -u hysteria-client.service -n 40 --no-pager ${1:+-f} ; }
@@ -7965,29 +8186,27 @@ relay_menu() {
   ${GREEN}2.${PLAIN} 添加中继映射
   ${GREEN}3.${PLAIN} 删除中继映射
   ${GREEN}4.${PLAIN} 生成客户端中继配置
-  ${GREEN}5.${PLAIN} 配置中继服务端 (IP:端口 + 认证)
-  ${GREEN}6.${PLAIN} 启动中继客户端 (= 应用配置 apply: 重新生成 client-relay.yaml 并重启)
-  ${GREEN}7.${PLAIN} 停止中继客户端
-  ${GREEN}8.${PLAIN} 查看中继客户端状态
-  ${GREEN}9.${PLAIN} 测目标可达性 (只读: 本机到中继服务端/目标通不通)
-  ${GREEN}10.${PLAIN} 配置中继服务端 (地址/认证/SNI 或从本机节点导入; 改完需 apply)
+  ${GREEN}5.${PLAIN} 启动中继客户端 (= 应用配置 apply: 重新生成 client-relay.yaml 并重启)
+  ${GREEN}6.${PLAIN} 停止中继客户端
+  ${GREEN}7.${PLAIN} 查看中继客户端状态
+  ${GREEN}8.${PLAIN} 测目标可达性 (只读: 本机到中继服务端/目标通不通)
+  ${GREEN}9.${PLAIN} 配置中继服务端 (地址/认证/SNI 或从本机节点导入; 改完需 apply)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   中继客户端: ${rs_text}
   ----------------------"
-        read -p "请输入选项 [0-10]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-9]: " rc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$rc" in
             0) return ;;
             1) relay_list ;;
             2) relay_add ;;
             3) relay_del ;;
             4) relay_gen_config ;;
-            5) relay_server_set ;;
-            6) relay_start ;;
-            7) relay_stop ;;
-            8) relay_status ;;
-            9) relay_probe_menu ;;
-            10) relay_server_menu ;;
+            5) relay_start ;;
+            6) relay_stop ;;
+            7) relay_status ;;
+            8) relay_probe_menu ;;
+            9) relay_server_menu ;;
             *) echo -e "${RED}无效的选项 ${rc}${PLAIN}" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -8071,7 +8290,7 @@ if isinstance(data, dict):
                                   ""))
     if data.get("pending_apply") is True:
         print("    · relay-server.conf 已写但还没生效: 跑一次 apply 才生效"
-              "（菜单 6 启动中继客户端）")
+              "（菜单 5 启动中继客户端）")
     for n in (data.get("notes") or [])[:6]:
         print("    · %s" % n)
     for n in (data.get("nodes") if isinstance(data.get("nodes"), list) else [])[:8]:
@@ -8277,7 +8496,7 @@ try:
 except Exception:
     print("")' 2>/dev/null)"
         if [[ -z "$users" ]]; then
-            print_error "该节点是多用户认证但没有用户, 先在 多节点管理→12 多用户管理 添加"
+            print_error "该节点是多用户认证但没有用户, 先在 多节点管理→10 多用户管理 添加"
             return 1
         fi
         echo "该节点是多用户认证, 用哪个用户导出?"
@@ -8383,7 +8602,7 @@ relay_probe_menu() {
 #   面板不再自己 cat > relay-server.conf（那是第二份实现，会跟 原生CLI 的备份/原子写/幂等漂移）。
 #   ● show 先看当前值（认证只回 auth_set，不回显口令）；
 #   ● "从本机节点导入" 走 原生CLI `--from-node N`（自动抄 127.0.0.1:首端口 / auth.password / 证书 SAN）；
-#   ● 保存后 relay-server.conf 不会自动生效：要 apply（菜单 6 / 原生CLI server relay apply）。
+#   ● 保存后 relay-server.conf 不会自动生效：要 apply（菜单 5 / 原生CLI server relay apply）。
 #   ● userpass 多用户节点：中继服务端导入只认单口令 auth.password，这里明确提示改用手动填写。
 one_click_deploy() {  # [$1=--confirm 菜单入口先确认, 误点可取消; deploy 直达不问]
     print_title "一键部署 Hysteria2"
@@ -8562,7 +8781,7 @@ realms_create_node() {
         return
     fi
     local realm_uri="realm://${rv_token}@${rv_host}/${rv_name}"
-    print_info "Realm URI: $realm_uri"
+    print_info "Realm: ${rv_host}/${rv_name} (token 不回显)"
 
     # 3. STUN
     local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
@@ -8597,7 +8816,7 @@ realms_create_node() {
     PORT="443"
     create_server_config "$sf" || { print_error "配置写入失败"; return; }
     print_ok "节点 $name 已创建 (Realms 模式)"
-    print_info "Realm URI: $realm_uri"
+    print_info "Realm: ${rv_host}/${rv_name} (含 token 的 URI 已存节点导出目录, 不在此回显)"
     mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
     echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt"
     ( umask 077; echo "$AUTH_PASSWORD" > "${NODES_OUT_DIR}/${name}/auth.txt" )
@@ -8633,6 +8852,10 @@ realms_export_client() {
     echo "  listen: 127.0.0.1:1080"
     echo ""
     print_info "=== 一键导入链接 (客户端 Realms 导入) ==="
+    if [[ -z "$pin" ]]; then
+        print_error "取不到证书 pinSHA256 (证书 $crt 不存在或读不了), 不生成缺 pin 的导入链接; 先确认节点证书再导出"
+        return 1
+    fi
     echo "realms://${rv_token}@${rv_host}/${rv_name}?auth=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$pw")\&insecure=1\&pin=${pin}"
     echo ""
     print_warning "Realms 模式下, CC 需将以上 yaml 保存为 client.yaml, 然后运行: hysteria client -c client.yaml"
@@ -8705,7 +8928,7 @@ except Exception:
     print("password")' 2>/dev/null)"
             if [[ "$atype" == "userpass" ]]; then
                 print_warning "该节点是 userpass 多用户：中继服务端导入只认单口令 auth.password"
-                print_info "  请改选 2) 手动填写，认证填成『用户名:口令』（用户名见 多节点管理→12 多用户管理）"
+                print_info "  请改选 2) 手动填写，认证填成『用户名:口令』（用户名见 多节点管理→10 多用户管理）"
                 return 1
             fi
             panel_cli_run server relay server set --from-node "$node" ;;
@@ -8724,8 +8947,9 @@ except Exception:
             panel_cli_run "${_a[@]}" ;;
         *) print_error "无效的选项" >&2; return 1 ;;
     esac
+    print_info "中继服务端已保存: $RELAY_SERVER_CONF"
     print_info "  提示: relay-server.conf 改完**不会自动生效** —— 需 apply 一次"
-    print_info "    菜单 6 启动中继客户端才重新生成 client-relay.yaml 并重启单元"
+    print_info "    菜单 5 启动中继客户端才重新生成 client-relay.yaml 并重启单元"
 }
 
 
@@ -8736,21 +8960,40 @@ except Exception:
 #   - 不加 --json：人类菜单要读日志，JSON 只给 PCC / CI；
 #   - 不在这里 pause：server_menu 每轮末尾已有「按回车键继续...」。
 preset_install_menu() {
-    local ips="$INSTALL_DIR/install-preset.sh" p
+    local ips="$INSTALL_DIR/install-preset.sh"
     if [[ ! -f "$ips" ]]; then
         print_error "找不到 $ips（进服务端菜单会自动补齐；也可重跑面板或手动放置分发文件）"
-        return 0
+        return 1
     fi
-    echo "  档位: minimal / recommended / loopback / full（完整清单: bash $ips --list-profiles）"
-    read -r -p "请选择档位（回车=recommended；q=取消）: " p \
-        || { echo "  输入被中断，已取消"; return 0; }
-    case "$p" in
-        q|Q) echo "  已取消"; return 0 ;;
-        "") p=recommended ;;
+    # 档位编号选 (不手打英文名, FED-001/9); 清单以 install-preset 为准
+    local -a profiles=(minimal recommended loopback full)
+    local -a descs=("最小 (单个直连节点)" "推荐 (直连+混淆, 默认)" "回源 (只听 127.0.0.1)" "全量 (四套预设)")
+    echo "  按预设安装 (整套建节点; 已有节点不覆盖)"
+    local i
+    for i in "${!profiles[@]}"; do
+        echo "  $((i+1)). ${profiles[$i]} — ${descs[$i]}"
+    done
+    echo "  0. 返回"
+    local c
+    printf "选择档位 [0-4] (回车=2 推荐): "
+    if ! read -r c; then echo ""; print_info "已取消预设安装"; return 0; fi
+    c=$(clean_input2 "$c")
+    [[ -z "$c" ]] && c=2
+    case "$c" in
+        0|q|Q) print_info "已取消预设安装"; return 0 ;;
+        1|2|3|4) ;;
+        *) print_error "无效档位: $c (输入 1-4 选择, 0 返回)"; return 1 ;;
     esac
+    local p="${profiles[$((c-1))]}"
+    ask_yn "确认按 $p 档位整套安装?" false || { print_info "已取消预设安装"; return 0; }
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消预设安装"; return 0; }
     bash "$ips" --profile "$p" </dev/null
     local rc=$?
-    ((rc == 0)) || print_warning "install-preset 退出码 $rc（见上面的错误信息）"
+    if (( rc != 0 )); then
+        print_error "预设安装失败 (install-preset 退出码 $rc, 见上面错误信息)"
+        return "$rc"
+    fi
+    print_ok "预设安装完成 (档位 $p)"
     return 0
 }
 
@@ -8880,7 +9123,7 @@ diag_menu() {
 # ========= WARP 管理 (warp-core 可选增强, 唯一实现 src/warp.py) =========
 hy2_warp_py() {
     local d
-    d="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+    d="$(hy2_self_dir 2>/dev/null)"
     if [[ -f "$INSTALL_DIR/src/warp.py" ]]; then printf '%s' "$INSTALL_DIR/src/warp.py"
     elif [[ -n "$d" && -f "$d/src/warp.py" ]]; then printf '%s' "$d/src/warp.py"
     else return 1; fi
@@ -11665,7 +11908,7 @@ except Exception: print("password")' 2>/dev/null)
     done
     [[ -n "$new_port" ]] || { print_error "读不到当前端口且未输入新端口，已取消，未做任何修改"; return 1; }
     if [[ "$atype" == "userpass" ]]; then
-        print_info "该节点是多用户 (userpass)，口令不在这里改 (多节点管理→12)，本次只改端口"
+        print_info "该节点是多用户 (userpass)，口令不在这里改 (多节点管理→10)，本次只改端口"
     else
         printf "新密码 (回车=保持当前, 输入不回显, 0=返回): "
         if ! IFS= read -r -s new_pw; then
@@ -14597,7 +14840,7 @@ cmds = {
     "share.status": {
         "supported": True, "since": 23, "isolated": False, "isolation": iso,
         "options": [], "readonly": True, "root_required": False,
-        "note": "只读分享服务状态 (菜单 服务端12/多节点14→1 同入口): 不自动安装，"
+        "note": "只读分享服务状态 (菜单 服务端12/多节点12→1 同入口): 不自动安装，"
                 "没装 ok=true 且 data.installed=false + admin_base/host/port/public_base/hint。",
     },
     # ---- WARP 可选增强（唯一实现 src/warp.py；只调用 warp-core CLI）----
@@ -19623,15 +19866,19 @@ doc = {
             "last_port": last_port, "range_length": (last_port - first_port + 1) if is_hop else 1,
             "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport",
             "xray_field": "finalmask.quicParams.udpHop.ports（+interval 秒，必填）"},
+    # password: 与链接 userinfo 一致的完整凭据 (--reveal 时; 脱敏模式只给
+    # 前缀)。PCC 消费字段, password_masked 保留兼容 (FED-001/5)。
     "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
+             "password": auth_disp or None,
              "password_masked": auth_disp,
              "reveal": reveal, "needs_user": False,
-             "user": auth_user or None,
+             "user": auth_user or None, "username": auth_user or None,
              "user_count": len(auth_users) if auth_type == "userpass" else 0,
              "users": auth_users if auth_type == "userpass" else [],
              "credential_form": ("user:password" if auth_type == "userpass" else "password"),
              "source": "panel:node_auth_detail()"},
     "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),
+             "password": obfs_disp or None,
              "password_set": bool(obfs_pw), "password_masked": mask(obfs_pw)},
     "tls": {
         "sni": sni or host, "insecure": insecure, "cert_trusted": trusted,
@@ -19655,6 +19902,7 @@ doc = {
                   "ignore_client_bandwidth": (bw_ignore == "true")},
     "formats": formats,
     "warnings": warnings,
+    "password": auth_disp or None,
     "share_url": uri or None,
     "contains_credentials": True,
     "masked": not reveal,
@@ -21762,9 +22010,9 @@ _hy2cli_server() {
     certs)  _hy2cli_cmd_server_certs ;;
     warp)   # server warp status|rotate|... 与顶层 warp 同一实现 (src/warp.py)
       if [[ "$JSON" == "1" ]]; then
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@" --json
+        python3 "$(hy2_self_dir)/src/warp.py" "$@" --json
       else
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@"
+        python3 "$(hy2_self_dir)/src/warp.py" "$@"
       fi ;;
     cert)
       local cop="${1:-}"; [[ $# -gt 0 ]] && shift || true
@@ -25040,7 +25288,7 @@ _hy2_cli_main() {
   local _HY2CLI_PROJECT="hysteria2"
   local JSON=0
   local _HY2CLI_SCRIPT_DIR
-  _HY2CLI_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" \
+  _HY2CLI_SCRIPT_DIR="$(hy2_self_dir 2>/dev/null)" \
     || _HY2CLI_SCRIPT_DIR="$PWD"
 
   # ---- 伪根/测试挂钩（HY2_ROOT）：同时映射节点目录与产物目录，交给面板机器入口 ----
@@ -25089,15 +25337,15 @@ _hy2_cli_main() {
       _hy2cli_server "$@"; _rc=$? ;;
     share)
       if [[ "$JSON" == "1" ]]; then
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@" --json; _rc=$?
+        python3 "$(hy2_self_dir)/src/share_client.py" "$@" --json; _rc=$?
       else
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/share_client.py" "$@"; _rc=$?
+        python3 "$(hy2_self_dir)/src/share_client.py" "$@"; _rc=$?
       fi ;;
     warp)
       if [[ "$JSON" == "1" ]]; then
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@" --json; _rc=$?
+        python3 "$(hy2_self_dir)/src/warp.py" "$@" --json; _rc=$?
       else
-        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@"; _rc=$?
+        python3 "$(hy2_self_dir)/src/warp.py" "$@"; _rc=$?
       fi ;;
     service)
       local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
@@ -25245,15 +25493,20 @@ PY
 }
 _hy2x_client_list() {
   ensure_client_dirs
-  local cur=""; [[ -f "$CLIENT_DIR/current.yaml" ]] && cur=$(awk '/^server:/{print $2;exit}' "$CLIENT_DIR/current.yaml")
+  local cur="" cname="" egress='{"ip":null,"warp":null,"error":"尚未设置当前节点"}'
+  if [[ -f "$CLIENT_DIR/current.yaml" ]]; then
+    cur=$(awk '/^server:/{print $2;exit}' "$CLIENT_DIR/current.yaml" | tr -d '"')
+    cname=$(client_current_name)
+    egress=$(client_egress_probe_json)
+  fi
   local items="[]" f name srv
   for f in "$CLIENT_NODE_DIR"/*.yaml; do [[ -f "$f" ]] || continue
-    name="${f##*/}"; name="${name%.yaml}"; srv=$(awk '/^server:/{print $2;exit}' "$f")
-    items=$(python3 -c 'import json,sys;r=json.loads(sys.argv[1]);r.append({"name":sys.argv[2],"server":sys.argv[3]});print(json.dumps(r,ensure_ascii=False))' "$items" "$name" "$srv")
+    name="${f##*/}"; name="${name%.yaml}"; srv=$(awk '/^server:/{print $2;exit}' "$f" | tr -d '"')
+    items=$(python3 -c 'import json,sys;r=json.loads(sys.argv[1]);r.append({"name":sys.argv[2],"server":sys.argv[3],"current":sys.argv[2]==sys.argv[4]});print(json.dumps(r,ensure_ascii=False))' "$items" "$name" "$srv" "$cname")
   done
-  _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"nodes":json.loads(sys.argv[1]),"current_server":sys.argv[2]},ensure_ascii=False))' "$items" "$cur")"
+  _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"nodes":json.loads(sys.argv[1]),"current_name":sys.argv[3] or None,"current_server":sys.argv[2],"egress":json.loads(sys.argv[4])},ensure_ascii=False))' "$items" "$cur" "$cname" "$egress")"
 }
-_hy2x_client_import() { # --uri URI|--url 分享服务链接|--file F [--name N] [--socks5 A] [--http A]
+_hy2x_client_import() { # --uri URI|--url 分享服务链接|--file F [--name N] [--socks5 A] [--http A] [--force]
   ensure_client_dirs
   local name uri file s5 hp
   name=$(_hy2x_arg --name "$@"); uri=$(_hy2x_arg --uri "$@"); file=$(_hy2x_arg --file "$@")
@@ -25270,10 +25523,26 @@ _hy2x_client_import() { # --uri URI|--url 分享服务链接|--file F [--name N]
   fi
   s5=$(_hy2x_arg --socks5 "$@"); hp=$(_hy2x_arg --http "$@")
   s5="${s5:-127.0.0.1:26542}"; hp="${hp:-127.0.0.1:26543}"
+  local force=0; _hy2x_has --force "$@" && force=1
+  # 落盘前校验 listen: 坏地址不存坏节点、不切 current (FED-001/4)
+  if ! client_listen_validate "$s5" || ! client_listen_validate "$hp" || [[ "$s5" == "$hp" ]]; then
+    _json_fail INVALID_ARGUMENT "本地代理监听不合法: socks5=$s5 http=$hp (要 host:port 且两者不同，未导入)" null 2; return 2
+  fi
   [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺 --name (或用 --url 分享链接可省略)" null 2; return 2; }
   name=$(sanitize_node_name "$name")
   [[ "$name" != "__illegal__" && -n "$name" ]] || { _json_fail INVALID_ARGUMENT "节点名非法" null 2; return 2; }
   local dest="$CLIENT_NODE_DIR/${name}.yaml"
+  # 同名已存在不得静默覆盖: 无 --force 明确冲突报错 (exit 5), 不写不切
+  local overwritten=false _old_dest_sum=""
+  if [[ -f "$dest" ]]; then
+    if [[ "$force" != "1" ]]; then
+      _json_fail CONFLICT "客户端节点 $name 已存在，未覆盖；换 --name 改名导入，或加 --force 明确覆盖" \
+        "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1],"existing":True,"file":sys.argv[2]},ensure_ascii=False))' "$name" "$dest")" 5
+      return 5
+    fi
+    overwritten=true
+    _old_dest_sum=$(md5sum "$dest" 2>/dev/null | awk '{print $1}')
+  fi
   local imported_names=("$name")
   if [[ -n "$file" ]]; then
     [[ -f "$file" ]] || { _json_fail NOT_FOUND "文件不存在: $file" null 4; return 4; }
@@ -25349,8 +25618,14 @@ PY
     printf '# [%s] (Realms P2P 导入)\n%s\n\nsocks5:\n  listen: %s\nhttp:\n  listen: %s\n' "$name" "$gen" "$s5" "$hp" > "$dest"
   else _json_fail INVALID_ARGUMENT "需 --uri hysteria2://.../realms://... 或 --file" null 2; return 2; fi
   chmod 600 "$dest" 2>/dev/null || true
-  if [[ ! -f "$CLIENT_DIR/current.yaml" ]]; then cp "$dest" "$CLIENT_DIR/current.yaml"; fi
-  _hy2x_emit "$(python3 -c 'import json,sys;names=sys.argv[3:];print(json.dumps({"name":sys.argv[1],"file":sys.argv[2],"count":len(names),"imported":[{"name":n,"file":sys.argv[2].rsplit("/",1)[0]+"/"+n+".yaml"} for n in names]},ensure_ascii=False))' "$name" "$dest" "${imported_names[@]}")"
+  if [[ ! -f "$CLIENT_DIR/current.yaml" ]]; then
+    cp "$dest" "$CLIENT_DIR/current.yaml"
+  elif [[ "$overwritten" == "true" && -n "$_old_dest_sum" \
+          && "$(md5sum "$CLIENT_DIR/current.yaml" 2>/dev/null | awk '{print $1}')" == "$_old_dest_sum" ]]; then
+    # 覆盖的正是当前节点: current 同步新配置, 不留旧配置假装在用
+    cp "$dest" "$CLIENT_DIR/current.yaml"
+  fi
+  _hy2x_emit "$(python3 -c 'import json,sys;names=sys.argv[4:];print(json.dumps({"name":sys.argv[1],"file":sys.argv[2],"overwritten":sys.argv[3]=="true","count":len(names),"imported":[{"name":n,"file":sys.argv[2].rsplit("/",1)[0]+"/"+n+".yaml"} for n in names]},ensure_ascii=False))' "$name" "$dest" "$overwritten" "${imported_names[@]}")"
 }
 _hy2x_client_switch() { # --name N [--no-restart]
   ensure_client_dirs
@@ -25377,11 +25652,13 @@ _hy2x_client_remove() { # --name N --yes
 _hy2x_client_current() {
   ensure_client_dirs
   [[ -f "$CLIENT_DIR/current.yaml" ]] || { _json_fail NOT_FOUND "尚未设置当前节点" null 4; return 4; }
-  local srv s5 hp
-  srv=$(awk '/^server:/{print $2;exit}' "$CLIENT_DIR/current.yaml")
-  s5=$(awk '/^socks5:/{f=1;next} f&&/listen:/{print $2;exit}' "$CLIENT_DIR/current.yaml")
-  hp=$(awk '/^http:/{f=1;next} f&&/listen:/{print $2;exit}' "$CLIENT_DIR/current.yaml")
-  _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"server":sys.argv[1],"socks5":sys.argv[2],"http":sys.argv[3]},ensure_ascii=False))' "$srv" "$s5" "$hp")"
+  local srv s5 hp cname egress
+  srv=$(awk '/^server:/{print $2;exit}' "$CLIENT_DIR/current.yaml" | tr -d '"')
+  s5=$(awk '/^socks5:/{f=1;next} f&&/listen:/{print $2;exit}' "$CLIENT_DIR/current.yaml" | tr -d '"')
+  hp=$(awk '/^http:/{f=1;next} f&&/listen:/{print $2;exit}' "$CLIENT_DIR/current.yaml" | tr -d '"')
+  cname=$(client_current_name)
+  egress=$(client_egress_probe_json)
+  _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[4] or None,"server":sys.argv[1],"socks5":sys.argv[2],"http":sys.argv[3],"egress":json.loads(sys.argv[5])},ensure_ascii=False))' "$srv" "$s5" "$hp" "$cname" "$egress")"
 }
 _hy2x_client_service() { # start|stop|restart|status
   local op="${1:-status}"
@@ -25615,7 +25892,7 @@ _hy2x_dispatch() { # 返回 99 = 非本节命令，交回原生 CLI 主分发
     "server restart-all") _hy2x_server_restart_all ;;
     "server export-all") shift 2; _hy2x_export_all "$@" ;;
     "server advanced-defaults") shift 2; _hy2x_adv_defaults "$@" ;;
-    "server preset") shift 2; bash "$(dirname "${BASH_SOURCE[0]:-$0}")/install-preset.sh" "$@" --json ;;
+    "server preset") shift 2; bash "$(hy2_self_dir)/install-preset.sh" "$@" --json ;;
     "client list") _hy2x_client_list ;;
     "client current") _hy2x_client_current ;;
     "client import") shift 2; _hy2x_client_import "$@" ;;

@@ -213,7 +213,9 @@ class WarpTest(unittest.TestCase):
         self.assertNotIn("::/0", text)
         self.assertIn("addr: 127.0.0.1:19093", text)
         feeder = json.loads((self.install / "warp-feeder.json").read_text())
-        self.assertIn({"inbound": ["warp-feeder"], "ip_version": 6,
+        # FED-001/8: feeder+probe 两入站都拒 IPv6, fail-open 回直连不暴露 v6
+        self.assertIn({"inbound": ["warp-feeder", "warp-probe"],
+                       "ip_version": 6,
                        "action": "reject"}, feeder["route"]["rules"])
         # 未标记 default 只有域名规则，无 warp(all)
         dtext = (self.etc / "config.yaml").read_text()

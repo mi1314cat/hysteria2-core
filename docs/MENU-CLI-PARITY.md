@@ -26,11 +26,11 @@
 | 一键部署/整机初始化 | `server install` / install.sh server |
 | Realms/中继 | `server relay list\|mapping add\|mapping remove\|apply\|probe\|server show\|server set` |
 | WARP 管理 | `warp status\|rotate\|recover\|ensure\|reconcile\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
-| 分享服务管理（服务端菜单 12 / 多节点 14：状态/生成某节点链接/查看已有/撤销/导入说明，列表编号选） | `share status`（只读不自动装，没装 installed=false）/ `share create --name N [--host H]` / `share list` / `share revoke --token T` / `share ensure`；建节点/导出完成页自动生成并打印链接（M内核+HY2 两版），create/ensure 缺失默认自动安装 |
+| 分享服务管理（服务端菜单 12 / 多节点 12：状态/生成某节点链接/查看已有/撤销/导入说明，列表编号选） | `share status`（只读不自动装，没装 installed=false）/ `share create --name N [--host H]` / `share list` / `share revoke --token T` / `share ensure`；建节点/导出完成页自动生成并打印链接（M内核+HY2 两版），create/ensure 缺失默认自动安装 |
 | 导出地址选择（多节点 5/6：IPv4/IPv6 自动多源探测，探测不到手动输入公网 IP/域名或 0 返回，不无限循环） | `server export-all --host H` / `server node export --name N --host H`（H 可为公网 IP 或域名） |
 | 内核升级/卸载 | `server upgrade [--to]` / `server uninstall --yes-i-mean-it` |
 | 诊断/doctor | `server doctor [--name]` / `status` / `server config validate --name` |
-| 客户端导入/列表/切换/当前/删除 | `client import [--name N] (--uri\|--url 分享服务链接\|--file)` / `client list` / `client switch --name` / `client current` / `client remove --name --yes` |
+| 客户端导入/列表/切换/当前/删除 | `client import [--name N] (--uri\|--url 分享服务链接\|--file)` / `client list`（含 current 标记+实际出口 egress{ip,warp,error}）/ `client switch --name` / `client current`（含 name+egress，测不到 error 明说） / `client remove --name --yes` |
 | 客户端代理监听 | `client lan show` / `client lan --listen ...` |
 | 客户端服务/日志 | `client service start\|stop\|restart\|status` / `client logs [--lines]` |
 | 客户端带宽 | `client bandwidth show` / `client bandwidth set --up N --down N` |
@@ -45,3 +45,12 @@
   健康检查/测试拨号、客户端内核安装、realms:// 导入），菜单与 CLI 共用同一 core。
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
+
+- 2.3.15 (FED-20270101-HY2-001): WARP status 回执加 `selector{now,direct}`，标记/域名
+  实际直连时 warnings ⚠ + 菜单红字 + `warp-events.log` 事件日志，生产/显式
+  `HY2_WARP_AUTO_RECOVER=1` 触发 recover 自愈（域名-only 不再静默）；
+  `server node export --json` 加 `data.password`/`data.auth.password`/`username`
+  （--reveal 完整且与链接一致，脱敏只给前缀，`password_masked` 保留）；
+  `share create/ensure --auto-install` 在 HY2_ROOT 伪根下拒绝碰真服务/真系统
+  （显式 SHARE_SERVICE_URL 指向隔离服务才放行，exit 7 明说）；
+  多节点菜单删重复导出项重编号 1-12，中继菜单删旧重复项重编号 1-9。

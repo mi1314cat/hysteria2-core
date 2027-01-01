@@ -2,7 +2,7 @@
 # 全面菜单逐项验证 (2027-01-01 陈平实测: 多节点 5 导出选 IPv4/IPv6 后无限
 # 循环; 找不到分享服务入口)。伪根 + 假 systemctl/journalctl/curl(回显全死)/
 # hostname(只有私网)/ip(只有私网) + 假分享服务, 逐菜单喂输入冒烟:
-# 服务端 1-12、多节点 1-14、WARP 子菜单、分享子菜单、导出 5/6/9/10、
+# 服务端 1-12、多节点 1-12、WARP 子菜单、分享子菜单、导出 5/6、
 # 证书、日志。断言: 不超时、不 command not found、标记文案出现、能退回。
 set -uo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"; REPO="$(cd -- "$HERE/.." && pwd)"
@@ -165,9 +165,9 @@ run_case() { # name inputs marker cmd...
 }
 
 # ---- 静态: 分享入口显眼 + 版本 ----
-grep -q "12.*分享服务管理" "$PANEL" && grep -q "14. 分享服务管理" "$PANEL" \
-  && ok "分享入口: 服务端12 + 多节点14" || bad "分享入口缺失"
-[[ "$(cat "$REPO/VERSION")" == "2.3.14" ]] && ok "VERSION 2.3.14" || bad "VERSION 未 bump"
+grep -q "12.*分享服务管理" "$PANEL" && grep -q "12. 分享服务管理" "$PANEL" \
+  && ok "分享入口: 服务端12 + 多节点12" || bad "分享入口缺失"
+[[ "$(cat "$REPO/VERSION")" == "2.3.15" ]] && ok "VERSION 2.3.15" || bad "VERSION 未 bump"
 grep -q "src/share_client.py:644" "$PANEL" && ok "share_client.py 进分发清单" || bad "share_client.py 不在分发清单"
 
 # ---- 导出探测: 多源/手动校验单元 ----
@@ -193,8 +193,7 @@ run_case "导出手动私网拒绝后0返回" '5\n3\n10.0.0.5\n0\n\n0\n' "私网
 run_case "导出手动连错3次有限退出" '5\n3\nbad!!\nbad!!\nbad!!\n\n0\n' "手动输入 3 次都不合格" node_menu
 run_case "导出某节点6 手动IP+分享链接" \
   '6\n2\n3\n198.51.100.10\n\n0\n' "M内核(Mihomo)客户端导入: http://127.0.0.1:$PORT/share/" node_menu
-run_case "导出9合并到6可取消" '9\n0\n\n0\n' "已合并到 多节点管理→6" node_menu
-run_case "导出10合并到6可取消" '10\n0\n\n0\n' "已合并到 多节点管理→6" node_menu
+run_case "多节点9 高级默认值(重复导出项已删)" '9\nn\n\n0\n' "高级设置默认值" node_menu
 # 分享交付失败不卡导出全部 (死分享+禁自动安装)
 CASE_ENV='export SHARE_SERVICE_URL="http://127.0.0.1:9" HY2_SHARE_AUTO_INSTALL=0 HY2_SHARE_PUBLIC_BASE=""'
 run_case "导出全部 分享失败跳过续跑汇总" \
@@ -202,7 +201,7 @@ run_case "导出全部 分享失败跳过续跑汇总" \
 
 # ---- 服务端菜单 1-12 ----
 run_case "服务端菜单显示+无效选项+返回" '99\n\n0\n' "12. 分享服务管理" server_menu
-run_case "服务端1 多节点进出" '1\n0\n\n0\n' "14. 分享服务管理" server_menu
+run_case "服务端1 多节点进出" '1\n0\n\n0\n' "12. 分享服务管理" server_menu
 run_case "服务端2 日志选节点" '2\n2\n\n0\n' "fake journal line" server_menu
 run_case "服务端3 服务管理返回" '3\n0\n\n0\n' "服务管理" server_menu
 run_case "服务端3 指定节点重启(假systemctl)" '3\n2\n2\n3\n\n0\n' "已重启" server_menu
@@ -212,7 +211,7 @@ run_case "服务端6 防火墙查看" '6\n1\n\n0\n\n0\n' "防火墙后端" serve
 run_case "服务端6 找空闲端口" '6\n4\n3\n\n\n\n0\n\n0\n' "连续 3 个空闲端口" server_menu
 run_case "服务端6 放行非法端口拦截" '6\n2\nabc\n0\n\n0\n' "端口非法" server_menu
 run_case "服务端7 预设q取消" '7\nq\n\n0\n' "已取消" server_menu
-run_case "服务端7 预设非法档位报错不卡" '7\nbogus-profile\n\n0\n' "install-preset 退出码" server_menu
+run_case "服务端7 预设非法档位报错不卡" '7\n9\n\n0\n' "无效档位" server_menu
 run_case "服务端8 流量统计状态" '8\n1\n\n0\n' "trafficStats" server_menu
 run_case "服务端9 一键部署可取消" '9\nn\n\n0\n' "已取消一键部署" server_menu
 run_case "服务端10 Realms说明" '10\n4\n\n0\n\n0\n' "Realms P2P 中转" server_menu
@@ -234,7 +233,7 @@ out=$(SHARE_SERVICE_URL="http://127.0.0.1:9" timeout 10 bash "$PANEL" --json sha
 out=$(timeout 15 bash "$PANEL" --json capabilities 2>/dev/null)
 [[ "$out" == *'"share.status"'* ]] && ok "capabilities 含 share.status" || bad "capabilities 缺 share.status"
 
-# ---- 多节点菜单 1-14 ----
+# ---- 多节点菜单 1-12 ----
 run_case "多节点1 列表" '1\n\n0\n' "01) default" node_menu
 run_case "多节点2 新增取消" '2\n0\n\n0\n' "已取消新增节点" node_menu
 run_case "多节点2 新增gamma全流程" \
@@ -246,16 +245,16 @@ run_case "多节点4 删除取消不删" '4\n2\nNO\n\n0\n' "多节点管理" nod
 [[ -f "$ETC/alpha.yaml" ]] && ok "删除取消 alpha 还在" || bad "删除取消误删 alpha"
 run_case "多节点7 修改菜单返回(无字面转义)" '7\n2\n0\n\n0\n' "修改节点 alpha" node_menu
 run_case "多节点8 证书清单" '8\n\n0\n' "证书清单" node_menu
-run_case "多节点11 高级默认值不改" '11\nn\n\n0\n' "高级设置默认值" node_menu
-run_case "多节点11 高级默认值回车走完保存" \
+run_case "多节点9 高级默认值不改" '9\nn\n\n0\n' "高级设置默认值" node_menu
+run_case "多节点9 高级默认值回车走完保存" \
   'y\n\n\n\n\n\n\n\n\n\n\n\n\n' "高级默认值已保存" adv_defaults_menu
-run_case "多节点12 多用户列表" '12\n3\n0\n\n0\n' "alice" node_menu
-run_case "多节点13 节点日志" '13\n2\n\n0\n' "fake journal line" node_menu
-run_case "多节点14 分享菜单状态" '14\n1\n\n0\n\n0\n' "分享服务管理" node_menu
+run_case "多节点10 多用户列表" '10\n3\n0\n\n0\n' "alice" node_menu
+run_case "多节点11 节点日志" '11\n2\n\n0\n' "fake journal line" node_menu
+run_case "多节点12 分享菜单状态" '12\n1\n\n0\n\n0\n' "分享服务管理" node_menu
 
 # ---- 子菜单深挖: 中继/分流取消/Realms/WARP其余/改出口/流量开关 ----
 run_case "中继菜单 列表+服务端菜单无效+导入节点" \
-  '1\n\n10\n9\n\n5\n1\n2\n\n0\n' "中继服务端已保存" relay_menu
+  '1\n\n9\n9\n\n9\n2\n198.51.100.10:16680\ntestpw\n\n\n0\n' "中继服务端已保存" relay_menu
 run_case "分流 添加出站/规则/删规则/清空 均可取消" \
   '5\n2\n2\n0\n\n4\n0\n\n5\n0\n\n6\nn\n\n0\n\n0\n' "已取消清空分流" server_menu
 run_case "Realms 创建节点只走一遍+导出链接" \

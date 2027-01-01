@@ -85,7 +85,7 @@ bash "$PANEL" --json server node advanced show --name nope >/dev/null 2>&1
 [[ $? -eq 4 ]] && ok "advanced 节点不存在 rc4" || bad "advanced 不存在 rc"
 
 # ---- realms 导入 + 客户端流量/Parrot/跳跃 ----
-out=$(bash "$PANEL" --json client import --name r1 --uri 'realms://tok123@198.51.100.10/myrealm?auth=pw&insecure=1&pin=abcd')
+out=$(bash "$PANEL" --json client import --name r1 --uri 'realms://tok123@198.51.100.10/myrealm?auth=pw&insecure=1&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
 single_json "$out" && [[ "$(echo "$out"|j 'd["ok"]')" == True ]] && ok "realms import" || bad "realms import: $out"
 [[ "$(grep -c '^socks5:' "$CLIENT_DIR/nodes/r1.yaml")" == 1 ]] && ok "realms 无重复 socks5 段" || bad "realms socks5 重复"
 out=$(bash "$PANEL" --json client traffic set --congestion bbr --bbr-profile aggressive --up 45 --down 150 --parrot off --hop-interval 30s)

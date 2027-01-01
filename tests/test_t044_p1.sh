@@ -190,7 +190,7 @@ has "创建结果回显出口" "$out" "出口      : WARP待定"
 # ================= 7) 静态门禁: 菜单/node_add 文案 =================
 menu_seg=$(sed -n '/^node_menu()/,/^}/p' "$PANEL" | grep -v '^[[:space:]]*#')
 hasnt "多节点菜单不暴露内部名" "$menu_seg" "hy2-cli"
-has "菜单 11 是高级默认值" "$menu_seg" "11. 高级设置默认值"
+has "菜单 9 是高级默认值" "$menu_seg" "9. 高级设置默认值"
 add_seg=$(sed -n '/^node_add()/,/^node_add_noninteractive/p' "$PANEL")
 has "新增节点含出口选择" "$add_seg" "ask_node_egress"
 has "新增节点只问是否改高级" "$add_seg" "修改高级配置?"

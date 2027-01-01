@@ -17,9 +17,23 @@ issued shares (content is immutable in Share-Service); re-create to refresh.
 """
 import argparse, json, os, re, subprocess, sys, urllib.parse, urllib.request, urllib.error
 
-ETC = os.environ.get("SHARE_ETC", "/etc/proxy-share-service")
+# 隔离环境 (HY2_ROOT 伪根): 分享服务路径一律收进伪根, 不探测/不安装真系统
+# 服务 (FED-001/6)。显式 SHARE_SERVICE_URL = 调用方明确指向的服务才允许连;
+# 显式 SHARE_ETC/SHARE_PORT_FILE 同理视为明确指定。
+HY2_ROOT = os.environ.get("HY2_ROOT", "").strip()
+ISOLATED = bool(HY2_ROOT)
+ETC = os.environ.get("SHARE_ETC") or (
+    os.path.join(HY2_ROOT, "etc/proxy-share-service") if ISOLATED
+    else "/etc/proxy-share-service")
 ENV_FILE = os.environ.get("SHARE_ENV_FILE", os.path.join(ETC, "env"))
-PORT_FILE = os.environ.get("SHARE_PORT_FILE", "/run/proxy-share-service/port")
+PORT_FILE = os.environ.get("SHARE_PORT_FILE") or (
+    os.path.join(HY2_ROOT, "run/proxy-share-service/port") if ISOLATED
+    else "/run/proxy-share-service/port")
+
+
+def isolated_blocked():
+    """伪根下且未显式指定服务地址: 禁止碰真分享服务/真系统安装。"""
+    return ISOLATED and not os.environ.get("SHARE_SERVICE_URL", "").strip()
 
 
 def _env_file_val(key):
@@ -116,9 +130,11 @@ def req(method, path, body=None, token=None):
 
 
 def admin_token():
-    for p in (os.environ.get("SHARE_ADMIN_TOKEN_FILE", ""),
-              os.path.join(ETC, "admin.token"),
-              "/opt/proxy-share-service/admin.token"):
+    cands = [os.environ.get("SHARE_ADMIN_TOKEN_FILE", ""),
+             os.path.join(ETC, "admin.token")]
+    if not ISOLATED:
+        cands.append("/opt/proxy-share-service/admin.token")
+    for p in cands:
         if p and os.path.exists(p):
             return open(p).read().strip()
     return os.environ.get("SHARE_ADMIN_TOKEN", "")
@@ -130,6 +146,15 @@ def ensure(auto_install=None):
     auto_install=None 表示按命令默认（create/ensure 自动装，list/revoke 不装）；
     HY2_SHARE_AUTO_INSTALL=0 全局禁用自动安装，=1 全局允许。
     """
+    if isolated_blocked():
+        # 伪根/隔离: 不探测真服务 (127.0.0.1:9443 可能是现网), 不自动安装
+        # 到真系统路径。显式 SHARE_SERVICE_URL 指向隔离服务才放行 (见上)。
+        fail("MISSING_DEPENDENCY",
+             "隔离环境 (HY2_ROOT=%s) 下拒绝自动安装/连接真分享服务；"
+             "如需在隔离内测分享，请显式设 SHARE_SERVICE_URL 指向隔离服务，"
+             "或去掉 HY2_ROOT 在真机执行 share ensure" % HY2_ROOT, 7,
+             {"isolated": True, "hy2_root": HY2_ROOT})
+        return None
     try:
         st, h = req("GET", "/api/v1/health")
         if st == 200:
@@ -263,20 +288,25 @@ def main():
         base = admin_base()
         parsed = urllib.parse.urlparse(base)
         health, installed = {}, False
-        try:
-            st, h = req("GET", "/api/v1/health")
-            if st == 200 and isinstance(h, dict):
-                health, installed = h, True
-        except Exception:
-            pass
+        if not isolated_blocked():
+            try:
+                st, h = req("GET", "/api/v1/health")
+                if st == 200 and isinstance(h, dict):
+                    health, installed = h, True
+            except Exception:
+                pass
         pub, pub_src = public_base(health)
         data = {"installed": installed, "running": installed,
                 "admin_base": base, "host": parsed.hostname or "",
                 "port": parsed.port or health.get("port"),
                 "public_base": pub, "public_base_source": pub_src,
                 "provider": PROVIDER, "health": health,
+                "isolated": ISOLATED,
                 "auto_install": os.environ.get("HY2_SHARE_AUTO_INSTALL", "") != "0",
                 "hint": ("" if installed else
+                         "隔离环境 (HY2_ROOT) 未探测真分享服务; 显式设 "
+                         "SHARE_SERVICE_URL 指向隔离服务才连接"
+                         if isolated_blocked() else
                          "分享服务未安装/未运行; 生成链接或 share ensure 会自动安装")}
         return emit(True, "OK", "ok" if installed else "not installed", data,
                     {"health": health, "installed": installed})

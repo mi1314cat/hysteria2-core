@@ -56,6 +56,7 @@ class Env:
         e = os.environ if environ is None else environ
         self.e = e
         root = (e.get("HY2_ROOT") or "").strip()
+        self.root = root
         install = (e.get("HY2_WARP_INSTALL_ROOT") or "").strip()
         if not install:
             install = (str(Path(root) / "root/catmi/hy2") if root
@@ -96,6 +97,10 @@ class Env:
     @property
     def feeder_log(self):
         return self.install / "warp-feeder.log"
+
+    @property
+    def events_log(self):
+        return self.install / "warp-events.log"
 
 
 def node_file(env, name):
@@ -717,7 +722,13 @@ def build_feeder_config(data, provider):
     outbounds = []
     if data["fail_open"]:
         for ob in route_frag.get("outbounds") or []:
-            outbounds.append(json.loads(json.dumps(ob)))
+            ob = json.loads(json.dumps(ob))
+            # fail-open 回直连不得暴露服务器 IPv6: warp-core 片段的直连
+            # 出站可能没带 domain_resolver, 强制 IPv4-only 解析 (FED-001/8)
+            if ob.get("tag") == "warp-direct-v4" or ob.get("type") == "direct":
+                ob["domain_resolver"] = {"server": "local",
+                                         "strategy": "ipv4_only"}
+            outbounds.append(ob)
         if not any(o.get("tag") == "warp-fallback" for o in outbounds):
             raise WarpError("INTERNAL",
                             "warp-core sing-box route 片段缺 warp-fallback selector")
@@ -750,7 +761,7 @@ def build_feeder_config(data, provider):
         "route": {
             "rules": [
                 {"action": "sniff"},
-                {"inbound": ["warp-feeder"], "ip_version": 6,
+                {"inbound": ["warp-feeder", "warp-probe"], "ip_version": 6,
                  "action": "reject"},
                 {"inbound": ["warp-probe"], "outbound": "warp"},
                 {"inbound": ["warp-feeder"], "outbound": target},
@@ -770,6 +781,43 @@ def build_feeder_config(data, provider):
     return cfg, report
 
 
+def singbox_candidates(env):
+    """feeder sing-box 候选路径（按序）: catmi 布局各内核目录 > 常见安装位。
+    HY2_ROOT 伪根下只看伪根内, 不泄漏宿主 /root/catmi (隔离测试不碰现网)。"""
+    parent = env.install.parent
+    cands = [parent / "sing-box" / "sing-box",
+             parent / "sing-box-client" / "sing-box"]
+    # catmi 布局: /root/catmi/<各内核>/sing-box (如 sing-box/sb 旁路副本)
+    try:
+        cands += sorted(parent.glob("*/sing-box"))
+        cands += sorted(parent.glob("*/sing-box-client/sing-box"))
+    except OSError:
+        pass
+    if env.root:
+        base = Path(env.root) / "root/catmi"
+        cands += [base / "sing-box" / "sing-box"]
+        try:
+            cands += sorted(base.glob("*/sing-box"))
+        except OSError:
+            pass
+    else:
+        cands += [Path("/root/catmi/sing-box/sing-box"),
+                  Path("/root/catmi/sing-box-client/sing-box")]
+        try:
+            cands += sorted(Path("/root/catmi").glob("*/sing-box"))
+        except OSError:
+            pass
+        cands += [Path("/usr/local/bin/sing-box"), Path("/usr/bin/sing-box"),
+                  Path("/opt/sing-box/sing-box"),
+                  Path("/opt/catmi/sing-box/sing-box"),
+                  Path.home() / ".local/bin/sing-box"]
+    seen, out = set(), []
+    for c in cands:
+        if str(c) not in seen:
+            seen.add(str(c)); out.append(c)
+    return out
+
+
 def singbox_binary(env):
     """feeder sing-box 探测: 显式 env > PATH > catmi 统一布局 > 常见路径。
     catmi 布局服务端 /root/catmi/sing-box/sing-box 不在 PATH, 必须默认探测;
@@ -780,16 +828,7 @@ def singbox_binary(env):
     found = shutil.which("sing-box")
     if found:
         return found
-    parent = env.install.parent
-    candidates = [
-        parent / "sing-box" / "sing-box",
-        Path("/root/catmi/sing-box/sing-box"),
-        parent / "sing-box-client" / "sing-box",
-        Path("/root/catmi/sing-box-client/sing-box"),
-        Path("/usr/local/bin/sing-box"),
-        Path("/opt/sing-box/sing-box"),
-    ]
-    for cand in candidates:
+    for cand in singbox_candidates(env):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
@@ -862,10 +901,13 @@ def _feeder_start(env, data):
     binary = singbox_binary(env)
     if not binary:
         if env.production:
+            searched = "、".join(str(c) for c in singbox_candidates(env)[:8])
             raise WarpError(
                 "MISSING_DEPENDENCY",
                 "feeder 需要 sing-box 二进制（HY2 靠本地 sing-box feeder 出 WARP），"
-                "未找到；装 sing-box 或设 HY2_WARP_SINGBOX_BIN 后重试",
+                f"未找到（已探测 PATH 与 {searched} 等）；"
+                "请先装 catmi sing-box 内核（/root/catmi/sing-box/sing-box），"
+                "或设 HY2_WARP_SINGBOX_BIN=<sing-box 路径> 后重试",
                 EXIT_MISSING)
         return {**feeder_status(env, data),
                 "skipped": "sing-box 未找到（非生产环境跳过启动）"}
@@ -1494,6 +1536,48 @@ def recover_warp(env, no_restart=False, force=False):
                   "仍不行把 WARP 管理页截图发回排查")
 
 
+def selector_status(env, data, feeder=None):
+    """feeder selector 当前值 (Clash API): watchdog 切直连后 now=warp-direct-v4。
+    查不到如实回 now=None+error, 不拿标记意图冒充实际出口 (FED-001/1)。"""
+    if not data["fail_open"]:
+        return {"now": "warp", "direct": False, "error": None,
+                "note": "fail-open 关, feeder 直连 warp endpoint 无直连回退"}
+    if feeder is not None and not feeder.get("running"):
+        return {"now": None, "direct": False,
+                "error": "转发进程未运行, selector 未查"}
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{data['clash_port']}/proxies/warp-fallback")
+    if data.get("clash_secret"):
+        req.add_header("Authorization", f"Bearer {data['clash_secret']}")
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            now = (json.loads(r.read()) or {}).get("now")
+    except Exception as ex:
+        return {"now": None, "direct": False,
+                "error": f"selector 查询失败: {type(ex).__name__}"}
+    return {"now": now, "direct": bool(now and now != "warp"), "error": None}
+
+
+def _log_warp_event(env, key, message):
+    """fail-open 切直连/恢复落事件日志 (状态变化才写, 防菜单刷新刷屏)。"""
+    try:
+        env.install.mkdir(parents=True, exist_ok=True)
+        state_file = env.install / "warp-alert-state.json"
+        try:
+            last = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            last = {}
+        if last.get("key") == key:
+            return
+        with open(env.events_log, "a", encoding="utf-8") as fh:
+            fh.write(f"{_now()} {message}\n")
+        os.chmod(env.events_log, 0o600)
+        _write_0600(state_file, json.dumps(
+            {"key": key, "at": _now()}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def status_data(env):
     data = load_state(env)
     info = detect(env)
@@ -1517,11 +1601,16 @@ def status_data(env):
                         f"节点出口里重新选 WARP 生效）: {pending}")
     feeder = feeder_status(env, data)
     egress = egress_data(env, data, info, feeder)
+    selector = selector_status(env, data, feeder)
     recovery = None
-    # 生产环境发现实际没走 WARP 就当场自动恢复（带冷却），不只报警；
-    # 非生产/探测关/HY2_WARP_AUTO_RECOVER=0 不触发，status 保持只读
-    if (marked and egress.get("actual_warp") != "on"
-            and env.production
+    want_warp = bool(marked or data["domains"])
+    # 生产环境 (或显式 HY2_WARP_AUTO_RECOVER=1) 发现实际没走 WARP 就当场
+    # 自动恢复 (带冷却), 不只报警; 域名-only 同样触发, 不再静默直连。
+    # 非生产/探测关/HY2_WARP_AUTO_RECOVER=0 不触发, status 保持只读。
+    if (want_warp and (egress.get("actual_warp") != "on"
+                       or selector.get("direct"))
+            and (env.production
+                 or env.e.get("HY2_WARP_AUTO_RECOVER") == "1")
             and env.e.get("HY2_WARP_AUTO_RECOVER") != "0"
             and env.e.get("HY2_WARP_PROBE") != "0"
             and info["installed"] and info["registered"]):
@@ -1529,25 +1618,38 @@ def status_data(env):
             recovery = recover_warp(env)
             egress = recovery.get("egress") or egress
             feeder = feeder_status(env, load_state(env))
+            selector = selector_status(env, load_state(env), feeder)
         except Exception as ex:
             recovery = {"recovered": False,
                         "reason": f"自动恢复出错：{getattr(ex, 'message', ex)}"}
     if recovery and recovery.get("recovered") and recovery.get("needed"):
         warnings.append("已自动恢复 WARP 出口：" + str(recovery.get("reason")))
-    elif marked and egress.get("actual_warp") == "off":
+        _log_warp_event(env, "recovered",
+                        "WARP 出口已自动恢复: " + str(recovery.get("reason")))
+    elif want_warp and (egress.get("actual_warp") == "off"
+                        or selector.get("direct")):
+        who = "标记节点" if marked else "WARP 域名"
+        sel = (f"（出口开关当前={selector['now']}）"
+               if selector.get("direct") else "")
+        msg = (f"⚠ {who}实际出口不是 WARP，当前走直连{sel}："
+               + str((recovery or {}).get("reason")
+                     or ("WARP 隧道是通的，但出口被切到直连后没切回来"
+                         if egress.get("warp_on") == "on"
+                         else egress.get("warp_probe_error")
+                         or "WARP 隧道没通"))
+               + "；可在 WARP 管理选「修复 WARP 出口」立即重试")
+        warnings.append(msg)
+        _log_warp_event(env, f"direct:{selector.get('now')}:"
+                        f"{egress.get('actual_warp')}", msg)
+    elif want_warp and not egress.get("actual_ip"):
+        who = "标记节点" if marked else "WARP 域名"
         warnings.append(
-            "⚠ 标记节点实际出口不是 WARP，当前走直连："
-            + str((recovery or {}).get("reason")
-                  or ("WARP 隧道是通的，但出口被切到直连后没切回来"
-                      if egress.get("warp_on") == "on"
-                      else egress.get("warp_probe_error")
-                      or "WARP 隧道没通"))
-            + "；可在 WARP 管理选「修复 WARP 出口」立即重试")
-    elif marked and not egress.get("actual_ip"):
-        warnings.append(
-            "⚠ 标记节点实际出口未测到（"
+            f"⚠ {who}实际出口未测到（"
             + str(egress.get("actual_probe_error") or "未知")
             + "），不能确认已走 WARP")
+    elif want_warp and egress.get("actual_warp") == "on" \
+            and not selector.get("direct"):
+        _log_warp_event(env, "on", "WARP 实际出口正常 (warp=on)")
     return {**info, "enabled": bool(marked or data["domains"]
                                     or data["landing_nodes"]),
             "nodes": nodes, "marked_nodes": marked, "pending_nodes": pending,
@@ -1559,6 +1661,7 @@ def status_data(env):
             "auto_install": effective_auto_install(env, data),
             "state_path": str(env.state_path),
             "feeder": feeder,
+            "selector": selector,
             "egress": egress,
             "recovery": recovery,
             "watchdog": watchdog_status(env), "warnings": warnings}
@@ -1866,6 +1969,8 @@ def _egress_label(st, node):
     if node in (st.get("landing_nodes") or {}):
         return _c(BLUE, "落地出口")
     if node in (st.get("marked_nodes") or []):
+        if (st.get("selector") or {}).get("direct"):
+            return _c(RED, "WARP⚠当前直连")
         return _c(GREEN, "WARP")
     if node in (st.get("pending_nodes") or []):
         return _c(YELLOW, "WARP 待定 (当前直连)")
@@ -1886,7 +1991,7 @@ def print_warp_status(st):
              + (f", {eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
              + ")" if eg.get("warp_ip") else
              f" ({eg.get('warp_probe_error') or '未实测'})"))
-    if st.get("marked_nodes"):
+    if st.get("marked_nodes") or st.get("domains"):
         print(f"  标记节点实际出口 IP: {_ip_word(eg.get('actual_ip'))}"
               + (f" ({_state_word(eg['actual_warp'] == 'on', 'warp=on', 'warp=off')})"
                  if eg.get("actual_ip") else
@@ -1915,8 +2020,12 @@ def print_warp_status(st):
           f"自动安装: {_state_word(st['auto_install'], '开', '关', YELLOW)} · "
           f"转发进程: {_state_word(st['feeder']['running'], '运行中', '未运行', feeder_bad)} · "
           f"健康监测: {_state_word(st['watchdog']['running'], '运行中', '未运行', feeder_bad)}")
+    sel = st.get("selector") or {}
+    if sel.get("direct"):
+        print(f"  {_c(RED, '⚠ 出口开关当前在直连 (' + str(sel.get('now')) + ')，标记流量没走 WARP')}")
     for w in st["warnings"]:
-        print(f"  {_c(YELLOW, '提示:')} {_c(YELLOW, w) if '⚠' in w else w}")
+        print(f"  {_c(RED if '⚠' in w else YELLOW, '提示:')} "
+              f"{_c(RED, w) if '⚠' in w else w}")
 
 
 _ORIG_INPUT = builtins.input
@@ -1999,8 +2108,13 @@ def warp_menu(env):
                 a = argparse.Namespace(action=action, target=target,
                                        value=value, user="", password="",
                                        no_restart=False)
-                msg = cmd_warp(env, a)[2]
-                print(_c(YELLOW if "⚠" in msg else GREEN, msg))
+                rc, _code, msg, data = cmd_warp(env, a)
+                # 失败红字、带 ⚠ 警告黄/红字, 不许丢返回码假报绿 (FED-001/1)
+                print(_c(RED if rc != 0 else
+                         YELLOW if "⚠" in msg else GREEN, msg))
+                for w in ((data or {}).get("warp") or {}).get("warnings") or []:
+                    if "⚠" in w and w not in msg:
+                        print(_c(RED, "  " + w))
             if choice in ("0", "q", "exit"):
                 return EXIT_OK
             elif choice == "1":

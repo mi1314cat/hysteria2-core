@@ -147,7 +147,8 @@ done
 # 面板源: 脚本旁边真有整仓文件才算本地源。
 # curl 一键时 BASH_SOURCE 是 /dev/fd/63, dirname 是 /dev/fd —— 以前直接
 # cp -a /dev/fd/. 必炸 (cannot stat '/dev/fd/./4'), 一键从来装不上。
-_src_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
+_self_real="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "${BASH_SOURCE[0]:-$0}")"
+_src_dir="$(cd "$(dirname "$_self_real")" 2>/dev/null && pwd || echo "")"
 if [[ -n "$_src_dir" && -f "$_src_dir/hy2-panel-b.sh" \
       && -f "$_src_dir/src/server/server.sh" && -f "$_src_dir/src/client/client.sh" ]]; then
     HY2_PANEL_ROOT="$_src_dir"
@@ -213,12 +214,25 @@ if [[ "$HY2_PANEL_ROOT" != "$HY2_INSTALL_ROOT" ]]; then
 fi
 
 mkdir -p "$(dirname "$HY2_SHIM")"
-# 命令软链 (统一方案): 直接指向安装根面板, 更新面板即更新命令, 无 wrapper 漂移
+# 命令软链 (统一方案): 直接指向安装根面板, 更新面板即更新命令, 无 wrapper 漂移。
+# 同名已存在不得静默覆盖 (FED-001/2): 已指向本面板=幂等; 指向别处/普通
+# 文件先备份再换链并明说; 目录不碰。
+_hy2_shim_target="$HY2_INSTALL_ROOT/hy2-panel-b.sh"
 if [[ -d "$HY2_SHIM" && ! -L "$HY2_SHIM" ]]; then
-    print_warn "命令路径 $HY2_SHIM 是目录, 跳过软链"
+    print_warn "命令路径 $HY2_SHIM 是目录, 跳过软链 (未改动)"
+elif [[ -L "$HY2_SHIM" && "$(readlink -f "$HY2_SHIM" 2>/dev/null)" == "$(readlink -f "$_hy2_shim_target" 2>/dev/null)" ]]; then
+    print_info "shortcut $HY2_SHIM -> $_hy2_shim_target (已就位)"
+elif [[ -e "$HY2_SHIM" || -L "$HY2_SHIM" ]]; then
+    _hy2_shim_bak="${HY2_SHIM}.bak-$(date +%Y%m%d%H%M%S)"
+    if cp -a "$HY2_SHIM" "$_hy2_shim_bak" 2>/dev/null; then
+        ln -sfn "$_hy2_shim_target" "$HY2_SHIM"
+        print_warn "命令路径 $HY2_SHIM 原有内容已备份到 $_hy2_shim_bak, 现改为软链 -> $_hy2_shim_target"
+    else
+        print_warn "命令路径 $HY2_SHIM 已存在且备份失败, 未覆盖 (面板在 $_hy2_shim_target)"
+    fi
 else
-    ln -sfn "$HY2_INSTALL_ROOT/hy2-panel-b.sh" "$HY2_SHIM"
-    print_info "shortcut $HY2_SHIM -> $HY2_INSTALL_ROOT/hy2-panel-b.sh"
+    ln -s "$_hy2_shim_target" "$HY2_SHIM"
+    print_info "shortcut $HY2_SHIM -> $_hy2_shim_target"
 fi
 # 权限: 安装根含节点产物/客户端配置/中继认证, root-only; 脚本可执行。
 chmod 0700 "$HY2_INSTALL_ROOT" 2>/dev/null; chmod g-s "$HY2_INSTALL_ROOT" 2>/dev/null || true
