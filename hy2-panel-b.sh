@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.0 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.1 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -727,7 +727,7 @@ scan_certs() {
 #   都调用这里；不再各自写一份 cp/chown，避免"一处修好一处还坏"。
 #   目标: 证书/私钥装到 $HY2_ETC 后，服务用户 (hysteria) 必须可读；
 #         失败时给出可操作原因 (哪一步 / 哪个用户 / 缺什么权限)。
-#   ★ 安全底线: 不把私钥放宽成"所有人可读"，只做 0644(证书)/0640(私钥) + 属组 hysteria，
+#   ★ 安全底线: 不把私钥放宽成"所有人可读"，只做 0644(证书)/0600(私钥) + 属主 hysteria，
 #     或 setfacl u:hysteria:r--；任何一步做不到就如实拒绝，不静默降级。
 # =========================================================
 HY2_SERVICE_USER="${HY2_SERVICE_USER:-hysteria}"   # 伪根回归测试可覆盖；生产恒为 hysteria
@@ -950,10 +950,22 @@ cert_install_core() {
     crt_dst="${HY2_ETC}/cert-${domain}.crt"
     key_dst="${HY2_ETC}/key-${domain}.key"
 
-    local auto_note=""
+    local auto_note="" fallback_note=""
     if [[ "$mode" == "auto" ]]; then
         mode="$(cert_mode_guess "$crt_src")"
         auto_note="未指定证书模式，按源路径自动选择 mode=$mode"
+    fi
+    # link 源路径某级目录对服务用户不可达 (如 /root mode=700 下的其它项目证书):
+    # 全自动处理——不改源目录权限、不退回自签、不让用户手动输指令，
+    # 自动降级 copy 并明说不跟随续期。菜单/CLI/预设共用此核心，口径一致。
+    if [[ "$mode" == "link" ]]; then
+        local blk_auto=""
+        blk_auto="$(hy2_path_blocker "$crt_src" 2>/dev/null)"
+        [[ -z "$blk_auto" ]] && blk_auto="$(hy2_path_blocker "$key_src" 2>/dev/null)"
+        if [[ -n "$blk_auto" ]]; then
+            mode="copy"
+            fallback_note="直引(link)因目录 $blk_auto ($(hy2_stat_brief "$blk_auto")) 对 ${HY2_SERVICE_USER} 缺 x 位不可达，已自动降级为复制(copy)；未改动源目录/源文件权限，副本不跟随续期，续期后需重新选择证书或重建节点"
+        fi
     fi
     CERT_MODE="$mode"
 
@@ -977,18 +989,13 @@ cert_install_core() {
         for f in "$crt_src" "$key_src"; do
             hy2_can_read_as_svc "$f" && continue
             if ! hy2_grant_svc_read "$f"; then
-                CERT_INSTALL_STEP="授权源文件"
-                local blk; blk="$(hy2_path_blocker "$f" 2>/dev/null)"
-                CERT_INSTALL_ERR="直引(link)失败：${HY2_SERVICE_USER} 用户读不到源文件 $f ($(hy2_stat_brief "$f"))。"
-                if [[ -n "$blk" ]]; then
-                    CERT_INSTALL_ERR+="路径遍历被阻断: 目录 $blk ($(hy2_stat_brief "$blk")) 对 ${HY2_SERVICE_USER} 缺 x 位（进不去子目录）。"
-                    CERT_INSTALL_ERR+="修正: chmod o+x $blk，或 chgrp $(hy2_svc_group) $blk && chmod g+x $blk。"
-                fi
-                CERT_INSTALL_ERR+="需要: setfacl -m u:${HY2_SERVICE_USER}:r-- $f（或 chgrp $(hy2_svc_group) $f && chmod g+r $f）。"
-                CERT_INSTALL_ERR+="已拒绝静默降级为复制（复制不跟随续期，正是你要避免的问题）；确需复制请显式 --cert-mode copy。"
-                return 1
+                # 授权做不到也全自动降级 copy，不让用户手动 setfacl/chmod
+                mode="copy"; CERT_MODE="copy"
+                fallback_note="直引(link)因 ${HY2_SERVICE_USER} 读不到源文件 $f 且自动授权失败，已自动降级为复制(copy)；副本不跟随续期，续期后需重新选择证书或重建节点"
+                break
             fi
         done
+        if [[ "$mode" == "link" ]]; then
         # 续期后新文件也带读权限: 给续期目录加默认 ACL (尽力而为)
         local dflt_note=""
         if hy2_cert_renewal_dir "$crt_src"; then
@@ -1019,21 +1026,26 @@ cert_install_core() {
         # 链接建立后再核一次最终可读性（防源路径某一级目录缺 x 位）
         for f in "$crt_dst" "$key_dst"; do
             if ! hy2_can_read_as_svc "$f"; then
-                CERT_INSTALL_STEP="校验可读性"
-                CERT_INSTALL_ERR="直引(link)已建立但 ${HY2_SERVICE_USER} 仍读不到 $f (源 $(readlink -f "$f" 2>/dev/null); 检查源路径每一级目录的 x 位)"
                 rm -f -- "$crt_dst" "$key_dst" 2>/dev/null
-                return 1
+                mode="copy"; CERT_MODE="copy"
+                fallback_note="直引(link)建立后 ${HY2_SERVICE_USER} 仍读不到 $f，已自动降级为复制(copy)；副本不跟随续期，续期后需重新选择证书或重建节点"
+                break
             fi
         done
+        if [[ "$mode" != "link" ]]; then
+            : # 落到下方 copy 分支
+        else
         CERT_PATH="$crt_dst"; KEY_PATH="$key_dst"
         CERT_INSTALL_NOTE="${auto_note:+$auto_note；}直引(link): $crt_dst -> $crt_src；源证书续期后链接自动指向新内容（目标路径不变），但 hysteria 只在启动时读证书 → 续期后需重启节点"
         [[ -n "$HY2_PERM_ACTIONS" ]] && CERT_INSTALL_NOTE+="；已授权: $HY2_PERM_ACTIONS"
         [[ -n "$dflt_note" ]] && CERT_INSTALL_NOTE+="；$dflt_note"
         cert_meta_write "$CERT_INSTALL_NAME" link "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
         return 0
+        fi
+        fi
     fi
 
-    # ---- 复制: 副本进 $HY2_ETC, 属主 root:hysteria, 证书 0644 / 私钥 0640 ----
+    # ---- 复制: 副本进 $HY2_ETC, 属主 hysteria, 证书 0644 / 私钥 0600 ----
     # 目标若是上次 link 模式留下的符号链接, 必须先删链接: 否则 cp 会顺着链接写穿到源文件
     # (cp 会直接报 "are the same file")。
     for f in "$crt_dst" "$key_dst"; do
@@ -1072,27 +1084,42 @@ cert_install_core() {
         CERT_INSTALL_ERR="系统里没有 ${HY2_SERVICE_USER} 用户（hysteria 内核未安装？）。先装内核，或创建该用户后再建节点"
         return 1
     fi
-    if ! out=$(chown "root:$(hy2_svc_group)" "$crt_dst" "$key_dst" 2>&1); then
+    if ! out=$(chown "${HY2_SERVICE_USER}:$(hy2_svc_group)" "$crt_dst" "$key_dst" 2>&1); then
         CERT_INSTALL_STEP="chown"
-        CERT_INSTALL_ERR="复制后改属主失败: chown root:$(hy2_svc_group) $crt_dst $key_dst (${out:-无输出})"
+        CERT_INSTALL_ERR="复制后改属主失败: chown ${HY2_SERVICE_USER}:$(hy2_svc_group) $crt_dst $key_dst (${out:-无输出})"
         return 1
     fi
     chmod 644 "$crt_dst" 2>/dev/null
-    chmod 640 "$key_dst" 2>/dev/null
+    chmod 600 "$key_dst" 2>/dev/null
     for f in "$crt_dst" "$key_dst"; do
         if ! hy2_can_read_as_svc "$f"; then
             CERT_INSTALL_STEP="校验可读性"
-            CERT_INSTALL_ERR="复制完成但 ${HY2_SERVICE_USER} 读不到 $f ($(hy2_stat_brief "$f"))；修正: chown root:$(hy2_svc_group) $f && chmod 640 $f (或 setfacl -m u:${HY2_SERVICE_USER}:r-- $f)"
+            CERT_INSTALL_ERR="复制完成但 ${HY2_SERVICE_USER} 读不到 $f ($(hy2_stat_brief "$f"))；修正: chown ${HY2_SERVICE_USER}:$(hy2_svc_group) $f && chmod 600 $f (证书 chmod 644，或 setfacl -m u:${HY2_SERVICE_USER}:r-- $f)"
             return 1
         fi
     done
     CERT_PATH="$crt_dst"; KEY_PATH="$key_dst"
-    CERT_INSTALL_NOTE="${auto_note:+$auto_note；}复制(copy): $crt_src -> $crt_dst (root:$(hy2_svc_group) 644/640)"
+    CERT_INSTALL_NOTE="${auto_note:+$auto_note；}${fallback_note:+$fallback_note；}复制(copy): $crt_src -> $crt_dst (${HY2_SERVICE_USER}:$(hy2_svc_group) 644/600)"
     if hy2_cert_renewal_dir "$crt_src"; then
         CERT_INSTALL_WARN+="源证书位于续期目录 $(dirname "$crt_src"): 副本不随续期更新，续期后需重新复制/重建节点（想自动跟随请用 --cert-mode link）; "
     fi
     cert_meta_write "$CERT_INSTALL_NAME" copy "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
     return 0
+}
+
+# 证书已在 $HY2_ETC 内原地引用时，权限也全自动设好 (644/600 属主服务用户)，
+# 不让用户手动 chmod/chown。仅动 $HY2_ETC 内的文件。
+cert_fix_inplace_perms() {  # $1=crt $2=key → 0 可读就绪 / 1 仍不可读
+    local crt="$1" key="$2"
+    case "$crt" in "${HY2_ETC}/"*) ;; *) return 1 ;; esac
+    case "$key" in "${HY2_ETC}/"*) ;; *) return 1 ;; esac
+    [[ -f "$crt" && -f "$key" ]] || return 1
+    if hy2_svc_user_exists; then
+        chown "${HY2_SERVICE_USER}:$(hy2_svc_group)" "$crt" "$key" 2>/dev/null || true
+    fi
+    chmod 644 "$crt" 2>/dev/null || true
+    chmod 600 "$key" 2>/dev/null || true
+    hy2_can_read_as_svc "$crt" && hy2_can_read_as_svc "$key"
 }
 
 # ================================
@@ -1183,9 +1210,12 @@ ask_cert() {
                                 [[ -n "$CERT_INSTALL_WARN" ]] && print_warning "$CERT_INSTALL_WARN"
                             else
                                 print_error "证书安装失败 (步骤: $CERT_INSTALL_STEP): $CERT_INSTALL_ERR"
-                                print_warning "已退回自签证书 (节点仍可用, 但客户端需锁指纹)"
-                                _ask_cert_selfsigned; return 0
+                                print_warning "未退回自签，请重新选择证书方案 (输 0 返回)"
+                                CERT_PATH=""; KEY_PATH=""; CERT_DOMAIN=""
+                                continue 2
                             fi
+                        else
+                            cert_fix_inplace_perms "$CERT_PATH" "$KEY_PATH" || true
                         fi
                         print_ok "使用证书: $CERT_DOMAIN (crt=$CERT_PATH key=$KEY_PATH mode=${CERT_MODE:-in-place})"
                         return 0
@@ -1225,9 +1255,12 @@ ask_cert() {
                             [[ -n "$CERT_INSTALL_WARN" ]] && print_warning "$CERT_INSTALL_WARN"
                         else
                             print_error "证书安装失败 (步骤: $CERT_INSTALL_STEP): $CERT_INSTALL_ERR"
-                            print_warning "已退回自签证书 (节点仍可用, 但客户端需锁指纹)"
-                            _ask_cert_selfsigned; return 0
+                            print_warning "未退回自签，请重新选择证书方案 (输 0 返回)"
+                            CERT_PATH=""; KEY_PATH=""; CERT_DOMAIN=""
+                            continue
                         fi
+                    else
+                        cert_fix_inplace_perms "$CERT_PATH" "$KEY_PATH" || true
                     fi
                     print_ok "使用手动证书: $CERT_DOMAIN (mode=${CERT_MODE:-in-place})"
                     return 0
@@ -1894,9 +1927,9 @@ CERT_PATH="${HY2_ETC}/server.crt"; KEY_PATH="${HY2_ETC}/server.key"
     openssl req -x509 -nodes -newkey rsa:2048 \
     -keyout "$KEY_PATH" -out "$CERT_PATH" \
     -subj "/CN=${domain}" -addext "subjectAltName=DNS:${domain}" -days 36500 && \
-    chown "root:$(hy2_svc_group)" "$KEY_PATH" "$CERT_PATH" 2>/dev/null
+    chown "${HY2_SERVICE_USER}:$(hy2_svc_group)" "$KEY_PATH" "$CERT_PATH" 2>/dev/null
     chmod 644 "$CERT_PATH" 2>/dev/null
-    chmod 640 "$KEY_PATH" 2>/dev/null
+    chmod 600 "$KEY_PATH" 2>/dev/null
     print_info "已生成自签证书 (CN=${domain})"
 }
 
@@ -2770,9 +2803,9 @@ gen_node_selfsigned_cert() {  # $1=节点名 $2=域名
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "$NODE_KEY" -out "$NODE_CERT" \
         -subj "/CN=${dom}" -addext "subjectAltName=DNS:${dom}" -days 36500 >/dev/null 2>&1 || return 1
-    chown "root:$(hy2_svc_group)" "$NODE_CERT" "$NODE_KEY" 2>/dev/null
+    chown "${HY2_SERVICE_USER}:$(hy2_svc_group)" "$NODE_CERT" "$NODE_KEY" 2>/dev/null
     chmod 644 "$NODE_CERT" 2>/dev/null
-    chmod 640 "$NODE_KEY" 2>/dev/null
+    chmod 600 "$NODE_KEY" 2>/dev/null
     return 0
 }
 
@@ -3665,8 +3698,9 @@ node_add_noninteractive() {
             NI_CERT_NOTE="$CERT_INSTALL_NOTE"; NI_CERT_WARN="$CERT_INSTALL_WARN"
         else
             CERT_PATH="$cert"; KEY_PATH="$key"
+            cert_fix_inplace_perms "$CERT_PATH" "$KEY_PATH" || true
             NI_CERT_MODE="in-place"; NI_CERT_SOURCE="$cert"
-            NI_CERT_NOTE="证书已在本机 ${HY2_ETC} 内, 原地引用"
+            NI_CERT_NOTE="证书已在本机 ${HY2_ETC} 内, 原地引用 (权限已自动设为 ${HY2_SERVICE_USER} 可读 644/600)"
         fi
     else
         [[ -n "$domain" ]] || { NI_ERR="缺少证书: 用 --domain 生成自签证书, 或 --cert/--key 指定已有证书"; return 2; }
@@ -13019,7 +13053,7 @@ cmds = {
                 "--cert-mode copy|link|auto: auto = 源在续期目录(/home/web/certs、/root/.acme.sh、"
                 "/etc/letsencrypt/live 等)时 link(符号链接直引, 续期自动跟随), 其它 copy"
                 "(副本不跟随续期, 会打印警告); link 会为 hysteria 用户补读权限"
-                "(setfacl u:hysteria:r-- + 续期目录默认 ACL), 做不到就明确报错、不静默降级为 copy; "
+                "(setfacl u:hysteria:r-- + 续期目录默认 ACL); link 因目录权限不可达/授权失败时全自动降级 copy 并在回执明说不跟随续期, 不让用户手动改权限; copy 副本 644/600 属主 hysteria; "
                 "非法参数一律 INVALID_ARGUMENT / exit 2 且不写任何文件",
     },
     "server.certs": {
