@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.4 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.6 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -899,6 +899,7 @@ def sha(p):
     except Exception:
         return ""
 doc = {
+    "mihomo_config": (formats.get("mihomo") or {}).get("config"),
     "name": name, "mode": mode, "domain": domain,
     "cert_source": crt_src, "key_source": key_src,
     "cert_path": crt_dst, "key_path": key_dst,
@@ -2747,12 +2748,13 @@ node_export_client() {
         return 1
     fi
 
-    local listen cert authp masq obfs_pw ech_pem sni pinhex port_start rest
+    local obfs_pw obfs_type ech_pem sni pinhex port_start rest
     listen=$(node_get "$sf" listen)
     cert=$(node_get "$sf" cert)
     authp=$(node_get "$sf" auth)
     masq=$(node_get "$sf" masq)
     obfs_pw=$(node_get "$sf" obfs_pw)
+    obfs_type=$(node_get "$sf" obfs_type); [[ -n "$obfs_type" ]] || obfs_type=salamander
     ech_pem=$(node_get "$sf" ech_key)
 
     # sni 必须等于服务器 TLS 证书里的域名 (CN/SAN), 否则 quic-go 服务端 TLS 校验拒绝 (CRYPTO_ERROR 0x150)
@@ -2765,7 +2767,7 @@ node_export_client() {
     [[ "$pinhex" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]] && pinhex=""
 
     local out_dir="${NODES_OUT_DIR}/${name}"
-    local outc="$out_dir/client.yaml" outl="$out_dir/share.txt"
+    local outc="$out_dir/client.yaml" outl="$out_dir/share.txt" outm="$out_dir/mihomo.yaml"
     mkdir -p "$out_dir"
 
     # 端口/跳跃 (剥引号; 单口或区间)
@@ -2866,16 +2868,16 @@ node_export_client() {
 
 # ---------- mihomo / Clash.Meta 用这一段 ----------
 proxies:
-  - name: HY2-x
+  - name: ${name}
     server: ${NODE_PUBLIC_IP}
     port: ${port_start}
     type: hysteria2
     sni: ${sni}
-    password: ${authp}
+    password: "$(printf '%s' "$authp" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     skip-cert-verify: ${insec_field}
 $( [[ "$insec_field" == "true" && -n "$pinhex" ]] && echo "    fingerprint: ${pinhex}" )
 $( $is_range && echo "    ports: ${rest}" && echo "    hop-interval: 10" || echo "" )
-$( [[ -n "$obfs_pw" ]] && echo "    obfs: salamander" && echo "    obfs-password: ${obfs_pw}" || echo "" )
+$( [[ -n "$obfs_pw" ]] && echo "    obfs: ${obfs_type}" && echo "    obfs-password: \"${obfs_pw}\"" || echo "" )
 ${bw_lines_mihomo}
     alpn:
       - h3
@@ -2904,11 +2906,38 @@ http:
 EOF
     
 
+    # ---------- Mihomo(M内核) 添加节点专用: 独立 proxies+proxy-groups, 整段粘贴/选文件导入 ----------
+    # M 客户端「添加节点」只吃 proxies: YAML(直粘 hysteria2:// 不认), 故单独成文,
+    # 不混官方 yaml 段。字段与上方 client.yaml 的 mihomo 段同源同值。
+    {
+        echo "proxies:"
+        echo "  - name: ${name}"
+        echo "    server: ${NODE_PUBLIC_IP}"
+        echo "    port: ${port_start}"
+        echo "    type: hysteria2"
+        [[ -n "$bw_lines_mihomo" ]] && printf '%s\n' "$bw_lines_mihomo"
+        echo "    sni: ${sni}"
+        printf '    password: %s\n' "$(yaml_scalar "$authp")"
+        echo "    skip-cert-verify: ${insec_field}"
+        [[ "$insec_field" == "true" && -n "$pinhex" ]] && echo "    fingerprint: ${pinhex}"
+        if $is_range; then echo "    ports: ${rest}"; echo "    hop-interval: 10"; fi
+        if [[ -n "$obfs_pw" ]]; then echo "    obfs: ${obfs_type}"; printf '    obfs-password: %s\n' "$(yaml_scalar "$obfs_pw")"; fi
+        echo "    alpn:"
+        echo "      - h3"
+        echo ""
+        echo "proxy-groups:"
+        echo "  - name: 节点选择"
+        echo "    type: select"
+        echo "    proxies:"
+        echo "      - ${name}"
+    } > "$outm"
+    chmod 600 "$outm" 2>/dev/null
+
     # ---------- share link ----------
     local link
     link="hysteria2://$(uri_encode "$authp")@${NODE_PUBLIC_IP}:${port_start}?${link_insec}&sni=${sni}&alpn=h3${link_pin}"
     if [[ -n "$obfs_pw" ]]; then
-        link="${link}&obfs=salamander&obfs-password=$(uri_encode "$obfs_pw")"
+        link="${link}&obfs=${obfs_type}&obfs-password=$(uri_encode "$obfs_pw")"
     else
         link="${link}&obfs=none"
     fi
@@ -2924,14 +2953,127 @@ EOF
     [[ -n "$ech_param" ]] && link="${link}&${ech_param}"
     link="${link}#${name}"
     echo "$link" > "$outl"
-    print_node_delivery "$name"
+    print_node_delivery "$name" fresh
+}
+
+# ---- 分享服务转交 (陈平 2027-01-01: 服务端↔客户端靠分享服务转交) ----
+# 建节点/导出完成页自动生成分享服务链接并直接打印: M 内核版 (proxies 整段,
+# M 客户端添加节点/订阅导入) + HY2 链接版 (本客户端导入)。未装自动安装,
+# 不让用户手动; 失败如实说原因并给一键重试命令, 不假装有链接。
+# 存储 nodes/<n>/share-service.json (0600): 内容哈希没变且未过期则复用,
+# 查看页不重复造链接; 导出/建节点 fresh 强制新发。
+share_delivery_enabled() {
+    [[ "${HY2_SHARE_DELIVERY:-1}" == "0" ]] && return 1
+    # 伪根隔离测试默认不碰真分享服务/不自动安装; 显式给地址才走 (隔离实测)
+    if [[ -n "${HY2_ROOT:-}" && -z "${SHARE_SERVICE_URL:-}" ]]; then return 1; fi
+    case "${NODES_OUT_DIR:-}" in
+        /tmp/*|*/tmp/*) [[ -n "${SHARE_SERVICE_URL:-}" ]] || return 1 ;;
+    esac
+    return 0
+}
+share_client_py() {
+    local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+    for d in "$d" "$INSTALL_DIR" "/root/catmi/hy2" "$(pwd)"; do
+        [[ -f "$d/src/share_client.py" ]] && { printf '%s' "$d/src/share_client.py"; return 0; }
+    done
+    printf '%s' "$d/src/share_client.py"
+}
+share_service_create_one() {  # $1=节点 $2=format $3=host $4=user → stdout=url
+    local n="$1" fmt="$2" host="${3:-}" user="${4:-}" out rc errf
+    errf=$(mktemp)
+    local -a _a=(create --name "$n" --format "$fmt" --ttl "${HY2_SHARE_TTL:-86400}"
+                 --max-uses "${HY2_SHARE_MAX_USES:-5}" --json)
+    [[ -n "$host" ]] && _a+=(--host "$host")
+    [[ -n "$user" ]] && _a+=(--user "$user")
+    out=$(INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" HY2_ROOT="${HY2_ROOT:-}" \
+        python3 "$(share_client_py)" "${_a[@]}" 2>"$errf")
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+        local _msg
+        _msg=$(printf '%s' "$out" | python3 -c 'import json,sys
+try: print(json.loads(sys.stdin.read().strip().splitlines()[-1]).get("message") or "")
+except Exception: print("")' 2>/dev/null)
+        [[ -n "$_msg" ]] || _msg=$(tail -n 2 "$errf" 2>/dev/null | tr '\n' ' ')
+        [[ -n "${SHARE_ERR_FILE:-}" ]] && printf '%s' "$_msg" > "$SHARE_ERR_FILE"
+        SHARE_DELIVERY_ERR="$_msg"
+        rm -f "$errf"
+        return 1
+    fi
+    rm -f "$errf"
+    printf '%s' "$out" | python3 -c 'import json,sys
+d=json.loads(sys.stdin.read().strip().splitlines()[-1])
+print((d.get("data") or {}).get("url") or d.get("url") or "")'
+}
+# 生成/复用两条分享服务链接; 结果 SHARE_SVC_MIHOMO_URL / SHARE_SVC_URI_URL / SHARE_SVC_ERR
+share_service_delivery() {  # $1=节点 [$2=fresh|reuse] [$3=host] [$4=user]
+    local n="$1" mode="${2:-reuse}" host="${3:-}" user="${4:-}"
+    SHARE_SVC_MIHOMO_URL=""; SHARE_SVC_URI_URL=""; SHARE_SVC_ERR=""
+    share_delivery_enabled || { SHARE_SVC_ERR="已关闭自动分享 (HY2_SHARE_DELIVERY=0 或隔离环境)"; return 1; }
+    [[ -f "$(node_file "$n")" ]] || { SHARE_SVC_ERR="节点 $n 配置不存在, 不生成分享"; return 1; }
+    local d="${NODES_OUT_DIR}/$n" meta="${NODES_OUT_DIR}/$n/share-service.json"
+    local hash=""
+    [[ -f "${d}/share.txt" ]] && hash=$(sha256sum "${d}/share.txt" 2>/dev/null | awk '{print $1}')
+    if [[ "$mode" != "fresh" && -f "$meta" ]]; then
+        local cached
+        cached=$(python3 - "$meta" "$hash" <<'PYEOF' 2>/dev/null
+import json, sys, time
+try:
+    d = json.load(open(sys.argv[1]))
+    if d.get("content_hash") == sys.argv[2] and float(d.get("expires_at") or 0) > time.time() + 300:
+        print(d.get("mihomo_url") or "")
+        print(d.get("uri_url") or "")
+except Exception:
+    pass
+PYEOF
+)
+        if [[ -n "$cached" ]]; then
+            SHARE_SVC_MIHOMO_URL=$(printf '%s\n' "$cached" | sed -n 1p)
+            SHARE_SVC_URI_URL=$(printf '%s\n' "$cached" | sed -n 2p)
+            [[ -n "$SHARE_SVC_MIHOMO_URL" || -n "$SHARE_SVC_URI_URL" ]] && return 0
+        fi
+    fi
+    SHARE_ERR_FILE=$(mktemp)
+    SHARE_SVC_MIHOMO_URL=$(share_service_create_one "$n" mihomo "$host" "$user") || SHARE_SVC_MIHOMO_URL=""
+    local err1; err1=$(cat "$SHARE_ERR_FILE" 2>/dev/null); : > "$SHARE_ERR_FILE"
+    SHARE_SVC_URI_URL=$(share_service_create_one "$n" uri "$host" "$user") || SHARE_SVC_URI_URL=""
+    SHARE_SVC_ERR="${err1:-$(cat "$SHARE_ERR_FILE" 2>/dev/null)}"
+    rm -f "$SHARE_ERR_FILE"; SHARE_ERR_FILE=""
+    if [[ -z "$SHARE_SVC_MIHOMO_URL" && -z "$SHARE_SVC_URI_URL" ]]; then
+        [[ -n "$SHARE_SVC_ERR" ]] || SHARE_SVC_ERR="分享服务创建失败"
+        return 1
+    fi
+    mkdir -p "$d"
+    python3 - "$meta" "$hash" "$SHARE_SVC_MIHOMO_URL" "$SHARE_SVC_URI_URL" \
+        "${HY2_SHARE_TTL:-86400}" <<'PYEOF' 2>/dev/null
+import json, os, sys, time
+meta, h, m, u, ttl = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+with open(meta, "w") as f:
+    json.dump({"content_hash": h, "mihomo_url": m, "uri_url": u,
+               "expires_at": int(time.time()) + ttl}, f)
+os.chmod(meta, 0o600)
+PYEOF
+    return 0
+}
+print_share_service_delivery() {  # $1=节点 [$2=mode] [$3=host] [$4=user]
+    local n="$1"
+    echo ""
+    echo "分享服务转交链接 (把链接发给客户端导入; 24 小时内有效, 最多拉取 ${HY2_SHARE_MAX_USES:-5} 次):"
+    if share_service_delivery "$n" "${2:-reuse}" "${3:-}" "${4:-}"; then
+        [[ -n "$SHARE_SVC_MIHOMO_URL" ]] && echo "  M内核(Mihomo)客户端导入: $SHARE_SVC_MIHOMO_URL"
+        [[ -n "$SHARE_SVC_URI_URL" ]] && echo "  HY2 客户端导入:        $SHARE_SVC_URI_URL"
+        echo "  (客户端选「粘贴分享服务链接导入」粘上面链接即可; 链接含节点凭据, 别公开转发)"
+    else
+        print_warning "分享服务链接没生成: ${SHARE_SVC_ERR:-未知原因}"
+        print_info "一键重试 (自动安装分享服务并生成): bash hy2-panel-b.sh --json share create --name $n --format mihomo"
+        print_info "下面仍可直接复制配置给客户端, 不影响节点使用"
+    fi
 }
 
 # 完成即交付 (UX 原则, 见 ~/workspace/ux-lessons.md): 建完/导出完直接打印
 # 用户下一步要用的正文 (分享链接 + 客户端配置), 文件路径只作下方附注,
 # 不让用户自己 cat。菜单完成页与查看页共用; CLI 在 JSON 里带正文 (见 create)。
 print_node_delivery() {
-    local n="$1" d="${NODES_OUT_DIR}/$1"
+    local n="$1" d="${NODES_OUT_DIR}/$1" _mode="${2:-reuse}"
     echo ""
     echo "==================== 节点 $n 客户端交付 (直接复制给客户端) ===================="
     if [[ -f "${d}/share.txt" ]]; then
@@ -2940,14 +3082,22 @@ print_node_delivery() {
     else
         print_warning "分享链接尚未生成 (先执行导出)"
     fi
+    print_share_service_delivery "$n" "$_mode" "${NODE_PUBLIC_IP:-}"
+    if [[ -f "${d}/mihomo.yaml" ]]; then
+        echo ""
+        echo "Mihomo(M内核)客户端: 「添加节点」整段粘贴下面这段 (或选文件导入):"
+        cat "${d}/mihomo.yaml"
+    fi
     if [[ -f "${d}/client.yaml" ]]; then
         echo ""
         echo "客户端配置 (client.yaml):"
         cat "${d}/client.yaml"
     fi
     echo ""
-    echo "  文件保存在: ${d}/client.yaml"
+    echo "  文件保存在: ${d}/mihomo.yaml (Mihomo 添加节点)"
+    echo "              ${d}/client.yaml"
     echo "              ${d}/share.txt"
+    echo "              ${d}/share-service.json (分享服务链接记录)"
 }
 
 node_export_all() {
@@ -4734,7 +4884,7 @@ PYEOF
 # 批量导入分享 URL 里的全部节点; 名称取 URI #片段, 重名加后缀
 client_batch_import_url() {
     ensure_client_dirs
-    printf "粘贴分享 URL (https://.../share/...): "
+    printf "粘贴分享服务链接 (https://.../share/...): "
     read -r url
     [[ "$url" == http://* || "$url" == https://* ]] || { print_error "✗ 不是 http(s) 分享 URL"; return 1; }
     client_listen_validate "${CLIENT_LAN_IP}:26542" && client_listen_validate "${CLIENT_LAN_IP}:26543" \
@@ -4857,7 +5007,7 @@ client_node_import_menu() {
     echo "  1) 粘贴 hysteria2:// 分享链接"
     echo "  2) 导入已有的 yaml 文件 (服务器导出的 client.yaml 或自己写)"
     echo "  3) 粘贴 realms:// Realms P2P 链接"
-    echo "  4) 粘贴分享 URL 批量导入全部节点"
+    echo "  4) 粘贴分享服务链接导入 (服务端建节点给的 https://.../share/... 链接)"
     read -p "选择 (默认1): " im
     if [[ "${im:-1}" == "4" ]]; then client_batch_import_url; return $?; fi
     local name
@@ -7741,6 +7891,7 @@ except Exception:
     local -a _a=(server node export --name "$n" --format all --host "$host" --reveal)
     [[ -n "$user" ]] && _a+=(--user "$user")
     panel_cli_run "${_a[@]}"
+    print_share_service_delivery "$n" fresh "$host" "$user"
 }
 
 ask_export_family_host() {  # → EXPORT_HOST; 0 返回 1; 探测不到明说并重问
@@ -11295,10 +11446,11 @@ hy2_machine_node_create() {
     fi
     firewall_node_check "$name" "$PORT" "${NI_HOP:-}"
     # 完成即交付: JSON 直接带分享链接与客户端配置正文, 路径只作附注字段
-    local _share_url="" _client_cfg=""
+    local _share_url="" _client_cfg="" _mihomo_cfg=""
     [[ -f "${NODES_OUT_DIR}/${name}/share.txt" ]] && _share_url=$(cat "${NODES_OUT_DIR}/${name}/share.txt")
     [[ -f "$NI_CLIENT" ]] && _client_cfg=$(cat "$NI_CLIENT")
-    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"listen\":$(hy2_json_str "$NI_LISTEN"),\"listen_host\":$(hy2_json_str "$NI_LISTEN_HOST"),\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_mode\":$(hy2_json_str "$NI_ECH_MODE"),\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"ech_config_list\":$(hy2_json_str "$NI_ECH_CONFIG"),\"ech_dns_verified\":$NI_ECH_DNS_VERIFIED,\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"firewall\":$FW_CHECK_JSON,\"client_yaml\":$(hy2_json_str "$NI_CLIENT"),\"share_url\":$(hy2_json_str "$_share_url"),\"client_config\":$(hy2_json_str "$_client_cfg")}"
+    [[ -f "${NODES_OUT_DIR}/${name}/mihomo.yaml" ]] && _mihomo_cfg=$(cat "${NODES_OUT_DIR}/${name}/mihomo.yaml")
+    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"listen\":$(hy2_json_str "$NI_LISTEN"),\"listen_host\":$(hy2_json_str "$NI_LISTEN_HOST"),\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_mode\":$(hy2_json_str "$NI_ECH_MODE"),\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"ech_config_list\":$(hy2_json_str "$NI_ECH_CONFIG"),\"ech_dns_verified\":$NI_ECH_DNS_VERIFIED,\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"firewall\":$FW_CHECK_JSON,\"client_yaml\":$(hy2_json_str "$NI_CLIENT"),\"share_url\":$(hy2_json_str "$_share_url"),\"client_config\":$(hy2_json_str "$_client_cfg"),\"mihomo_config\":$(hy2_json_str "$_mihomo_cfg"),\"mihomo_yaml\":$(hy2_json_str "${NODES_OUT_DIR}/${name}/mihomo.yaml")}"
     return 0
 }
 
@@ -13639,10 +13791,10 @@ cmds = {
     },
     "share.create": {
         "supported": True, "since": 20, "isolated": False, "isolation": iso,
-        "options": ["--content-file", "--all", "--name", "--format", "--ttl", "--max-uses", "--auto-install"],
+        "options": ["--content-file", "--all", "--name", "--format", "--ttl", "--max-uses", "--host", "--user", "--auto-install", "--no-auto-install"],
         "root_required": True, "restarts_service": False, "idempotent": False,
         "defaults": {"ttl": "86400 秒", "max_uses": "1", "format": "uri"},
-        "note": "联合公共 Share-Service(provider=hysteria2)，链接优先 public_base 域名。"
+        "note": "联合公共 Share-Service(provider=hysteria2)，建节点/导出完成页自动生成并打印转交链接 (M内核 mihomo 版+HY2 uri 版)；缺失默认自动安装，--no-auto-install/HY2_SHARE_AUTO_INSTALL=0 才禁用。链接优先 public_base 域名，无域名用节点对外主机+分享端口，不拼回环。"
                 "内容来源三选一: --content-file F(不透明文件) | --all(全部当前 active 节点，现导出) | "
                 "--name N 可重复。--format uri(默认，一行一个 hysteria2://)|mihomo|sing-box|hysteria(仅单节点)。"
                 "已发分享内容不可变: 节点增删/改端点不会刷新旧分享，要含新节点必须重新 create 并吊销旧的。"
@@ -18339,6 +18491,12 @@ def mihomo_yaml():
         L.append("      config: \"%s\"" % ech_b64)
     L.append("    alpn:")
     L.append("      - h3")
+    L.append("")
+    L.append("proxy-groups:")
+    L.append("  - name: 节点选择")
+    L.append("    type: select")
+    L.append("    proxies:")
+    L.append("      - %s" % name)
     return "\n".join(L) + "\n"
 
 # ------------------------------------------------------------------ sing-box 片段
@@ -18572,7 +18730,7 @@ if want("mihomo"):
                 "field": "ech-opts.config", "value": ech_b64 or None},
         "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": reason,
-        "note": "mihomo 可以直接吃 hysteria2:// 链接（share_url），也可以粘贴上面的 proxies 片段",
+        "note": "Mihomo(M内核)客户端添加节点: 整段粘贴上面的 proxies+proxy-groups（直粘 hysteria2:// 链接不认）",
     }
 if want("sing-box"):
     ok, reason = gate_for("sing-box")
@@ -18621,7 +18779,7 @@ if want("xray"):
     }
 if want("share-url"):
     formats["share_url"] = {
-        "supported": bool(uri), "label": "分享链接（hysteria2:// URI，mihomo/Clash 可直接导入）",
+        "supported": bool(uri), "label": "分享链接（hysteria2:// URI；Mihomo 添加节点直粘不认，用 mihomo_config）",
         "config": None, "share_url": uri or None, "lang": "uri", "download_name": "",
         "ech": {"supported": True, "embedded": bool(ech_b64), "field": "ech=", "value": ech_b64 or None},
         "credentials_masked": False,
@@ -24272,13 +24430,24 @@ _hy2x_client_list() {
   done
   _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"nodes":json.loads(sys.argv[1]),"current_server":sys.argv[2]},ensure_ascii=False))' "$items" "$cur")"
 }
-_hy2x_client_import() { # --uri URI --name N [--socks5 A] [--http A] | --file F --name N
+_hy2x_client_import() { # --uri URI|--url 分享服务链接|--file F [--name N] [--socks5 A] [--http A]
   ensure_client_dirs
   local name uri file s5 hp
   name=$(_hy2x_arg --name "$@"); uri=$(_hy2x_arg --uri "$@"); file=$(_hy2x_arg --file "$@")
+  local url; url=$(_hy2x_arg --url "$@")
+  [[ -z "$url" && "$uri" == http://* ]] && { url="$uri"; uri=""; }
+  [[ -z "$url" && "$uri" == https://* ]] && { url="$uri"; uri=""; }
+  if [[ -n "$url" ]]; then
+    local _uris_tmp; _uris_tmp=$(mktemp) || { _json_fail INTERNAL "临时文件创建失败" null 1; return 1; }
+    if ! fetch_share_uris "$url" > "$_uris_tmp" 2>/dev/null; then
+      rm -f "$_uris_tmp"; _json_fail INTERNAL "分享链接拉取失败或里面没有 hysteria2 节点: $url" null 1; return 1
+    fi
+    file="$_uris_tmp"
+    [[ -n "$name" ]] || name="share-import"
+  fi
   s5=$(_hy2x_arg --socks5 "$@"); hp=$(_hy2x_arg --http "$@")
   s5="${s5:-127.0.0.1:26542}"; hp="${hp:-127.0.0.1:26543}"
-  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺 --name" null 2; return 2; }
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺 --name (或用 --url 分享链接可省略)" null 2; return 2; }
   name=$(sanitize_node_name "$name")
   [[ "$name" != "__illegal__" && -n "$name" ]] || { _json_fail INVALID_ARGUMENT "节点名非法" null 2; return 2; }
   local dest="$CLIENT_NODE_DIR/${name}.yaml"

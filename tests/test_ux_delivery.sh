@@ -24,7 +24,7 @@ printf 'server: 198.51.100.10:443\nauth: example\n' > "$NODES_OUT_DIR/node1/clie
 out=$(print_node_delivery node1)
 has "直接打印分享链接正文" "$out" 'hysteria2://example@198.51.100.10:443'
 has "直接打印客户端配置正文" "$out" 'server: 198.51.100.10:443'
-has "路径作附注" "$out" "文件保存在: $NODES_OUT_DIR/node1/client.yaml"
+has "路径作附注" "$out" "文件保存在: $NODES_OUT_DIR/node1/mihomo.yaml"
 # 正文在路径附注之前
 link_line=$(printf '%s\n' "$out" | grep -n 'hysteria2://' | cut -d: -f1)
 path_line=$(printf '%s\n' "$out" | grep -n '文件保存在' | cut -d: -f1)

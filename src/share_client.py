@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Share-Service adapter: provider=hysteria2. Detect -> create/list/revoke.
 
-只读/普通命令不自动安装（T-049）：Share-Service 缺失明确 MISSING_DEPENDENCY/exit 7；
-只有显式 --auto-install（或 HY2_SHARE_AUTO_INSTALL=1）才自动安装。
+建分享/ensure 默认自动安装 Share-Service（陈平 2027-01-01：转交靠分享服务，
+不让用户手动装）；HY2_SHARE_AUTO_INSTALL=0 或 --no-auto-install 才禁用。
+list/revoke 只读/清理不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
 Contract (hy2-cli share): single-line JSON envelope {ok,code,message,data,meta}
 plus legacy top-level keys (url/token/shares/health) for existing callers.
@@ -14,9 +15,64 @@ create accepts exactly one content source:
 one hysteria2:// URI per line). Node add/delete does not mutate already
 issued shares (content is immutable in Share-Service); re-create to refresh.
 """
-import argparse, json, os, subprocess, sys, urllib.request, urllib.error
+import argparse, json, os, re, subprocess, sys, urllib.parse, urllib.request, urllib.error
 
-BASE = os.environ.get("SHARE_SERVICE_URL", "http://127.0.0.1:9443")
+ETC = os.environ.get("SHARE_ETC", "/etc/proxy-share-service")
+ENV_FILE = os.environ.get("SHARE_ENV_FILE", os.path.join(ETC, "env"))
+PORT_FILE = os.environ.get("SHARE_PORT_FILE", "/run/proxy-share-service/port")
+
+
+def _env_file_val(key):
+    try:
+        for line in open(ENV_FILE, encoding="utf-8"):
+            line = line.strip()
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def admin_base():
+    """管理 API 恒回环（显式 SHARE_SERVICE_URL 除外）；端口走端口文件>env>9443，
+    不写死 9443（端口回避后实际端口不同，旧版写死是没真用上的原因之一）。"""
+    v = os.environ.get("SHARE_SERVICE_URL", "").strip().rstrip("/")
+    if v:
+        return v
+    port = ""
+    try:
+        port = open(PORT_FILE, encoding="utf-8").read().strip()
+    except OSError:
+        pass
+    port = port or _env_file_val("SHARE_PORT") or os.environ.get("SHARE_PORT", "9443")
+    return "http://127.0.0.1:%s" % port
+
+
+def public_base(health=None, record=None, content=""):
+    """公开链接前缀: env > 服务 env 文件 > health.public_base > 记录 url >
+    内容里节点对外主机+分享端口（无域名时也能转交，不拼回环冒充）。"""
+    for v in (os.environ.get("HY2_SHARE_PUBLIC_BASE", ""),
+              os.environ.get("SHARE_PUBLIC_BASE", ""),
+              _env_file_val("SHARE_PUBLIC_BASE"),
+              (health or {}).get("public_base") or ""):
+        v = str(v).strip().rstrip("/")
+        if v:
+            return v, "configured"
+    rec_url = str((record or {}).get("url") or "").strip()
+    if rec_url:
+        return rec_url.rsplit("/share/", 1)[0], "record"
+    host = os.environ.get("HY2_SHARE_PUBLIC_HOST", "").strip()
+    if not host and content:
+        m = re.search(r"hysteria2://[^@\s]+@\[([^\]]+)\]", content) or \
+            re.search(r"hysteria2://[^@\s]+@([^:\s/?#]+)", content) or \
+            re.search(r"^\s*server:\s*([^\s]+)", content, re.M)
+        if m:
+            host = m.group(1).strip("[]")
+    if host and host not in ("127.0.0.1", "localhost", "::1"):
+        port = urllib.parse.urlparse(admin_base()).port or 9443
+        shown = "[%s]" % host if ":" in host else host
+        return "http://%s:%s" % (shown, port), "node-host"
+    return admin_base(), "loopback"
 PROVIDER = "hysteria2"
 META = {"schema": 1, "project": "hysteria2"}
 
@@ -45,7 +101,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def req(method, path, body=None, token=None):
-    r = urllib.request.Request(BASE + path, method=method,
+    r = urllib.request.Request(admin_base() + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type": "application/json",
                  **({"Authorization": "Bearer " + token} if token else {})})
@@ -61,18 +117,18 @@ def req(method, path, body=None, token=None):
 
 def admin_token():
     for p in (os.environ.get("SHARE_ADMIN_TOKEN_FILE", ""),
-              "/opt/proxy-share-service/admin.token",
-              "/etc/proxy-share-service/admin.token"):
+              os.path.join(ETC, "admin.token"),
+              "/opt/proxy-share-service/admin.token"):
         if p and os.path.exists(p):
             return open(p).read().strip()
     return os.environ.get("SHARE_ADMIN_TOKEN", "")
 
 
-def ensure(auto_install=False):
+def ensure(auto_install=None):
     """Return health dict, or None after emitting an error envelope.
 
-    缺失时默认不自动安装（只读命令尤其不许有安装副作用）；
-    auto_install=True（--auto-install 或 HY2_SHARE_AUTO_INSTALL=1）才装。
+    auto_install=None 表示按命令默认（create/ensure 自动装，list/revoke 不装）；
+    HY2_SHARE_AUTO_INSTALL=0 全局禁用自动安装，=1 全局允许。
     """
     try:
         st, h = req("GET", "/api/v1/health")
@@ -80,18 +136,25 @@ def ensure(auto_install=False):
             return h
     except Exception:
         pass
-    if not (auto_install or os.environ.get("HY2_SHARE_AUTO_INSTALL") == "1"):
+    env = os.environ.get("HY2_SHARE_AUTO_INSTALL", "")
+    allowed = env == "1" or (env != "0" and bool(auto_install))
+    if not allowed:
         fail("MISSING_DEPENDENCY",
-             "share service missing（未自动安装；要装请显式 share ensure --auto-install）", 7)
+             "分享服务未安装/未运行（未自动安装；建分享默认会自动安装，"
+             "或显式 share ensure --auto-install）", 7)
         return None
-    subprocess.run("curl -fsSL https://raw.githubusercontent.com/mi1314cat/Share-Service/main/install.sh | bash",
-                   shell=True, check=False)
+    print("分享服务未检测到，正在自动安装…", file=sys.stderr)
+    cmd = os.environ.get("SHARE_SERVICE_INSTALL_CMD") or (
+        "curl -fsSL https://raw.githubusercontent.com/mi1314cat/Share-Service/main/install.sh | bash")
+    subprocess.run(cmd, shell=True, check=False,
+                   stdout=sys.stderr, stderr=sys.stderr)
     try:
         st, h = req("GET", "/api/v1/health")
     except Exception:
         st, h = 0, {}
     if st != 200:
-        fail("MISSING_DEPENDENCY", "share service install failed", 7)
+        fail("MISSING_DEPENDENCY",
+             "分享服务自动安装后仍不可用（检查网络/systemd 后重试 share ensure）", 7)
         return None
     return h
 
@@ -109,13 +172,18 @@ def hy2_cli(*args):
     return r.returncode, doc
 
 
-def build_content(names, fmt):
+def build_content(names, fmt, host="", user=""):
     """Export named nodes fresh via hy2-cli; return (content, error_tuple)."""
     uris, proxies, outbounds, native = [], [], [], []
     for name in names:
         export_fmt = "share-url" if fmt in ("uri", "share-url") else fmt
-        rc, doc = hy2_cli("server", "node", "export", "--name", name,
-                       "--format", export_fmt, "--reveal")
+        args = ["server", "node", "export", "--name", name,
+                "--format", export_fmt, "--reveal"]
+        if host:
+            args += ["--host", host]
+        if user:
+            args += ["--user", user]
+        rc, doc = hy2_cli(*args)
         data = doc.get("data") or {}
         formats = data.get("formats") or {}
         entry = (formats.get("share_url") if export_fmt == "share-url"
@@ -148,8 +216,12 @@ def build_content(names, fmt):
         return "\n".join(uris) + "\n", None
     if fmt == "mihomo":
         import yaml
-        return yaml.safe_dump({"proxies": proxies}, allow_unicode=True,
-                              sort_keys=False), None
+        names_out = [p.get("name") for p in proxies if isinstance(p, dict) and p.get("name")]
+        return yaml.safe_dump(
+            {"proxies": proxies,
+             "proxy-groups": [{"name": "节点选择", "type": "select",
+                               "proxies": names_out}]},
+            allow_unicode=True, sort_keys=False), None
     if fmt == "sing-box":
         return json.dumps({"outbounds": outbounds}, ensure_ascii=False,
                           indent=2) + "\n", None
@@ -178,10 +250,15 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--auto-install", action="store_true",
-                    help="Share-Service 缺失时允许自动安装（默认不装，明确 exit 7）")
+                    help="Share-Service 缺失时自动安装（create/ensure 本就默认自动装）")
+    ap.add_argument("--no-auto-install", action="store_true",
+                    help="禁用自动安装（缺失明确 exit 7）")
+    ap.add_argument("--host", default="", help="create --name/--all: 节点对外地址（IPv4/IPv6）")
+    ap.add_argument("--user", default="", help="create --name: 多用户节点选用户")
     a = ap.parse_args()
 
-    h = ensure(auto_install=a.auto_install)
+    auto = False if a.no_auto_install else (True if a.auto_install or a.op in ("create", "ensure") else False)
+    h = ensure(auto_install=auto)
     if h is None:
         return 7
     if a.op == "ensure":
@@ -211,20 +288,25 @@ def main():
                     return fail("NOT_FOUND", "没有 active 节点可分享（先 server nodes 看状态）", 4)
             else:
                 names = a.name
-            content, err = build_content(names, a.format)
+            content, err = build_content(names, a.format, a.host, a.user)
             if err:
                 return fail(err[0], err[1], err[2])
-        ctype = {"uri": "text/plain", "yaml": "text/yaml",
-                 "json": "application/json"}.get(getattr(a, "format", ""), "text/plain")
+        ctype = {"uri": "text/plain", "share-url": "text/plain",
+                 "mihomo": "text/yaml", "hysteria": "text/yaml",
+                 "sing-box": "application/json"}.get(a.format, "text/plain")
         st, r = req("POST", "/api/v1/shares",
                     {"provider": PROVIDER, "type": "node", "content": content,
                      "content_type": ctype,
-                     "ttl": a.ttl, "max_uses": a.max_uses}, tk)
+                     "ttl": a.ttl, "max_uses": a.max_uses,
+                     "meta": {"source": "hy2-panel", "nodes": names,
+                              "format": a.format}}, tk)
         if st not in (200, 201):
             return fail("SHARE_ERROR", "share create failed (HTTP %s)" % st, 1,
                         {"status": st, "resp": r}, {"status": st, "resp": r})
-        base = (h.get("public_base") or BASE).rstrip("/")
+        base, base_src = public_base(h, r, content)
         data = {"token": r.get("token"), "url": "%s/share/%s" % (base, r.get("token")),
+                "public_base": base, "public_base_source": base_src,
+                "url_is_loopback": base_src == "loopback",
                 "ttl": a.ttl, "expires_at": r.get("expires_at"),
                 "max_uses": a.max_uses, "provider": PROVIDER,
                 "nodes": names, "format": a.format if names else "content-file",
@@ -238,6 +320,12 @@ def main():
         if st != 200:
             return fail("SHARE_ERROR", "share list failed (HTTP %s)" % st, 1,
                         {"status": st}, {"shares": r})
+        base, base_src = public_base(h)
+        shares = r.get("shares") if isinstance(r, dict) else r
+        if isinstance(shares, list):
+            for rec in shares:
+                if isinstance(rec, dict) and rec.get("token") and not rec.get("url"):
+                    rec["url"] = "%s/share/%s" % (base, rec["token"])
         return emit(True, "OK", "ok", r, {"shares": r})
 
     if a.op == "revoke":

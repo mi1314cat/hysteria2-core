@@ -26,10 +26,10 @@
 | 一键部署/整机初始化 | `server install` / install.sh server |
 | Realms/中继 | `server relay list\|mapping add\|mapping remove\|apply\|probe\|server show\|server set` |
 | WARP 管理 | `warp status\|rotate\|ensure\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
-| 分享 | `share ensure\|create\|list\|revoke` |
+| 分享服务转交 | 建节点/导出完成页自动生成并打印链接（M内核+HY2 两版）；`share ensure\|create --name N\|list\|revoke`，create/ensure 缺失默认自动安装 |
 | 内核升级/卸载 | `server upgrade [--to]` / `server uninstall --yes-i-mean-it` |
 | 诊断/doctor | `server doctor [--name]` / `status` / `server config validate --name` |
-| 客户端导入/列表/切换/当前/删除 | `client import --name (--uri\|--file)` / `client list` / `client switch --name` / `client current` / `client remove --name --yes` |
+| 客户端导入/列表/切换/当前/删除 | `client import [--name N] (--uri\|--url 分享服务链接\|--file)` / `client list` / `client switch --name` / `client current` / `client remove --name --yes` |
 | 客户端代理监听 | `client lan show` / `client lan --listen ...` |
 | 客户端服务/日志 | `client service start\|stop\|restart\|status` / `client logs [--lines]` |
 | 客户端带宽 | `client bandwidth show` / `client bandwidth set --up N --down N` |
@@ -42,5 +42,5 @@
 ## 缺项明说（不假装全覆盖）
 - T-049 已补齐此前四项缺口（存量节点高级逐项、客户端拥塞/Parrot/跳跃间隔、
   健康检查/测试拨号、客户端内核安装、realms:// 导入），菜单与 CLI 共用同一 core。
-- share 只读命令不自动安装：Share-Service 缺失明确 MISSING_DEPENDENCY/exit 7，
-  显式 `--auto-install`（或 HY2_SHARE_AUTO_INSTALL=1）才装。
+- share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
+  list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
