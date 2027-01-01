@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.6 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.7 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -2738,8 +2738,47 @@ detect_public_ip() {
 }
 
 # 生成节点客户端配置 + 分享链接 (服务端唯一来源)
+# ---- 节点显示名国家旗帜前缀 (陈平 2027-01-01, 对齐 SB/X: 旗帜是服务器属性) ----
+# 内部节点名/systemd 实例名不变; 只给导出/Mihomo/分享链接的显示名加前缀。
+# 探测不到不加不报错; 首次查到缓存 $INSTALL_DIR/share-state/flag 避免每次联网。
+hy2_flag_emoji() {
+    [[ -n "${HY2_SKIP_FLAG:-}" ]] && return 0
+    [[ -n "${HY2_FLAG_EMOJI:-}" ]] && { printf '%s' "$HY2_FLAG_EMOJI"; return 0; }
+    local cache="${INSTALL_DIR}/share-state/flag"
+    [[ -s "$cache" ]] && { printf '%s' "$(cat "$cache")"; return 0; }
+    local iso="" u
+    for u in "http://ip-api.com/json/?fields=countryCode" "https://ifconfig.co/json"; do
+        iso=$(curl -fsS --max-time 4 "$u" 2>/dev/null | python3 -c '
+import sys,json
+try:
+ d=json.load(sys.stdin); print(d.get("countryCode") or d.get("country_iso") or "")
+except Exception: pass' 2>/dev/null)
+        [[ -n "$iso" ]] && break
+    done
+    iso=$(printf '%s' "$iso" | tr 'a-z' 'A-Z' | tr -cd 'A-Z')
+    [[ ${#iso} -eq 2 ]] || return 0
+    local out
+    out=$(printf '%s' "$iso" | python3 -c '
+import sys
+c=sys.stdin.read().strip()
+if len(c)==2: print("".join(chr(0x1F1E6+ord(x)-65) for x in c))' 2>/dev/null)
+    if [[ -n "$out" ]]; then
+        mkdir -p "${INSTALL_DIR}/share-state" 2>/dev/null
+        printf '%s' "$out" > "$cache" 2>/dev/null || true
+        printf '%s' "$out"
+    fi
+}
+hy2_display_name() { # $1=节点名 -> 旗帜+空格+名 (已有旗帜/探测不到原样)
+    local flag; flag=$(hy2_flag_emoji)
+    if [[ -z "$flag" ]]; then printf '%s' "$1"; return 0; fi
+    python3 -c '
+import sys,re
+flag,name=sys.argv[1],sys.argv[2]
+print(name if re.search("[\U0001F1E6-\U0001F1FF]{2}",name) else flag+" "+name)' "$flag" "$1" 2>/dev/null || printf '%s' "$1"
+}
+
 node_export_client() {
-    local name="$1"
+    local name="$1" dname; dname=$(hy2_display_name "$name")
     local sf; sf=$(node_file "$name")
     [[ -f "$sf" ]] || { print_error "节点 $name 不存在, 无法导出"; return 1; }
     ensure_node_dirs
@@ -2868,7 +2907,7 @@ node_export_client() {
 
 # ---------- mihomo / Clash.Meta 用这一段 ----------
 proxies:
-  - name: ${name}
+  - name: ${dname}
     server: ${NODE_PUBLIC_IP}
     port: ${port_start}
     type: hysteria2
@@ -2911,7 +2950,7 @@ EOF
     # 不混官方 yaml 段。字段与上方 client.yaml 的 mihomo 段同源同值。
     {
         echo "proxies:"
-        echo "  - name: ${name}"
+        echo "  - name: ${dname}"
         echo "    server: ${NODE_PUBLIC_IP}"
         echo "    port: ${port_start}"
         echo "    type: hysteria2"
@@ -2929,7 +2968,7 @@ EOF
         echo "  - name: 节点选择"
         echo "    type: select"
         echo "    proxies:"
-        echo "      - ${name}"
+        echo "      - ${dname}"
     } > "$outm"
     chmod 600 "$outm" 2>/dev/null
 
@@ -2951,7 +2990,7 @@ EOF
     link="${link}${link_bw}"
     [[ -n "$mport_param" ]] && link="${link}${mport_param}"
     [[ -n "$ech_param" ]] && link="${link}&${ech_param}"
-    link="${link}#${name}"
+    link="${link}#$(uri_encode "$dname")" 
     echo "$link" > "$outl"
     print_node_delivery "$name" fresh
 }
@@ -18177,6 +18216,32 @@ import base64, hashlib, json, os, re, subprocess, sys, urllib.parse
 
 etc, nodefile, name, fmt, host_override, reveal_s, pubhost, install, authraw = sys.argv[1:10]
 reveal = reveal_s == "1"
+# 显示名旗帜前缀 (对齐 SB/X): env>缓存>联网探测; 探测不到不加。内部名 name 不变。
+def _flag():
+    if os.environ.get("HY2_SKIP_FLAG"): return ""
+    if os.environ.get("HY2_FLAG_EMOJI"): return os.environ["HY2_FLAG_EMOJI"]
+    cache = os.path.join(install or "", "share-state", "flag")
+    try:
+        v = open(cache, encoding="utf-8").read().strip()
+        if v: return v
+    except Exception: pass
+    import urllib.request
+    for u in ("http://ip-api.com/json/?fields=countryCode", "https://ifconfig.co/json"):
+        try:
+            with urllib.request.urlopen(u, timeout=4) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            iso = str(d.get("countryCode") or d.get("country_iso") or "").upper()
+            if len(iso) == 2 and iso.isalpha():
+                flag = "".join(chr(0x1F1E6 + ord(c) - 65) for c in iso)
+                try:
+                    os.makedirs(os.path.dirname(cache), exist_ok=True)
+                    open(cache, "w", encoding="utf-8").write(flag)
+                except Exception: pass
+                return flag
+        except Exception: continue
+    return ""
+_flag_e = _flag()
+dname = name if (not _flag_e or re.search("[\U0001F1E6-\U0001F1FF]{2}", name)) else _flag_e + " " + name
 try:
     AUTH = json.loads(authraw or "{}")
 except Exception:
@@ -18467,7 +18532,7 @@ def hysteria_yaml():
 
 # ------------------------------------------------------------------ mihomo 片段
 def mihomo_yaml():
-    L = ["# mihomo(Clash.Meta) proxies 片段 — 节点 %s" % name, "proxies:", "  - name: %s" % name,
+    L = ["# mihomo(Clash.Meta) proxies 片段 — 节点 %s" % dname, "proxies:", "  - name: %s" % dname,
          "    type: hysteria2",
          "    server: %s" % host_disp,
          "    port: %d" % first_port,
@@ -18496,12 +18561,12 @@ def mihomo_yaml():
     L.append("  - name: 节点选择")
     L.append("    type: select")
     L.append("    proxies:")
-    L.append("      - %s" % name)
+    L.append("      - %s" % dname)
     return "\n".join(L) + "\n"
 
 # ------------------------------------------------------------------ sing-box 片段
 def singbox_json():
-    ob = {"type": "hysteria2", "tag": name, "server": host, "server_port": first_port,
+    ob = {"type": "hysteria2", "tag": dname, "server": host, "server_port": first_port,
           "password": auth_disp}
     if is_hop:
         # sing-box 的端口跳跃: server_ports 用**冒号**（"59860:59875"；用连字符会
@@ -18670,7 +18735,7 @@ def share_uri():
     # 整个 auth 会落进 Username()，客户端拿到的仍是 "用户名:口令"，实测同一条链接可用）
     return "hysteria2://%s@%s:%d/?%s#%s" % (
         urllib.parse.quote(auth_cred, safe=":"), host_disp, first_port, "&".join(q),
-        urllib.parse.quote(name, safe=""))
+        urllib.parse.quote(dname, safe=""))
 
 uri = share_uri() if (auth_cred and not MASK_SHARE_FOR_USERPASS) else ""
 
@@ -18792,6 +18857,7 @@ if want("share-url"):
 
 doc = {
     "name": name,
+    "display_name": dname,
     "file": nodefile,
     "host": host,
     "port": first_port,

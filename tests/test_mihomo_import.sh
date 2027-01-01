@@ -39,6 +39,7 @@ masquerade:
     url: https://example.com
 EOF
 NODE_PUBLIC_IP=198.51.100.10
+HY2_SKIP_FLAG=1
 out=$(node_export_client mnode 2>&1)
 [[ -f "$NODES_OUT_DIR/mnode/mihomo.yaml" ]] && ok "产出独立 mihomo.yaml" || bad "产出独立 mihomo.yaml"
 python3 - "$NODES_OUT_DIR/mnode/mihomo.yaml" <<'PY' && ok "mihomo.yaml 字段完整可解析" || bad "mihomo.yaml 字段完整可解析"
