@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """WARP 管理页: 人话状态 / 当前+上次+原出口 IP / rotate 新旧对比。"""
-import io, json, os, sys, tempfile, unittest
+import io, json, os, re, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -52,17 +52,22 @@ class WarpPanelTest(unittest.TestCase):
         with redirect_stdout(buf):
             warp.print_warp_status(st)
         out = buf.getvalue()
-        self.assertIn("当前 WARP 出口 IP: 198.51.100.7", out)
-        self.assertIn("上次 WARP 出口 IP:", out)
-        self.assertIn("原出口 IP（直连）: 203.0.113.9", out)
-        self.assertIn("走 WARP 的节点: hnode1", out)
-        self.assertNotIn("True", out)
-        self.assertNotIn("False", out)
-        self.assertNotIn("fail-open=", out)
-        # 样式照服务端主菜单: 分隔线 / 绿色标题 / 两空格缩进
+        plain = re.sub(r"\033\[[0-9;]*m", "", out)
+        self.assertIn("当前 WARP 出口 IP: 198.51.100.7", plain)
+        self.assertIn("上次 WARP 出口 IP:", plain)
+        self.assertIn("原出口 IP（直连）: 203.0.113.9", plain)
+        self.assertIn("走 WARP 的节点: hnode1", plain)
+        self.assertNotIn("True", plain)
+        self.assertNotIn("False", plain)
+        self.assertNotIn("fail-open=", plain)
+        # 样式照服务端主菜单: 分隔线 / 青标题 / 两空格缩进
         self.assertIn("  ----------------------", out)
-        self.assertIn("\033[32mWARP 管理\033[0m", out)
-        self.assertNotIn("landing-failover", out)
+        self.assertIn("\033[36mWARP 管理\033[0m", out)
+        self.assertNotIn("landing-failover", plain)
+        # 配色: IP 青 / 正常绿，不白字一片
+        self.assertIn("\033[36m198.51.100.7\033[0m", out)
+        self.assertIn("\033[32m已安装\033[0m", out)
+        self.assertIn("\033[32mwarp=on\033[0m", out)
 
     def test_rotate_before_after_persisted(self):
         ips = iter(["198.51.100.7", "198.51.100.99"])
@@ -126,8 +131,13 @@ class WarpPanelTest(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             warp.print_warp_status(st)
-        self.assertIn("标记节点实际出口 IP: 203.0.113.9", buf.getvalue())
-        self.assertIn("不是 WARP，当前走直连", buf.getvalue())
+        out = buf.getvalue()
+        plain = re.sub(r"\033\[[0-9;]*m", "", out)
+        self.assertIn("标记节点实际出口 IP: 203.0.113.9", plain)
+        self.assertIn("不是 WARP，当前走直连", plain)
+        # 异常红: warp=off 与警告
+        self.assertIn("\033[31mwarp=off\033[0m", out)
+        self.assertIn("\033[31m", out.split("不是 WARP")[0].rsplit("\n", 1)[-1])
 
     def test_menu_style_like_server_menu(self):
         # 菜单编号带点逐行, 不挤一行; 提示语同主菜单
@@ -148,6 +158,69 @@ class WarpPanelTest(unittest.TestCase):
         self.assertIn("\033[32m0.\033[0m 返回", out)
         self.assertEqual(inp.call_args[0][0], "请输入选项 [0-12]: ")
         self.assertNotIn("1 刷新", out)
+
+    def _menu_status(self, **kw):
+        st = {"installed": True, "registered": True, "enabled": True,
+              "nodes": ["hnode1", "hnode2"], "marked_nodes": ["hnode1"],
+              "pending_nodes": [], "domains": ["example.com", "example.org"],
+              "landing_nodes": {"hnode2": {"host": "198.51.100.1"}},
+              "fail_open": True, "auto_install": True,
+              "feeder": {"running": True}, "watchdog": {"running": True},
+              "warnings": [], "egress": {}}
+        st.update(kw)
+        return st
+
+    def _run_menu(self, inputs, st=None):
+        calls = []
+        def fake_cmd(env, a):
+            calls.append((a.action, a.target, a.value))
+            return 0, "OK", "ok", {}
+        with mock.patch.object(warp, "status_data",
+                               return_value=st or self._menu_status()), \
+             mock.patch.object(warp, "cmd_warp", side_effect=fake_cmd), \
+             mock.patch("builtins.input", side_effect=inputs) as inp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                warp.warp_menu(self.env)
+        prompts = [c[0][0] for c in inp.call_args_list]
+        return calls, buf.getvalue(), prompts
+
+    def test_mark_pick_from_list_not_type_name(self):
+        # 3 标记 -> 选错 9 重问 -> 选 2 (hnode2) -> 0 退出
+        calls, out, prompts = self._run_menu(["3", "9", "2", "0"])
+        self.assertEqual(calls, [("mark", "hnode2", "on")])
+        plain = re.sub(r"\033\[[0-9;]*m", "", out)
+        self.assertIn("1. hnode1  出口: WARP", plain)
+        self.assertIn("2. hnode2  出口: 落地出口", plain)
+        self.assertIn("0. 返回", plain)
+        self.assertIn("无效的选项: '9'", plain)
+        self.assertNotIn("节点名", "".join(prompts))
+
+    def test_unmark_and_landing_off_list_only_relevant(self):
+        calls, out, prompts = self._run_menu(["4", "1", "8", "1", "0"])
+        self.assertEqual(calls, [("mark", "hnode1", "off"),
+                                 ("landing", "hnode2", "off")])
+        self.assertNotIn("节点名", "".join(prompts))
+
+    def test_domain_remove_pick_from_list(self):
+        calls, out, prompts = self._run_menu(["6", "2", "0"])
+        self.assertEqual(calls, [("domain", "example.org", "remove")])
+        plain = re.sub(r"\033\[[0-9;]*m", "", out)
+        self.assertIn("1. example.com", plain)
+        self.assertIn("2. example.org", plain)
+
+    def test_pick_zero_returns_without_action(self):
+        calls, out, prompts = self._run_menu(["3", "0", "0"])
+        self.assertEqual(calls, [])
+
+    def test_pick_empty_list_no_input_stuck(self):
+        st = self._menu_status(marked_nodes=[], domains=[], landing_nodes={})
+        calls, out, prompts = self._run_menu(["4", "6", "8", "0"], st=st)
+        self.assertEqual(calls, [])
+        plain = re.sub(r"\033\[[0-9;]*m", "", out)
+        self.assertIn("没有走 WARP 的节点", plain)
+        self.assertIn("没有走 WARP 的域名", plain)
+        self.assertIn("没有设置落地出口的节点", plain)
 
     def test_cli_rotate_parser(self):
         args = warp.build_parser().parse_args(["rotate", "--json"])

@@ -1643,47 +1643,111 @@ def _yn(v):
 def _onoff(v):
     return "开" if v else "关"
 
+# 配色沿用面板主菜单变量 (hy2-panel-b.sh): RED/GREEN/YELLOW/BLUE(青)/PLAIN
+RED = "\033[31m"
 GREEN = "\033[32m"
+YELLOW = "\033[33m"
+BLUE = "\033[36m"
 PLAIN = "\033[0m"
 
+
+def _c(color, text):
+    return f"{color}{text}{PLAIN}"
+
+
+def _state_word(ok, yes, no, bad=RED):
+    """正常绿、异常红/黄，一眼分清。"""
+    return _c(GREEN, yes) if ok else _c(bad, no)
+
+
+def _ip_word(ip, missing="未测到"):
+    return _c(BLUE, ip) if ip else _c(YELLOW, missing)
+
+
+def _egress_label(st, node):
+    """节点当前出口的人话标签（带色），列表选择与状态页共用。"""
+    if node in (st.get("landing_nodes") or {}):
+        return _c(BLUE, "落地出口")
+    if node in (st.get("marked_nodes") or []):
+        return _c(GREEN, "WARP")
+    if node in (st.get("pending_nodes") or []):
+        return _c(YELLOW, "WARP 待定 (当前直连)")
+    return "直连"
+
+
 def print_warp_status(st):
-    # 样式照面板服务端主菜单: 绿色标题 / 分隔线 / 编号带点 / 括号说明
+    # 样式照面板服务端主菜单: 标题 / 分隔线 / 编号带点 / 括号说明
+    # 配色: 绿=正常 黄=警告/未测到 红=异常 青=IP/标题，不白字一片
     eg = st.get("egress") or {}
-    print(f"\n  {GREEN}WARP 管理{PLAIN} (标记节点走 WARP 出口, 其余走原出口)")
+    print(f"\n  {_c(BLUE, 'WARP 管理')} (标记节点走 WARP 出口, 其余走原出口)")
     print("  ----------------------")
-    print(f"  状态: {'已安装' if st['installed'] else '未安装'} · "
-          f"{'已注册' if st['registered'] else '未注册'} · "
-          f"{'已启用' if st['enabled'] else '未启用'}")
-    print(f"  当前 WARP 出口 IP: {eg.get('warp_ip') or '未测到'}"
-          + (f" (warp={eg['warp_on']}"
+    print(f"  状态: {_state_word(st['installed'], '已安装', '未安装', YELLOW)} · "
+          f"{_state_word(st['registered'], '已注册', '未注册', YELLOW)} · "
+          f"{_state_word(st['enabled'], '已启用', '未启用', YELLOW)}")
+    print(f"  当前 WARP 出口 IP: {_ip_word(eg.get('warp_ip'))}"
+          + (f" ({_state_word(eg['warp_on'] == 'on', 'warp=on', 'warp=off')}"
              + (f", {eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
              + ")" if eg.get("warp_ip") else
              f" ({eg.get('warp_probe_error') or '未实测'})"))
     if st.get("marked_nodes"):
-        print(f"  标记节点实际出口 IP: {eg.get('actual_ip') or '未测到'}"
-              + (f" (warp={eg['actual_warp']})" if eg.get("actual_ip") else
+        print(f"  标记节点实际出口 IP: {_ip_word(eg.get('actual_ip'))}"
+              + (f" ({_state_word(eg['actual_warp'] == 'on', 'warp=on', 'warp=off')})"
+                 if eg.get("actual_ip") else
                  f" ({eg.get('actual_probe_error') or '未实测'})")
-              + ("  ⚠ 不是 WARP，当前走直连" if eg.get("actual_warp") == "off"
-                 else ""))
-    print(f"  上次 WARP 出口 IP: {eg.get('previous_warp_ip') or '无记录'}")
-    print(f"  原出口 IP（直连）: {eg.get('direct_ip') or '未测到'}"
+              + (_c(RED, "  ⚠ 不是 WARP，当前走直连")
+                 if eg.get("actual_warp") == "off" else ""))
+    print(f"  上次 WARP 出口 IP: {_ip_word(eg.get('previous_warp_ip'), '无记录')}")
+    print(f"  原出口 IP（直连）: {_ip_word(eg.get('direct_ip'))}"
           + ("" if eg.get("direct_ip") else
              f" ({eg.get('direct_probe_error') or '未实测'})"))
     lr = eg.get("last_rotate") or {}
     if lr:
-        print(f"  上次换 IP: {lr.get('before_ip') or '?'} -> "
-              f"{lr.get('after_ip') or '?'} ({lr.get('at') or ''})")
-    print(f"  走 WARP 的节点: {', '.join(st['marked_nodes']) or '无'}")
+        print(f"  上次换 IP: {_ip_word(lr.get('before_ip'), '?')} -> "
+              f"{_ip_word(lr.get('after_ip'), '?')} ({lr.get('at') or ''})")
+    print(f"  走 WARP 的节点: "
+          f"{_c(GREEN, ', '.join(st['marked_nodes'])) if st['marked_nodes'] else '无'}")
     if st.get("pending_nodes"):
-        print(f"  待定节点 (当前直连): {', '.join(st['pending_nodes'])}")
-    print(f"  走 WARP 的域名: {', '.join(st['domains']) or '无'}")
-    print(f"  落地节点: {', '.join(sorted(st['landing_nodes'])) or '无'}")
-    print(f"  WARP 坏时回直连: {_onoff(st['fail_open'])} · "
-          f"自动安装: {_onoff(st['auto_install'])} · "
-          f"转发进程: {'运行中' if st['feeder']['running'] else '未运行'} · "
-          f"健康监测: {'运行中' if st['watchdog']['running'] else '未运行'}")
+        print(f"  待定节点 (当前直连): {_c(YELLOW, ', '.join(st['pending_nodes']))}")
+    print(f"  走 WARP 的域名: "
+          f"{_c(BLUE, ', '.join(st['domains'])) if st['domains'] else '无'}")
+    print(f"  落地节点: "
+          f"{_c(BLUE, ', '.join(sorted(st['landing_nodes']))) if st['landing_nodes'] else '无'}")
+    # 有标记却没在跑 = 异常红；没启用时未运行只是黄
+    feeder_bad = RED if st.get("marked_nodes") else YELLOW
+    print(f"  WARP 坏时回直连: {_state_word(st['fail_open'], '开', '关', YELLOW)} · "
+          f"自动安装: {_state_word(st['auto_install'], '开', '关', YELLOW)} · "
+          f"转发进程: {_state_word(st['feeder']['running'], '运行中', '未运行', feeder_bad)} · "
+          f"健康监测: {_state_word(st['watchdog']['running'], '运行中', '未运行', feeder_bad)}")
     for w in st["warnings"]:
-        print(f"  提示: {w}")
+        print(f"  {_c(YELLOW, '提示:')} {_c(YELLOW, w) if '⚠' in w else w}")
+
+
+def _pick_from_list(title, rows, empty_msg):
+    """编号列表选择（不手打名字）：rows=[(值, 显示后缀)]，0/q 返回 None，
+    选错重问，EOF 上抛给菜单退出。空列表明说后返回 None，不卡输入。"""
+    if not rows:
+        print(f"  {_c(YELLOW, empty_msg)}")
+        return None
+    print(f"\n  {_c(BLUE, title)}")
+    print("  ----------------------")
+    for i, (value, suffix) in enumerate(rows, 1):
+        print(f"  {_c(GREEN, f'{i}.')} {value}" + (f"  {suffix}" if suffix else ""))
+    print(f"  {_c(GREEN, '0.')} 返回")
+    print("  ----------------------")
+    while True:
+        choice = input(f"请选择 [0-{len(rows)}]: ").strip()
+        if choice in ("0", "q", "Q"):
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(rows):
+            return rows[int(choice) - 1][0]
+        print(_c(YELLOW, f"无效的选项: '{choice}' (输入 1-{len(rows)} 选择, 0 返回)"))
+
+
+def _pick_node(st, env, title, only=None, empty_msg="没有节点可选"):
+    """列节点编号选，带当前出口状态；only 给定则只列这些节点。"""
+    nodes = only if only is not None else (st.get("nodes") or list_nodes(env))
+    rows = [(n, f"出口: {_egress_label(st, n)}") for n in nodes]
+    return _pick_from_list(title, rows, empty_msg)
 
 def warp_menu(env):
     while True:
@@ -1714,7 +1778,8 @@ def warp_menu(env):
                 a = argparse.Namespace(action=action, target=target,
                                        value=value, user="", password="",
                                        no_restart=False)
-                print(cmd_warp(env, a)[2])
+                msg = cmd_warp(env, a)[2]
+                print(_c(YELLOW if "⚠" in msg else GREEN, msg))
             if choice in ("0", "q", "exit"):
                 return EXIT_OK
             elif choice == "1":
@@ -1724,17 +1789,43 @@ def warp_menu(env):
                     run("rotate")
                 else:
                     print("已取消")
-            elif choice in ("3", "4"):
-                run("mark", input("节点名: ").strip(),
-                    "on" if choice == "3" else "off")
-            elif choice in ("5", "6"):
-                run("domain", input("域名: ").strip(),
-                    "add" if choice == "5" else "remove")
+            elif choice == "3":
+                node = _pick_node(st, env, "选择要标记走 WARP 的节点",
+                                  empty_msg="还没有节点，先去多节点管理新增节点")
+                if node:
+                    run("mark", node, "on")
+            elif choice == "4":
+                node = _pick_node(st, env, "选择要取消标记的节点 (恢复原出口)",
+                                  only=st.get("marked_nodes") or [],
+                                  empty_msg="没有走 WARP 的节点，无需取消标记")
+                if node:
+                    run("mark", node, "off")
+            elif choice == "5":
+                # 新域名只能手打；0/空取消
+                domain = input("要走 WARP 的域名 (0 返回): ").strip()
+                if domain and domain != "0":
+                    run("domain", domain, "add")
+            elif choice == "6":
+                domain = _pick_from_list(
+                    "选择要删除的域名",
+                    [(d, "") for d in st.get("domains") or []],
+                    "没有走 WARP 的域名，无需删除")
+                if domain:
+                    run("domain", domain, "remove")
             elif choice == "7":
-                node = input("节点名: ").strip()
-                run("landing", node, input("落地 socks5 host:port: ").strip())
+                node = _pick_node(st, env, "选择要设置落地出口的节点",
+                                  empty_msg="还没有节点，先去多节点管理新增节点")
+                if node:
+                    # 落地地址是新值只能手打；0/空取消
+                    addr = input("落地 socks5 host:port (0 返回): ").strip()
+                    if addr and addr != "0":
+                        run("landing", node, addr)
             elif choice == "8":
-                run("landing", input("节点名: ").strip(), "off")
+                node = _pick_node(st, env, "选择要取消落地出口的节点",
+                                  only=sorted(st.get("landing_nodes") or {}),
+                                  empty_msg="没有设置落地出口的节点，无需取消")
+                if node:
+                    run("landing", node, "off")
             elif choice in ("9", "10"):
                 cur = st["fail_open"] if choice == "9" else st["auto_install"]
                 run("fail-open" if choice == "9" else "auto-install", "",
@@ -1747,9 +1838,9 @@ def warp_menu(env):
                 else:
                     print("已取消")
             else:
-                print(f"无效选项 {choice}")
+                print(_c(YELLOW, f"无效选项 {choice}"))
         except WarpError as ex:
-            print(f"错误[{ex.code}]: {ex.message}")
+            print(_c(RED, f"错误[{ex.code}]: {ex.message}"))
         except EOFError:
             print()
             return EXIT_OK
