@@ -11,7 +11,7 @@
 | 新增节点（出口/高级默认值快照） | `server node create --name --port (--domain\|--cert --key) [--obfs-type --obfs --congestion --bbr-profile ...]` + `warp mark/landing` |
 | 节点启停重启状态 | `server node start\|stop\|restart --name` / `status` |
 | 删除节点 | `server node delete --name` |
-| 导出全部 | `server export-all [--host] [--format]` |
+| 导出全部 | `server export-all [--host] [--format] [--reveal]`（默认 reveal=false 掩码、无明文分享链接） |
 | 单节点导出+分享链接 | `server node export --name --format --reveal` |
 | 改出口 | `warp mark <node> on/off` / `warp landing <node> <host:port>` / `warp off` |
 | 证书清单 | `server certs` |
@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.3.16: export-all 默认 reveal=false（password_masked 永远掩码、未 reveal 无明文分享链接，--reveal 才给明文）；feeder sing-box 探测补 sing-box-client 与 core/sing-box；fail-open 直连强制 IPv4（network_strategy=ipv4_only + 全局 ip_version=6 reject）。
 - 2.3.15 (FED-20270101-HY2-001): WARP status 回执加 `selector{now,direct}`，标记/域名
   实际直连时 warnings ⚠ + 菜单红字 + `warp-events.log` 事件日志，生产/显式
   `HY2_WARP_AUTO_RECOVER=1` 触发 recover 自愈（域名-only 不再静默）；

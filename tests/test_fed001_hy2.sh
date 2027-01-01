@@ -43,7 +43,7 @@ import json,sys,urllib.parse
 d=json.load(sys.stdin)["data"]
 assert d["password"]=="testpass123", d.get("password")
 assert d["auth"]["password"]=="testpass123"
-assert d["auth"]["password_masked"]=="testpass123"
+assert d["auth"]["password_masked"]!="testpass123" and "testpass123" not in d["auth"]["password_masked"], d["auth"]["password_masked"]
 uri=d["share_url"]; userinfo=uri.split("://",1)[1].split("@",1)[0]
 assert urllib.parse.unquote(userinfo)==d["password"], uri
 ' && ok "导出 reveal password 与链接一致" || bad "导出 reveal password: $out"
@@ -52,8 +52,29 @@ printf '%s' "$out" | python3 -c '
 import json,sys
 d=json.load(sys.stdin)["data"]
 assert d["password"] and "testpass123" not in d["password"], d["password"]
-assert d["masked"] is True
+assert d["masked"] is True and d["auth"]["reveal"] is False
+assert d["share_url"] is None and d["contains_credentials"] is False
+assert "testpass123" not in __import__("json").dumps(d), "masked export leaks plaintext"
 ' && ok "导出脱敏 password 只给前缀" || bad "导出脱敏 password: $out"
+# 2.3.16 export-all 默认 reveal=false 掩码不泄明文, --reveal 才给
+out=$(bash "$PANEL" --json server export-all --host 198.51.100.10 2>/dev/null)
+[[ "$out" != *"testpass123"* ]] && printf '%s' "$out" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)["data"]
+assert d["reveal"] is False and d["masked"] is True, d
+r=d["exports"][0]["result"]["data"]
+assert r["auth"]["reveal"] is False and r["share_url"] is None, r
+assert "testpass123" not in r["auth"]["password_masked"]
+' && ok "export-all 默认掩码不泄明文" || bad "export-all 默认: $out"
+out=$(bash "$PANEL" --json server export-all --host 198.51.100.10 --reveal 2>/dev/null)
+printf '%s' "$out" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)["data"]
+assert d["reveal"] is True and d["masked"] is False, d
+r=d["exports"][0]["result"]["data"]
+assert r["password"]=="testpass123" and r["share_url"], r
+assert "testpass123" not in r["auth"]["password_masked"], r["auth"]
+' && ok "export-all --reveal 给明文但 password_masked 仍掩码" || bad "export-all reveal: $out"
 
 # ---- 3/4) 客户端导入: 同名冲突/force/坏链接/坏 listen 不落盘不切 ----
 URI1='hysteria2://pw-one@198.51.100.10:10001?insecure=1&sni=example.com#n1'

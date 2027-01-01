@@ -728,12 +728,17 @@ def build_feeder_config(data, provider):
             if ob.get("tag") == "warp-direct-v4" or ob.get("type") == "direct":
                 ob["domain_resolver"] = {"server": "local",
                                          "strategy": "ipv4_only"}
+                # fail-open 直连强制 IPv4: 拨号策略锁 ipv4_only, 摘掉片段
+                # 可能带的 v6 绑定, 域名/字面目标都不得走服务器 IPv6 暴露
+                ob["network_strategy"] = "ipv4_only"
+                ob.pop("inet6_bind_address", None)
             outbounds.append(ob)
         if not any(o.get("tag") == "warp-fallback" for o in outbounds):
             raise WarpError("INTERNAL",
                             "warp-core sing-box route 片段缺 warp-fallback selector")
     else:
         outbounds.append({"type": "direct", "tag": "warp-direct-v4",
+                          "network_strategy": "ipv4_only",
                           "domain_resolver": {"server": "local",
                                               "strategy": "ipv4_only"}})
     dns_servers = []
@@ -761,13 +766,15 @@ def build_feeder_config(data, provider):
         "route": {
             "rules": [
                 {"action": "sniff"},
-                {"inbound": ["warp-feeder", "warp-probe"], "ip_version": 6,
-                 "action": "reject"},
+                # 全局拒 IPv6 目标 (不只 feeder/probe 入站): 内部 DNS detour/
+                # fail-open 直连等非入站流量同样不得以服务器 IPv6 出去
+                {"ip_version": 6, "action": "reject"},
                 {"inbound": ["warp-probe"], "outbound": "warp"},
                 {"inbound": ["warp-feeder"], "outbound": target},
             ],
             "final": target,
-            "default_domain_resolver": "local",
+            "default_domain_resolver": {"server": "local",
+                                        "strategy": "ipv4_only"},
         },
         "experimental": {"clash_api": {
             "external_controller": f"127.0.0.1:{data['clash_port']}",
@@ -783,40 +790,44 @@ def build_feeder_config(data, provider):
 
 def singbox_candidates(env):
     """feeder sing-box 候选路径（按序）: catmi 布局各内核目录 > 常见安装位。
+    含 sing-box-client 二进制名与 core/sing-box 子目录形态 (柒柒 CC 实测布局)。
     HY2_ROOT 伪根下只看伪根内, 不泄漏宿主 /root/catmi (隔离测试不碰现网)。"""
-    parent = env.install.parent
-    cands = [parent / "sing-box" / "sing-box",
-             parent / "sing-box-client" / "sing-box"]
-    # catmi 布局: /root/catmi/<各内核>/sing-box (如 sing-box/sb 旁路副本)
-    try:
-        cands += sorted(parent.glob("*/sing-box"))
-        cands += sorted(parent.glob("*/sing-box-client/sing-box"))
-    except OSError:
-        pass
+    def expand(base):
+        out = [base / "sing-box" / "sing-box",
+               base / "sing-box-client" / "sing-box",
+               base / "sing-box" / "core" / "sing-box",
+               base / "sing-box-client" / "core" / "sing-box",
+               base / "core" / "sing-box",
+               base / "sing-box-client",
+               base / "sing-box"]
+        try:
+            out += sorted(base.glob("*/sing-box"))
+            out += sorted(base.glob("*/sing-box-client"))
+            out += sorted(base.glob("*/core/sing-box"))
+            out += sorted(base.glob("*/sing-box-client/sing-box"))
+            out += sorted(base.glob("*/sing-box-client/core/sing-box"))
+        except OSError:
+            pass
+        return out
+    cands = expand(env.install.parent)
     if env.root:
-        base = Path(env.root) / "root/catmi"
-        cands += [base / "sing-box" / "sing-box"]
-        try:
-            cands += sorted(base.glob("*/sing-box"))
-        except OSError:
-            pass
+        cands += expand(Path(env.root) / "root/catmi")
     else:
-        cands += [Path("/root/catmi/sing-box/sing-box"),
-                  Path("/root/catmi/sing-box-client/sing-box")]
-        try:
-            cands += sorted(Path("/root/catmi").glob("*/sing-box"))
-        except OSError:
-            pass
-        cands += [Path("/usr/local/bin/sing-box"), Path("/usr/bin/sing-box"),
+        cands += expand(Path("/root/catmi"))
+        cands += [Path("/usr/local/bin/sing-box"),
+                  Path("/usr/local/bin/sing-box-client"),
+                  Path("/usr/bin/sing-box"), Path("/usr/bin/sing-box-client"),
                   Path("/opt/sing-box/sing-box"),
+                  Path("/opt/sing-box/core/sing-box"),
                   Path("/opt/catmi/sing-box/sing-box"),
-                  Path.home() / ".local/bin/sing-box"]
+                  Path("/opt/catmi/core/sing-box"),
+                  Path.home() / ".local/bin/sing-box",
+                  Path.home() / ".local/bin/sing-box-client"]
     seen, out = set(), []
     for c in cands:
         if str(c) not in seen:
             seen.add(str(c)); out.append(c)
     return out
-
 
 def singbox_binary(env):
     """feeder sing-box 探测: 显式 env > PATH > catmi 统一布局 > 常见路径。
@@ -825,7 +836,7 @@ def singbox_binary(env):
     v = (env.e.get("HY2_WARP_SINGBOX_BIN") or "").strip()
     if v:
         return v if Path(v).is_file() and os.access(v, os.X_OK) else None
-    found = shutil.which("sing-box")
+    found = shutil.which("sing-box") or shutil.which("sing-box-client")
     if found:
         return found
     for cand in singbox_candidates(env):

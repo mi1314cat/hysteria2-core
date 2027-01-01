@@ -221,7 +221,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.15 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.16 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -19447,6 +19447,11 @@ def mask(v, keep=6):
         return v
     return v[:keep] + "…"
 
+def mask_always(v, keep=6):
+    # password_masked 字段语义: 永远掩码, 即使 --reveal 也不给明文
+    # (明文只走 password/auth.password, 防日志/工单转贴 password_masked 泄凭据)
+    return (v[:keep] + "…") if v else ""
+
 # userpass 节点: auth 是 "用户名:口令"。用户名不是秘密（server auth users list 本来就列名），
 # 只把**口令**按 --reveal 脱敏（前 3 位 + …），用户名保持可读——不然用户不知道这份配置是谁的。
 AUTH_USER_MASK_KEEP = 3
@@ -19455,6 +19460,10 @@ if auth_type == "userpass":
 else:
     auth_disp = mask(auth_pw)
 obfs_disp = mask(obfs_pw)
+auth_masked_disp = (("%s:%s" % (auth_user, mask_always(auth_pw, AUTH_USER_MASK_KEEP)))
+                    if auth_type == "userpass" and auth_pw
+                    else mask_always(auth_pw))
+obfs_masked_disp = mask_always(obfs_pw)
 
 warnings = []
 if auth_type == "userpass":
@@ -19477,12 +19486,12 @@ else:
                         % ("已完整给出（--reveal）" if reveal else "已脱敏（只显示前缀）"))
     else:
         warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
-# userpass 节点默认（未 --reveal）**不给分享链接**：链接里必须含完整「用户名:口令」，
-# 半脱敏的链接只会让人复制出一个连不上的地址。单口令节点的既有行为（链接始终完整 + 警告）不变。
-MASK_SHARE_FOR_USERPASS = (auth_type == "userpass" and not reveal)
+# 未 --reveal **不给分享链接**（所有 auth 类型）：链接里必须含完整凭据，
+# 默认导出/export-all 进日志不得泄明文；要可直接导入的链接请加 --reveal。
+MASK_SHARE_FOR_USERPASS = not reveal
 if MASK_SHARE_FOR_USERPASS:
-    warnings.append("分享链接本次没生成：userpass 的 hysteria2:// 链接必须带完整「用户名:口令」，"
-                    "而口令默认脱敏；要可直接导入的链接请加 --reveal（单口令节点的链接行为不变）")
+    warnings.append("分享链接本次没生成：hysteria2:// 链接必须带完整凭据，"
+                    "而口令默认脱敏（reveal=false）；要可直接导入的链接请加 --reveal")
 else:
     warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
 if is_hop:
@@ -19847,12 +19856,12 @@ if want("share-url"):
         "supported": bool(uri), "label": "分享链接（hysteria2:// URI；Mihomo 添加节点直粘不认，用 mihomo_config）",
         "config": None, "share_url": uri or None, "lang": "uri", "download_name": "",
         "ech": {"supported": True, "embedded": bool(ech_b64), "field": "ech=", "value": ech_b64 or None},
-        "credentials_masked": False,
+        "credentials_masked": (not reveal) and bool(auth_cred),
         "reason": "" if uri else (
-            "口令已脱敏（默认）：userpass 的分享链接必须带完整「用户名:口令」，加 --reveal 再导出"
+            "口令已脱敏（默认 reveal=false）：分享链接必须带完整凭据，加 --reveal 再导出"
             if MASK_SHARE_FOR_USERPASS else
             "节点缺 auth 凭据（auth.password，或 userpass 节点的 --user 口令），生成不了链接"),
-        "contains_credentials": True,
+        "contains_credentials": bool(uri),
     }
 
 doc = {
@@ -19870,7 +19879,7 @@ doc = {
     # 前缀)。PCC 消费字段, password_masked 保留兼容 (FED-001/5)。
     "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
              "password": auth_disp or None,
-             "password_masked": auth_disp,
+             "password_masked": auth_masked_disp,
              "reveal": reveal, "needs_user": False,
              "user": auth_user or None, "username": auth_user or None,
              "user_count": len(auth_users) if auth_type == "userpass" else 0,
@@ -19879,7 +19888,7 @@ doc = {
              "source": "panel:node_auth_detail()"},
     "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),
              "password": obfs_disp or None,
-             "password_set": bool(obfs_pw), "password_masked": mask(obfs_pw)},
+             "password_set": bool(obfs_pw), "password_masked": obfs_masked_disp},
     "tls": {
         "sni": sni or host, "insecure": insecure, "cert_trusted": trusted,
         "pin_sha256": pin or None, "cert": cert or None, "key": keyp or None,
@@ -19904,7 +19913,7 @@ doc = {
     "warnings": warnings,
     "password": auth_disp or None,
     "share_url": uri or None,
-    "contains_credentials": True,
+    "contains_credentials": bool(uri),
     "masked": not reveal,
     "notes": [
         "只读导出：没有写任何文件、没有重启服务。",
@@ -25436,16 +25445,21 @@ _hy2x_server_restart_all() {
   _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"restarted":sys.argv[1].split(),"failed":sys.argv[2].split()},ensure_ascii=False))' "$done_list" "$failed")"
   [[ -z "$failed" ]]
 }
-_hy2x_export_all() { # [--host H] [--format F]
-  local host fmt; host=$(_hy2x_arg --host "$@"); fmt=$(_hy2x_arg --format "$@"); fmt="${fmt:-share-url}"
+_hy2x_export_all() { # [--host H] [--format F] [--reveal]
+  # 默认 reveal=false: password_masked 掩码、无分享链接明文, 进日志不泄凭据;
+  # 只有显式 --reveal 才逐节点带完整凭据导出。
+  local host fmt reveal=0; host=$(_hy2x_arg --host "$@"); fmt=$(_hy2x_arg --format "$@"); fmt="${fmt:-share-url}"
+  _hy2x_has --reveal "$@" && reveal=1
   local names; names=$(ls "$HY2_ETC"/*.yaml 2>/dev/null | xargs -n1 basename 2>/dev/null | sed 's/\.yaml$//;s/^config$/default/')
   local results="[]" n out
   for n in $names; do
-    if [[ -n "$host" ]]; then out=$(_hy2_cli_main server node export --name "$n" --format "$fmt" --host "$host" --reveal --json 2>/dev/null)
-    else out=$(_hy2_cli_main server node export --name "$n" --format "$fmt" --reveal --json 2>/dev/null); fi
+    local -a _ea=(server node export --name "$n" --format "$fmt")
+    [[ -n "$host" ]] && _ea+=(--host "$host")
+    [[ "$reveal" == "1" ]] && _ea+=(--reveal)
+    out=$(_hy2_cli_main "${_ea[@]}" --json 2>/dev/null)
     results=$(python3 -c 'import json,sys;r=json.loads(sys.argv[1]);r.append({"name":sys.argv[2],"result":json.loads(sys.argv[3]) if sys.argv[3] else None});print(json.dumps(r,ensure_ascii=False))' "$results" "$n" "$out")
   done
-  _hy2x_emit "$(python3 -c 'import json,sys;print(json.dumps({"exports":json.loads(sys.argv[1])},ensure_ascii=False))' "$results")"
+  _hy2x_emit "$(python3 -c 'import json,sys;rv=sys.argv[2]=="1";print(json.dumps({"exports":json.loads(sys.argv[1]),"reveal":rv,"masked":not rv},ensure_ascii=False))' "$results" "$reveal")"
 }
 _hy2x_auth_user() { # add|remove --name N --user U [--password P]
   local op="$1"; shift

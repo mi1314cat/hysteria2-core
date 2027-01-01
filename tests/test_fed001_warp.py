@@ -100,14 +100,30 @@ class Fed001WarpTest(unittest.TestCase):
         data = warp.default_state()
         data["marked_nodes"] = ["default"]
         cfg, _ = warp.build_feeder_config(data, fake_provider)
-        self.assertIn({"inbound": ["warp-feeder", "warp-probe"],
-                       "ip_version": 6, "action": "reject"},
+        self.assertIn({"ip_version": 6, "action": "reject"},
                       cfg["route"]["rules"])
         direct = [o for o in cfg["outbounds"]
                   if o.get("tag") == "warp-direct-v4"][0]
         self.assertEqual(direct["domain_resolver"],
                          {"server": "local", "strategy": "ipv4_only"})
         self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
+        # 2.3.16 fail-open 直连强制 IPv4
+        self.assertEqual(direct["network_strategy"], "ipv4_only")
+        self.assertNotIn("inet6_bind_address", direct)
+        self.assertEqual(cfg["route"]["default_domain_resolver"],
+                         {"server": "local", "strategy": "ipv4_only"})
+
+    def test_singbox_probe_client_and_core_paths(self):
+        # 2.3.16: sing-box-client 二进制名 + core/sing-box 子目录
+        for rel in ("sing-box-client", "sb/core/sing-box",
+                    "sing-box-client/core/sing-box", "core/sing-box"):
+            root = pathlib.Path(self.tmp.name) / rel.replace("/", "_")
+            sb = root / "catmi" / rel
+            sb.parent.mkdir(parents=True)
+            sb.write_text("#!/bin/sh\n"); sb.chmod(0o755)
+            env = warp.Env({"HY2_WARP_INSTALL_ROOT": str(root / "catmi" / "hy2"),
+                            "PATH": "/nonexistent"})
+            self.assertEqual(warp.singbox_binary(env), str(sb), rel)
 
     def test_singbox_probe_other_kernel_dir(self):
         root = pathlib.Path(self.tmp.name)
