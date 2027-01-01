@@ -30,7 +30,7 @@
 
 ## 2. 导出契约（逐条，标出实测生效）
 
-`kctl server node export --format xray` 生成**整份**客户端配置（xray 没有"片段"形态），
+`hy2-cli server node export --format xray` 生成**整份**客户端配置（xray 没有"片段"形态），
 `outbounds[0]` 就是本节点：
 
 ```json
@@ -92,7 +92,7 @@
 
 ## 3. client-b 真机实测输出（本轮最重要的证据）
 
-配置 = `kctl server node export --name rnhy2-1 --format xray --reveal` 的输出，
+配置 = `hy2-cli server node export --name rnhy2-1 --format xray --reveal` 的输出，
 **只把两个本地入站端口改成 18460/18461**（1080/8080 被 client-b 上常驻的 xray-client 占用，
 不能抢它的端口），其余字段一字未改。
 
@@ -134,7 +134,7 @@ client-b → server-a 的**首次** QUIC 握手经常 10s 超时（`timeout: no 
 | `A_full`（network+method，无跳跃无 ECH，手写） | 28s 后通 | 正常 |
 | `B_netonly`（只写 network） | 1s 通 | 正常 |
 | `Q3_sal_only`（只留 salamander） | 1s 通 | 正常 |
-| `Z2`（kctl 导出 + 跳跃） | 第 3 次通 | 6/6 连测 5 次成功 |
+| `Z2`（hy2-cli 导出 + 跳跃） | 第 3 次通 | 6/6 连测 5 次成功 |
 | `Z3`（同配置**去掉**跳跃） | 第 1 次 000 | 同样 5 次成功 |
 
 ⇒ 跳跃开/关都出现"首握超时、重试即通"，所以判为 client-b 家宽侧 UDP 首包/回程的环境抖动，
@@ -189,8 +189,8 @@ ECH 仍然**不是访问控制**：不带 ECH 的 xray 客户端（变体 `A_ful
 # 1) 在 client-b 上准备一份临时目录（不写系统任何地方）
 mkdir -p /tmp/xray-test && cd /tmp/xray-test
 
-# 2) 把 kctl 导出的配置落盘（把本地入站端口改成不冲突的）
-kctl.sh --json server node export --name rnhy2-1 --format xray --reveal \
+# 2) 把 hy2-cli 导出的配置落盘（把本地入站端口改成不冲突的）
+hy2-panel-b.sh --json server node export --name rnhy2-1 --format xray --reveal \
   | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"]["formats"]["xray"]["config"])' \
   > cfg.json
 

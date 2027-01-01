@@ -1,0 +1,46 @@
+# 菜单 ↔ 原生 CLI 对照表（T-048）
+
+入口：`bash hy2-panel-b.sh --json <命令...>`（或 `<命令...> --json`）。
+信封 `{ok,code,message,data,meta:{schema:1}}` 单行 stdout，日志 stderr。
+退出码 0 成功 / 1 内部 / 2 参数 / 3 不支持 / 4 未找到 / 5 冲突部分 / 6 超时 / 7 依赖缺失。
+旧独立机器接口方案已整体删除，无独立文件；PCC 改调本入口，命令名参数不变。
+
+| 菜单操作 | CLI 命令 |
+|---|---|
+| 服务端节点列表 | `server nodes` |
+| 新增节点（出口/高级默认值快照） | `server node create --name --port (--domain\|--cert --key) [--obfs-type --obfs --congestion --bbr-profile ...]` + `warp mark/landing` |
+| 节点启停重启状态 | `server node start\|stop\|restart --name` / `status` |
+| 删除节点 | `server node delete --name` |
+| 导出全部 | `server export-all [--host] [--format]` |
+| 单节点导出+分享链接 | `server node export --name --format --reveal` |
+| 改出口 | `warp mark <node> on/off` / `warp landing <node> <host:port>` / `warp off` |
+| 证书清单 | `server certs` |
+| 高级设置默认值 | `server advanced-defaults show` / `set --key K --value V` |
+| 多用户管理 | `server auth users list` / `server auth user add\|remove --name --user [--password]` |
+| 节点/服务端日志 | `server logs [--name N] [--lines N]` |
+| 服务端日志/服务管理/重启全部 | `server logs` / `server node start\|stop\|restart` / `server restart-all` |
+| 分流 ACL/出站/规则 | `server shunt show\|outbound add\|rule add\|rule delete\|apply\|clear` |
+| 防火墙查看/放行/撤销/空闲端口 | `server firewall [status\|plan\|allow\|deny]` / `server ports free` |
+| 按预设安装 | `server preset <install-preset 参数>` |
+| 流量统计 | `server stats` |
+| 一键部署/整机初始化 | `server install` / install.sh server |
+| Realms/中继 | `server relay list\|mapping add\|mapping remove\|apply\|probe\|server show\|server set` |
+| WARP 管理 | `warp status\|ensure\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
+| 分享 | `share ensure\|create\|list\|revoke` |
+| 内核升级/卸载 | `server upgrade [--to]` / `server uninstall --yes-i-mean-it` |
+| 诊断/doctor | `server doctor [--name]` / `status` / `server config validate --name` |
+| 客户端导入/列表/切换/当前/删除 | `client import --name (--uri\|--file)` / `client list` / `client switch --name` / `client current` / `client remove --name --yes` |
+| 客户端代理监听 | `client lan show` / `client lan --listen ...` |
+| 客户端服务/日志 | `client service start\|stop\|restart\|status` / `client logs [--lines]` |
+| 客户端带宽 | `client bandwidth show` / `client bandwidth set --up N --down N` |
+| 改某节点高级配置（菜单 7 逐项） | `server node advanced show --name N` / `set --name N [--masq-type --masq-dir --masq-string --obfs-type off\|salamander\|gecko --obfs-password --gecko-min --gecko-max --mimic on\|off --mimic-interface --quic-idle --quic-disable-pmtu on\|off --no-restart]` |
+| 客户端拥塞/Parrot/跳跃间隔 | `client traffic show\|set [--congestion --bbr-profile --up --down --bandwidth off --loss-compensation --parrot --hop-interval\|--hop-min --hop-max\|--hop off]` / `client parrot show\|set on\|off` / `client hop-interval show\|set --interval\|--min --max\|--off` |
+| 客户端健康检查/测试拨号 | `client health` / `client probe`（失败 ok=false HEALTH_FAILED exit 1，data.checks 逐项） |
+| 客户端内核安装/版本 | `client kernel install [--from-file F\|--url URL]` / `client kernel version` |
+| Realms 链接导入 | `client import --name N --uri realms://... [--socks5 A] [--http A]` |
+
+## 缺项明说（不假装全覆盖）
+- T-049 已补齐此前四项缺口（存量节点高级逐项、客户端拥塞/Parrot/跳跃间隔、
+  健康检查/测试拨号、客户端内核安装、realms:// 导入），菜单与 CLI 共用同一 core。
+- share 只读命令不自动安装：Share-Service 缺失明确 MISSING_DEPENDENCY/exit 7，
+  显式 `--auto-install`（或 HY2_SHARE_AUTO_INSTALL=1）才装。

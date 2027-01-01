@@ -426,29 +426,29 @@ client_node_listen_check /tmp/hy2-good-node.yaml && echo SWITCH_OK
         self.assertEqual(out["acl"]["inline"],
                          ["warp(all)", "reject(geoip:cn)"])  # 合并前置保留原 acl
 
-    # ---- kctl 转发 + capabilities 登记（伪根）----
-    def test_kctl_warp_status_and_capabilities(self):
+    # ---- hy2-cli 转发 + capabilities 登记（伪根）----
+    def test_cli_warp_status_and_capabilities(self):
         env = {**os.environ, "HY2_ROOT": self.tmp.name,
                "HY2_WARP_FEEDER_MODE": "off", "PATH": "/usr/bin:/bin"}
         # 伪根节点目录
         etc = pathlib.Path(self.tmp.name) / "etc/hysteria"
         etc.mkdir(parents=True)
         (etc / "config.yaml").write_text(NODE)
-        r = subprocess.run(["bash", str(ROOT / "kctl.sh"), "warp", "status",
+        r = subprocess.run(["bash", str(ROOT / "hy2-panel-b.sh"), "warp", "status",
                             "--json"], capture_output=True, text=True,
                            timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         doc = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertTrue(doc["ok"])
         self.assertFalse(doc["data"]["installed"])
-        r = subprocess.run(["bash", str(ROOT / "kctl.sh"), "capabilities",
+        r = subprocess.run(["bash", str(ROOT / "hy2-panel-b.sh"), "capabilities",
                             "--json"], capture_output=True, text=True,
                            timeout=60, env=env)
         doc = json.loads(r.stdout.strip().splitlines()[-1])
         cmds = doc["data"]["commands"]
         self.assertIn("warp.mark", cmds)
         self.assertFalse(cmds["warp.landing-failover"]["supported"])
-        r = subprocess.run(["bash", str(ROOT / "kctl.sh"), "warp",
+        r = subprocess.run(["bash", str(ROOT / "hy2-panel-b.sh"), "warp",
                             "landing-failover", "on", "--json"],
                            capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 3)

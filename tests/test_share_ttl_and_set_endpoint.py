@@ -24,15 +24,15 @@ class TestShareTtlField(unittest.TestCase):
 
 
 class TestSetEndpointUnsupported(unittest.TestCase):
-    def run_kctl(self, *args):
+    def run_hy2_cli(self, *args):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "HY2_ROOT": tmp}
             return subprocess.run(
-                ["bash", str(ROOT / "kctl.sh"), *args],
+                ["bash", str(ROOT / "hy2-panel-b.sh"), *args],
                 capture_output=True, text=True, env=env, timeout=60)
 
     def test_set_endpoint_exit3_unsupported(self):
-        p = self.run_kctl("server", "node", "set-endpoint", "--name", "n1",
+        p = self.run_hy2_cli("server", "node", "set-endpoint", "--name", "n1",
                           "--server", "tunnel.example.com",
                           "--sni", "tunnel.example.com", "--port", "443",
                           "--json")
@@ -43,7 +43,7 @@ class TestSetEndpointUnsupported(unittest.TestCase):
         self.assertIn("UDP", payload["message"])
 
     def test_capabilities_declares_set_endpoint_false(self):
-        p = self.run_kctl("capabilities", "--json")
+        p = self.run_hy2_cli("capabilities", "--json")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         payload = json.loads(p.stdout)
         cmds = payload["data"]["commands"]

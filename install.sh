@@ -148,7 +148,7 @@ done
 # curl 一键时 BASH_SOURCE 是 /dev/fd/63, dirname 是 /dev/fd —— 以前直接
 # cp -a /dev/fd/. 必炸 (cannot stat '/dev/fd/./4'), 一键从来装不上。
 _src_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
-if [[ -n "$_src_dir" && -f "$_src_dir/hy2-panel-b.sh" && -f "$_src_dir/kctl.sh" \
+if [[ -n "$_src_dir" && -f "$_src_dir/hy2-panel-b.sh" \
       && -f "$_src_dir/src/server/server.sh" && -f "$_src_dir/src/client/client.sh" ]]; then
     HY2_PANEL_ROOT="$_src_dir"
     print_info "panel source: local $HY2_PANEL_ROOT"
@@ -175,7 +175,7 @@ else
     tar -xzf "$_tar" -C "$_tmp/x" --strip-components=1
     HY2_PANEL_ROOT="$_tmp/x"
     # 落盘前验关键文件齐全, 缺了宁可报错也不要装一个半成品面板
-    for _f in hy2-panel-b.sh kctl.sh src/server/server.sh src/client/client.sh; do
+    for _f in hy2-panel-b.sh src/server/server.sh src/client/client.sh; do
         [[ -f "$HY2_PANEL_ROOT/$_f" ]] || { print_error "下载的整包缺文件: $_f"; exit 1; }
     done
     print_info "panel source: github ${HY2_REPO}@${HY2_BRANCH}"
@@ -197,19 +197,18 @@ fi
 # 排除 .git: 本地源时别把仓库历史塞进安装目录; 源=安装根时不自拷贝
 if [[ "$HY2_PANEL_ROOT" != "$HY2_INSTALL_ROOT" ]]; then
     # 清旧程序文件防新旧混装 (数据文件 bw.env/nodes/client 等不在清单)
-    for _f in hy2-panel-b.sh hy2-panel.sh kctl.sh install.sh install-preset.sh \
+    for _f in hy2-panel-b.sh hy2-panel.sh install.sh install-preset.sh \
               fast-hy2.sh log.sh unlog.sh; do
         rm -f "$HY2_INSTALL_ROOT/$_f"
     done
     ( cd "$HY2_PANEL_ROOT" && tar --exclude='./.git' -cf - . ) | ( cd "$HY2_INSTALL_ROOT" && tar -xf - )
 fi
-chmod +x "$HY2_INSTALL_ROOT/hy2-panel-b.sh" "$HY2_INSTALL_ROOT/kctl.sh" \
+chmod +x "$HY2_INSTALL_ROOT/hy2-panel-b.sh" \
          "$HY2_INSTALL_ROOT/install.sh" "$HY2_INSTALL_ROOT/install-preset.sh" 2>/dev/null || true
 chmod +x "$HY2_INSTALL_ROOT/src/server/server.sh" "$HY2_INSTALL_ROOT/src/client/client.sh" 2>/dev/null || true
 # 落盘校验: 没真替换就明确报错, 不静默装半成品/旧文件
 if [[ "$HY2_PANEL_ROOT" != "$HY2_INSTALL_ROOT" ]]; then
     cmp -s "$HY2_PANEL_ROOT/hy2-panel-b.sh" "$HY2_INSTALL_ROOT/hy2-panel-b.sh" \
-        && cmp -s "$HY2_PANEL_ROOT/kctl.sh" "$HY2_INSTALL_ROOT/kctl.sh" \
         || { print_error "面板文件复制校验失败 (仍是旧版?), 中止"; exit 1; }
 fi
 

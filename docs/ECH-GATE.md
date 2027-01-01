@@ -120,7 +120,7 @@ ok= 1 /10        # 只有 1 个往返成功
 
 ```bash
 # 1) 导出（在服务端机器上；--reveal 才会给完整凭据）
-bash kctl.sh server node export --name rnhy2-1 --host 198.51.100.10 --reveal --format all --json
+bash hy2-panel-b.sh server node export --name rnhy2-1 --host 198.51.100.10 --reveal --format all --json
 # 2) 把 formats.hysteria.config / formats.mihomo.config / formats["sing-box"].config 各存一份
 # 3) 原生：hysteria client -c client.yaml   → 日志应有 "connected to server"
 # 4) mihomo: 片段前面加 mixed-port/allow-lan/mode，后面加 rules: [- MATCH,<name>]

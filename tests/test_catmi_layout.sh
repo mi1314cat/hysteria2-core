@@ -40,7 +40,7 @@ HY2_SHIM="$SHIM" HY2_UNIT_DIR="$UNIT_DIR" \
     bash "$REPO/install.sh" --skip-kernel </dev/null >"$TMP/install.log" 2>&1
 rc=$?
 eq "install 退出码" "$rc" "0"
-[[ -f "$ROOT/hy2-panel-b.sh" && -f "$ROOT/kctl.sh" ]] && ok "程序落新根" || bad "程序落新根"
+[[ -f "$ROOT/hy2-panel-b.sh" && -f "$ROOT/hy2-panel-b.sh" ]] && ok "程序落新根" || bad "程序落新根"
 eq "旧 bw.env 迁移" "$(cat "$ROOT/bw.env" 2>/dev/null)" "CLIENT_BW_UP=11"
 [[ -f "$ROOT/nodes/oldnode/client.yaml" ]] && ok "旧节点产物迁移" || bad "旧节点产物迁移"
 [[ ! -e "$ROOT/hy2-panel.sh" ]] && ok "过期程序文件不残留" || bad "过期程序文件不残留"

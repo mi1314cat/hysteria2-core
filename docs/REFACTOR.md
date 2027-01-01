@@ -7,17 +7,17 @@
 
 - 客户端与服务端**独立运行、独立维护、独立配置**（入口 `src/server/server.sh` / `src/client/client.sh`）。
 - 交互体验与 SB-Panel 一致：编号菜单、0 返回、颜色语义、状态栏、safe_read 默认值、[y/N] 确认。
-- 非交互/JSON 模式共享底层逻辑（kctl.sh + `__*` 机器入口 + HY2_BATCH/HY2_NONINTERACTIVE）。
+- 非交互/JSON 模式共享底层逻辑（hy2-panel-b.sh + `__*` 机器入口 + HY2_BATCH/HY2_NONINTERACTIVE）。
 - 配置安全：修改前读取、备份、校验、失败回滚（引擎已有）。
 - 移除 legacy/死功能，修复不可用功能。
 
 ## 2. 旧功能：保留 / 重做 / 删除
 
 ### 保留（~35 项，引擎已有）
-节点/证书/ECH/端口跳跃/混淆/带宽/分流/中继/导出/体检/升级/放行/预设/客户端面板/kctl/防火墙判定/relay/obfs/bbr/reno.
+节点/证书/ECH/端口跳跃/混淆/带宽/分流/中继/导出/体检/升级/放行/预设/客户端面板/hy2-cli/防火墙判定/relay/obfs/bbr/reno.
 
 ### 重做（3 项）
-1. QUIC 参数可配置（当前写死常量；需菜单 + kctl 参数）。**状态：规划中，引擎常量仍写死。**
+1. QUIC 参数可配置（当前写死常量；需菜单 + hy2-cli 参数）。**状态：规划中，引擎常量仍写死。**
 2. masquerade `type: file`（当前仅 proxy；需 file 分支 + 目录管理）。**状态：规划中。**
 3. 客户端/服务端分离与交互层（本次重构骨架已落地）。
 
@@ -35,7 +35,7 @@
 - ECH（2.10.0+）— 已支持。
 - `disableLossCompensation`（2.10.0+）— 已支持。
 - ACL expr 引擎（2.14.0+）— 已支持 legacy inline。
-- 流量统计 `/dump/streams`（2.6.0+）— kctl 已支持 enable/disable/status。
+- 流量统计 `/dump/streams`（2.6.0+）— hy2-cli 已支持 enable/disable/status。
 - Chrome QUIC parrot（2.11.0+）— 客户端已支持开关。
 
 ## 4. 客户端/服务端分离
@@ -46,8 +46,8 @@
 
 ## 5. 非交互模式
 - 环境变量：`HY2_BATCH=1`, `HY2_NONINTERACTIVE=1`.
-- 机器接口：`kctl.sh <cmd> --json`（信封 schema 1，退出码 0-8）。
-- 面板机器入口：`hy2-panel-b.sh __*`（kctl 转交）。
+- 机器接口：`hy2-panel-b.sh <cmd> --json`（信封 schema 1，退出码 0-8）。
+- 面板机器入口：`hy2-panel-b.sh __*`（hy2-cli 转交）。
 - 非交互执行不得等待输入；缺参明确报错 + 非零退出。
 
 ## 6. 配置安全
@@ -71,9 +71,9 @@
 - 客户端节点池/订阅管理 UI 改进（引擎已有基础）。
 
 
-## 10. kctl 废弃说明
-kctl.sh 为 PCC 集成而加的 JSON 适配层，现标记为 **deprecated**。统一接口为面板原生 CLI：
+## 10. hy2-cli 废弃说明
+hy2-panel-b.sh 为 PCC 集成而加的 JSON 适配层，现标记为 **deprecated**。统一接口为面板原生 CLI：
 - `bash hy2-panel-b.sh deploy|status|check`
 - `bash hy2-panel-b.sh server|client` (交互)
 - 环境变量 `HY2_BATCH=1` / `HY2_NONINTERACTIVE=1` 驱动非交互
-kctl.sh 保留兼容，逐步移除。
+hy2-panel-b.sh 保留兼容，逐步移除。

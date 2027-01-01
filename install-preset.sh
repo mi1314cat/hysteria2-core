@@ -3,7 +3,7 @@
 # install-preset.sh — hysteria2 内核「无交互预设安装」
 #
 #   契约: handoff/_tasks/20261214-pcc-presets/output/CONTRACT-install-preset.md
-#   唯一配置真源: kctl.sh server node create（本脚本**不拼 yaml、不写 yaml**）
+#   唯一配置真源: hy2-panel-b.sh server node create（本脚本**不拼 yaml、不写 yaml**）
 #
 # ★★ 本内核没有字段表 ★★
 #   hysteria2 是**单协议内核**（只有 hysteria2 一种协议）：
@@ -12,15 +12,15 @@
 #       证书模式/masquerade 来源），不是多协议矩阵；data.nodes[].proto 恒为 "hysteria2"，
 #       预设名放在 data.preset / data.profile。
 #     * 预设清单与取值**由本脚本 + presets/defaults.conf 维护**（不是从内核字段表生成）。
-#   建节点仍靠 kctl.sh server node create 的 18 个 flag：
+#   建节点仍靠 hy2-panel-b.sh server node create 的 18 个 flag：
 #     --name --domain --cert --key --port --obfs --bandwidth --hop --hop-count --hop-base
 #     --ech-mode --ech-public-name --listen-host --ech --ech-domain --congestion
 #     --bbr-profile --cert-mode
 #
-# 退出码（契约 §5；kctl 原生码 → 契约码的翻译在 _kctl_rc_to_ours）：
+# 退出码（契约 §5；hy2-cli 原生码 → 契约码的翻译在 _cli_rc_to_ours）：
 #   0 成功 ｜ 2 参数错误 ｜ 3 不支持/缺依赖/非 root ｜ 4 冲突(端口/重名)
 #   6 需要人工介入(证书/域名缺失、备份失败) ｜ 1 内部错误/超时
-#   kctl 原生: 2→2 ｜ 5(冲突)→4 ｜ 6(权限)/7(缺依赖)/3(不支持)→3 ｜ 8(超时)/1→1
+#   hy2-cli 原生: 2→2 ｜ 5(冲突)→4 ｜ 6(权限)/7(缺依赖)/3(不支持)→3 ｜ 8(超时)/1→1
 #
 # 契约 §10「一整套」模式（hy2 只有 4 套预设，档位最简单）：
 #   --profile minimal      = default
@@ -49,7 +49,7 @@ if [[ -L "$_self" ]]; then
   [[ "$_r" == /* ]] && _self="$_r" || _self="$_d/$_r"
 fi
 SELF_DIR="$(cd -P "$(dirname "$_self")" && pwd)"
-KCTL="${KCTL:-$SELF_DIR/kctl.sh}"
+HY2_PANEL="${HY2_PANEL:-$SELF_DIR/hy2-panel-b.sh}"
 DEF_CONF="$SELF_DIR/presets/defaults.conf"
 PROFILE_FILE="$SELF_DIR/presets/profiles.conf"
 HY2_ROOT="${HY2_ROOT:-}"
@@ -161,8 +161,8 @@ install-preset.sh — hysteria2 内核无交互预设安装（PCC / 终端 / CI 
   --list-profiles    列出内置档位及每档组合（退出码 0；PCC 只读这份，不另维护组合表）
   --include-internal 内部用途档开关；本内核没有内部档（INTERNAL 为空）→ 空操作
   --proto P          本内核只有 hysteria2 一种协议；只接受空/hysteria2/hy2，其它退 2
-  --port N           监听端口；留空 = 自动挑空闲端口（kctl server ports free，只读探测）
-  --domain D         自签证书用的域名（kctl --domain）；与 --cert/--key 二选一
+  --port N           监听端口；留空 = 自动挑空闲端口（hy2-cli server ports free，只读探测）
+  --domain D         自签证书用的域名（hy2-cli --domain）；与 --cert/--key 二选一
   --tag-prefix S     节点名前缀，默认 pcc；最终 tag = <前缀>-<预设>-<序号>（≤24 字符）
   --tier loopback|public
                      loopback = 只听 127.0.0.1；public = 双栈 wildcard（:端口）
@@ -175,7 +175,7 @@ install-preset.sh — hysteria2 内核无交互预设安装（PCC / 终端 / CI 
   --on-exist reuse|recreate
                      同 tag 已存在：reuse = 复用（**不重新生成凭据**，客户端不失效，默认）；
                      recreate = 先备份再删了重建
-  --dry-run          只打印「会做什么 + 最终传给 kctl 的逐参数列表」，不建/不改/不重启
+  --dry-run          只打印「会做什么 + 最终传给 hy2-cli 的逐参数列表」，不建/不改/不重启
   --json             stdout 只有一个 JSON 对象（信封见契约 §4），人类日志全走 stderr
   --force            与 --on-exist recreate 同义
   -h, --help         本帮助（退出码 0）
@@ -497,7 +497,7 @@ fi
 
 if [[ -n "$CDN_REMOVE" ]]; then
   err "hysteria2 走 UDP/QUIC：本脚本从不落地 nginx 片段（没有 # pcc-managed 文件可移除）。"
-  err "没有需要卸载的入口改造；节点配置在 $HY2_ETC/<name>.yaml，删节点请用 kctl server node delete。"
+  err "没有需要卸载的入口改造；节点配置在 $HY2_ETC/<name>.yaml，删节点请用 hy2-cli server node delete。"
   _emit 0 "UNSUPPORTED" "本内核不落地 nginx 片段，--cdn-remove 无对象" \
         "{\"step\":\"cdn-remove\",\"slug\":\"$CDN_REMOVE\",\"removed\":false,\"reason\":\"hysteria2 是 UDP/QUIC，nginx 无法反代，本脚本从不写 nginx 配置\"}"
   exit 3
@@ -763,10 +763,10 @@ _cdn_gate() {
   esac
 }
 
-# ------------------------------------------------------- kctl 调用
-_kctl_json() { "$KCTL" "$@" --json 2>/dev/null; }
+# ------------------------------------------------------- hy2-cli 调用
+_cli_json() { bash "$HY2_PANEL" --json "$@" 2>/dev/null; }
 
-_kctl_rc_to_ours() {
+_cli_rc_to_ours() {
   case "$1" in
     0) printf '0' ;;
     2) printf '2' ;;
@@ -779,7 +779,7 @@ _kctl_rc_to_ours() {
 
 _nodes_snapshot() {  # → name<TAB>port<TAB>file
   local out rc
-  out="$(_kctl_json server nodes)"; rc=$?
+  out="$(_cli_json server nodes)"; rc=$?
   ((rc != 0)) && return "$rc"
   printf '%s' "$out" | python3 -c '
 import json, sys, re
@@ -802,11 +802,11 @@ _node_port_of()  { printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $2; ex
 _node_file_of()  { printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $3; exit}'; }
 _node_listen_of(){ printf '%s\n' "$1" | awk -F'\t' -v t="$2" '$1==t{print $4; exit}'; }
 
-_pick_free_port_from() {  # $1=区间下界 → 打印一个空闲端口；失败返回 kctl rc
+_pick_free_port_from() {  # $1=区间下界 → 打印一个空闲端口；失败返回 hy2-cli rc
   local lo="${1:-$(V PORT_MIN)}" out rc
   (( lo < $(V PORT_MIN) )) && lo="$(V PORT_MIN)"
   (( lo > $(V PORT_MAX) )) && return 5
-  out="$(_kctl_json server ports free --count 1 --min "$lo" --max "$(V PORT_MAX)" --proto both)"; rc=$?
+  out="$(_cli_json server ports free --count 1 --min "$lo" --max "$(V PORT_MAX)" --proto both)"; rc=$?
   ((rc != 0)) && return "$rc"
   printf '%s' "$out" | python3 -c '
 import json, sys
@@ -819,9 +819,9 @@ print(int(p))
 '
 }
 
-_probe_port_free() {  # $1=port → 0 空闲 / 5 冲突 / 其它=kctl 错
+_probe_port_free() {  # $1=port → 0 空闲 / 5 冲突 / 其它=hy2-cli 错
   local p="$1" rc
-  _kctl_json server ports free --count 1 --min "$p" --max "$p" --proto both >/dev/null
+  _cli_json server ports free --count 1 --min "$p" --max "$p" --proto both >/dev/null
   rc=$?
   return "$rc"
 }
@@ -850,7 +850,7 @@ resolve_cert() {  # 设 CERT_*；失败 return 1 并留 CERT_ERR（由调用方�
     return 0
   fi
   # 机器上"唯一一对"可用证书才敢自动复用；多对/0 对 → 退 6，不猜
-  out="$(_kctl_json server certs)"
+  out="$(_cli_json server certs)"
   if [[ -n "${out:-}" ]]; then
     pick="$(printf '%s' "$out" | python3 -c '
 import json, sys, os
@@ -906,7 +906,7 @@ _obfs_masked() {  # 打印遮罩后的参数表（供 JSON 回执，凭据/证�
   printf '%s' "$out" | python3 -c '
 import sys, base64, json
 vals = [base64.b64decode(l.strip()).decode("utf-8") for l in sys.stdin if l.strip()]
-print(json.dumps(["kctl.sh"] + vals if vals else [], ensure_ascii=False))'
+print(json.dumps(["hy2-panel-b.sh", "--json"] + vals if vals else [], ensure_ascii=False))'
 }
 
 _build_argv() {  # $1=tag $2=port
@@ -917,7 +917,7 @@ _build_argv() {  # $1=tag $2=port
   if [[ "$CERT_KIND" == "domain" ]]; then
     ARGV+=(--domain "$(V DOMAIN)")
     AV_SRC+=("--domain=$(V DOMAIN)  ← 自签；来源:${SRC[DOMAIN]}")
-    AV_SRC+=("（自签模式不传 --cert-mode：kctl 只在 --cert/--key 时接受它）")
+    AV_SRC+=("（自签模式不传 --cert-mode：hy2-cli 只在 --cert/--key 时接受它）")
   else
     ARGV+=(--cert "$CERT_PATH" --key "$CERT_KEY")
     AV_SRC+=("--cert/--key=<复用证书>  ← 来源:${SRC[CERT]:-自动复用}")
@@ -1105,8 +1105,8 @@ _dry_node() {  # $1=序号 $2=tag $3=port $4=action
     return 0
   fi
   log "  将要执行:"
-  log "    $KCTL $(printf '%s' "${RT_PLAN_CMD[idx]}")"
-  log "  逐参数（= 最终传给 kctl 的每一项）:"
+  log "    $HY2_PANEL $(printf '%s' "${RT_PLAN_CMD[idx]}")"
+  log "  逐参数（= 最终传给 hy2-cli 的每一项）:"
   while IFS= read -r a; do
     [[ -n "$a" ]] && log "    $a"
   done <<< "${RT_PLAN_SRC[idx]}"
@@ -1140,7 +1140,7 @@ _human_summary() {  # $1=service $2=created $3=reused [$4=fail]
 
 # ------------------------------------------------------- 主流程
 preflight() {
-  [[ -f "$KCTL" ]] || _fail "UNSUPPORTED" "找不到 kctl.sh: $KCTL（它才是唯一配置真源）" 3 '{"step":"preflight"}'
+  [[ -f "$HY2_PANEL" ]] || _fail "UNSUPPORTED" "找不到 hy2-panel-b.sh: $HY2_PANEL（它才是唯一配置真源）" 3 '{"step":"preflight"}'
   command -v python3 >/dev/null 2>&1 || _fail "UNSUPPORTED" "缺少依赖: python3" 3 '{"step":"preflight"}'
   if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     _fail "UNSUPPORTED" "真装机需要 root（--dry-run 才可非 root 跑）" 3 '{"step":"preflight","need":"root"}'
@@ -1164,7 +1164,7 @@ _backup_node() {  # $1=tag → 打印备份目录；失败非 0
   printf '%s' "$d"
 }
 
-# ------------------------------------------------------- kctl 回执解析（顶层，避免内嵌 python 受缩进影响）
+# ------------------------------------------------------- hy2-cli 回执解析（顶层，避免内嵌 python 受缩进影响）
 _payload_fields() {  # $1=JSON → 只留白名单字段的 JSON
   python3 - "$1" <<'PY'
 import json, sys
@@ -1181,7 +1181,7 @@ print(json.dumps(keep, ensure_ascii=False))
 PY
 }
 
-_payload_get() {  # $1=fields-JSON $2=key → 值（去掉 kctl 多包的一层引号）
+_payload_get() {  # $1=fields-JSON $2=key → 值（去掉 hy2-cli 多包的一层引号）
   python3 - "$1" "$2" <<'PY'
 import json, sys
 raw = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -1298,17 +1298,17 @@ main() {
         local prc=0
         port="$(_pick_free_port_from "$AUTO_MIN")" || prc=$?
         if ((prc != 0)) || [[ -z "$port" ]]; then
-          log "[$i/$(V COUNT)] $tag 自动挑端口失败（kctl server ports free rc=$prc）"
+          log "[$i/$(V COUNT)] $tag 自动挑端口失败（hy2-cli server ports free rc=$prc）"
           _add_result "$tag" "0" "$action" "false" "自动挑空闲端口失败（rc=$prc）" "" "" "false" "" "" "" "" "" "[]"
           fail=$((fail + 1))
-          [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "${prc:-1}")"
+          [[ $first_rc -eq 0 ]] && first_rc="$(_cli_rc_to_ours "${prc:-1}")"
           continue
         fi
         # 下一个节点从这个端口之后开始找：一批节点端口不重样（否则 dry-run 会重复报同一个端口）
         AUTO_MIN=$((port + 1))
       fi
 
-      # 显式端口：kctl 的 create 只写配置不查占用（占用要到 start 才炸），
+      # 显式端口：hy2-cli 的 create 只写配置不查占用（占用要到 start 才炸），
       # 所以先用它的只读探测（server ports free）挡一道 → 契约 §8 ⑦ 的「占用端口退 4」
       if [[ -n "$hop_start" || -n "$(V PORT)" ]]; then
         local _probe_port _prc
@@ -1317,7 +1317,7 @@ main() {
         (( _probe_port <= 65535 )) && _probe_port_free "$_probe_port"; _prc=$?
         if ((_prc == 5)); then
           log "[$i/$(V COUNT)] $tag 端口 $_probe_port 已被占用 → 冲突，未创建任何文件"
-          _add_result "$tag" "$_probe_port" "create" "false" "端口 $_probe_port 已被占用（kctl server ports free 探测为 CONFLICT）" "" "" "false" \
+          _add_result "$tag" "$_probe_port" "create" "false" "端口 $_probe_port 已被占用（hy2-cli server ports free 探测为 CONFLICT）" "" "" "false" \
             "" "" "" "" "" "[]"
           fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc=4
           continue
@@ -1325,7 +1325,7 @@ main() {
           log "[$i/$(V COUNT)] $tag 端口探测失败（rc=$_prc）"
           _add_result "$tag" "$_probe_port" "create" "false" "端口占用探测失败（rc=$_prc）" "" "" "false" \
             "" "" "" "" "" "[]"
-          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$_prc")"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_cli_rc_to_ours "$_prc")"
           continue
         fi
       fi
@@ -1335,7 +1335,7 @@ main() {
       elif [[ -n "$(V PORT)" ]]; then
         PORT_SRC_DESC="显式端口（来源:${SRC[PORT]}）"
       else
-        PORT_SRC_DESC="自动挑空闲端口（kctl server ports free）"
+        PORT_SRC_DESC="自动挑空闲端口（hy2-cli server ports free）"
       fi
       _build_argv "$tag" "$port"
       local argvjson; argvjson="$(_obfs_masked)"
@@ -1364,26 +1364,26 @@ main() {
         fi
         log "[$i/$(V COUNT)] $tag 已备份: $backup_dir → 删除重建"
         local del_out del_rc
-        del_out="$(_kctl_json server node delete --name "$tag")"; del_rc=$?
+        del_out="$(_cli_json server node delete --name "$tag")"; del_rc=$?
         if ((del_rc != 0)); then
           log "[$i/$(V COUNT)] $tag 删除旧节点失败（rc=$del_rc）"
           _add_result "$tag" "$port" "$action" "false" "recreate 删除旧节点失败（rc=$del_rc）" "" "" "false" \
             "" "" "" "" "" "$argvjson"
-          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_kctl_rc_to_ours "$del_rc")"
+          fail=$((fail + 1)); [[ $first_rc -eq 0 ]] && first_rc="$(_cli_rc_to_ours "$del_rc")"
           continue
         fi
       fi
 
-      # ---- 建节点：唯一真源 kctl server node create ----
+      # ---- 建节点：唯一真源 hy2-cli server node create ----
       log "[$i/$(V COUNT)] $tag 创建中: port=$port"
       local out rc
-      out="$(_kctl_json "${ARGV[@]}")"; rc=$?
+      out="$(_cli_json "${ARGV[@]}")"; rc=$?
       if ((rc != 0)); then
         local pmsg ours
         pmsg="$(_payload_msg "$out")"
-        ours="$(_kctl_rc_to_ours "$rc")"
-        [[ -z "$pmsg" ]] && pmsg="kctl server node create 失败（rc=$rc）"
-        log "[$i/$(V COUNT)] $tag 失败: $pmsg（kctl rc=$rc → 契约码 $ours）"
+        ours="$(_cli_rc_to_ours "$rc")"
+        [[ -z "$pmsg" ]] && pmsg="hy2-cli server node create 失败（rc=$rc）"
+        log "[$i/$(V COUNT)] $tag 失败: $pmsg（hy2-cli rc=$rc → 契约码 $ours）"
         _add_result "$tag" "$port" "$action" "false" "$pmsg" "" "" \
           "$([[ -n "$(V OBFS)" ]] && echo true || echo false)" \
           "$(V CONGESTION)" "$(V BBR_PROFILE)" "$(V BANDWIDTH)" "$(V CERT_MODE)" "$CERT_SRC_DESC" "$argvjson"
@@ -1400,24 +1400,24 @@ main() {
       f_cong="$(_jget congestion)"; f_bbrp="$(_jget bbr_profile)"; f_bw="$(_jget bandwidth)"
       f_obfs="$(_jget obfs)"; f_port="$(_jget port)"
       [[ -n "$f_port" ]] && port="$f_port"
-      # listen 兜底：kctl 回执里 listen 有时被多包一层引号，取不到就用 listen_host + port 拼
+      # listen 兜底：hy2-cli 回执里 listen 有时被多包一层引号，取不到就用 listen_host + port 拼
       [[ -z "$f_listen" && -n "$f_lh" ]] && f_listen="$f_lh:$port"
       [[ -z "$f_listen" ]] && f_listen=":$port"
 
-      # ---- 启起来：kctl server node start（面板 node_ctl_core 唯一实现，幂等且复核 active）----
+      # ---- 启起来：hy2-cli server node start（面板 node_ctl_core 唯一实现，幂等且复核 active）----
       local sout src2
-      sout="$(_kctl_json server node start --name "$tag")"; src2=$?
+      sout="$(_cli_json server node start --name "$tag")"; src2=$?
       if ((src2 != 0)); then
         local smsg bind_conflict=0 ours
         smsg="$(_payload_msg "$sout")"
         case "$smsg" in
           *"address already in use"*|*"已被占用"*) bind_conflict=1 ;;
         esac
-        ours="$(_kctl_rc_to_ours "${src2:-1}")"
+        ours="$(_cli_rc_to_ours "${src2:-1}")"
         ((bind_conflict == 1)) && ours=4
         # 本次新建却起不来：删掉，别把半死节点留在机器上
         local cleaned="回滚失败，节点仍在" bnote=""
-        if _kctl_json server node delete --name "$tag" >/dev/null 2>&1; then cleaned="已删除本次新建的半成品节点"; fi
+        if _cli_json server node delete --name "$tag" >/dev/null 2>&1; then cleaned="已删除本次新建的半成品节点"; fi
         ((bind_conflict == 1)) && bnote="（端口冲突）"
         log "[$i/$(V COUNT)] $tag 启动失败${bnote}，$cleaned: ${smsg:-rc=$src2}"
         _add_result "$tag" "$port" "rolled-back" "false" \

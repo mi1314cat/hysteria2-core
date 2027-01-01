@@ -8,7 +8,7 @@
 
 ## RN (Debian 13, ssh rn)
 - 独立目录/端口，不碰现有服务。
-- kctl capabilities/doctor、节点 create→validate→delete smoke。
+- hy2-cli capabilities/doctor、节点 create→validate→delete smoke。
 - 模块化安装 smoke (HY2_INSTALL_ROOT 临时目录)。
 
 ## 已知未验证

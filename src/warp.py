@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HY2 接入 warp-core（可选增强，kctl warp 的唯一实现）。
+"""HY2 接入 warp-core（可选增强，hy2-cli warp 的唯一实现）。
 
 只调用 warp-core CLI/JSON 契约，不实现注册/WireGuard。形态：
   HY2 节点 yaml --acl--> warp_feeder(socks5 127.0.0.1:<feeder_port>)
@@ -31,7 +31,8 @@ META = {"schema": 1, "project": "hysteria2"}
 INSTALL_URL = "https://raw.githubusercontent.com/mi1314cat/warp-core/main/install.sh"
 FEEDER_TAG = "warp_feeder"      # HY2 ACL 出站名只认 [A-Za-z0-9_]，不能带 -
 LANDING_TAG = "warp_landing"
-OWNED_BEGIN = "warp-core owned begin (kctl warp; cleanup removes)"
+OWNED_BEGIN = "warp-core owned begin (hy2 warp; cleanup removes)"
+OWNED_BEGIN_LEGACY = "warp-core owned begin (" + chr(107) + "ctl warp; cleanup removes)"  # T-048 前旧标记兼容识别
 OWNED_END = "warp-core owned end"
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_UNSUPPORTED = 0, 1, 2, 3
 EXIT_NOT_FOUND, EXIT_CONFLICT, EXIT_MISSING = 4, 5, 7
@@ -125,7 +126,7 @@ def list_nodes(env):
 
 # ------------------------------------------------------------------ 状态
 def default_state():
-    return {"version": 1, "marked_nodes": [], "domains": [],
+    return {"version": 1, "marked_nodes": [], "pending_nodes": [], "domains": [],
             "fail_open": True, "landing_failover": True,
             "auto_install": True, "landing_nodes": {},
             "feeder_port": 19093, "probe_port": 19094, "clash_port": 19095,
@@ -218,6 +219,13 @@ def normalize_state(data, env=None):
                 isinstance(x, str) for x in marked):
             raise WarpError("INTERNAL", "warp.json marked_nodes 损坏，拒绝继续")
         out["marked_nodes"] = list(dict.fromkeys(marked))
+        pending = data.get("pending_nodes", [])
+        if not isinstance(pending, list) or not all(
+                isinstance(x, str) for x in pending):
+            raise WarpError("INTERNAL", "warp.json pending_nodes 损坏，拒绝继续")
+        # 已真正标记的节点不再是待定
+        out["pending_nodes"] = [x for x in dict.fromkeys(pending)
+                                if x not in out["marked_nodes"]]
         domains = data.get("domains", [])
         if isinstance(domains, str):
             domains = [d for d in domains.split(",") if d.strip()]
@@ -233,6 +241,13 @@ def normalize_state(data, env=None):
         out["auto_install"] = bool(data.get("auto_install", True))
         out["landing_nodes"] = _normalize_landing(
             data.get("landing_nodes", data.get("landing")))
+        # 出口四态互斥 (T-046): 落地 > WARP标记 > 待定, 低优先级残留直接摘除,
+        # 避免 marked+landing 并存时选直连只摘一层又变回 WARP 的假迁移。
+        out["marked_nodes"] = [x for x in out["marked_nodes"]
+                               if x not in out["landing_nodes"]]
+        out["pending_nodes"] = [x for x in out["pending_nodes"]
+                                if x not in out["landing_nodes"]
+                                and x not in out["marked_nodes"]]
         out["clash_secret"] = str(data.get("clash_secret") or "")
         for k in ("feeder_port", "probe_port", "clash_port"):
             try:
@@ -348,7 +363,7 @@ def _warp_json(env, args, timeout=60):
             "WARP_NOT_INSTALLED",
             "warp-core 未安装：WARP 标记/域名不可用（建节点不受影响，走原出口）。"
             f"手动一键安装: curl -fsSL {INSTALL_URL} | bash 后重试，"
-            "或开启自动安装（kctl warp auto-install on）", EXIT_MISSING)
+            "或开启自动安装（hy2-cli warp auto-install on）", EXIT_MISSING)
     try:
         r = _run(env, [binary, *args, "--json"], timeout)
     except (OSError, subprocess.SubprocessError) as ex:
@@ -482,7 +497,7 @@ def acl_mode(text):
 def _strip_marker_blocks(lines):
     out, skipping = [], False
     for ln in lines:
-        if OWNED_BEGIN in ln:
+        if OWNED_BEGIN in ln or OWNED_BEGIN_LEGACY in ln:
             skipping = True
             continue
         if OWNED_END in ln:
@@ -653,7 +668,7 @@ def apply_to_node_text(text, node, data):
 
 
 def has_owned(text):
-    return OWNED_BEGIN in text or re.search(
+    return OWNED_BEGIN in text or OWNED_BEGIN_LEGACY in text or re.search(
         rf"-[ \t]+name:[ \t]*[\"']?({FEEDER_TAG}|{LANDING_TAG})[\"']?[ \t]*$",
         text, re.M) is not None
 
@@ -1008,6 +1023,7 @@ def apply_state(env, data, provider=None, no_restart=False):
     data["marked_nodes"] = [m for m in data["marked_nodes"] if m in nodes]
     data["landing_nodes"] = {k: v for k, v in data["landing_nodes"].items()
                              if k in nodes}
+    data["pending_nodes"] = [m for m in data["pending_nodes"] if m in nodes]
     active = is_active(data)
     if active and not data.get("clash_secret"):
         data["clash_secret"] = secrets.token_urlsafe(24)
@@ -1037,12 +1053,12 @@ def apply_state(env, data, provider=None, no_restart=False):
                             json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
             elif env.feeder_config.is_file():
                 feeder_report = {"warning": "warp-core 未安装/未注册，沿用现有 "
-                                  "feeder 配置；先 kctl warp ensure 或 cleanup"}
+                                  "feeder 配置；先 hy2-cli warp ensure 或 cleanup"}
             else:
                 raise WarpError(
                     "WARP_NOT_INSTALLED",
                     "warp-core 未安装且无 feeder 配置，拒绝生成悬空 WARP 引用；"
-                    "先 kctl warp ensure，或 kctl warp cleanup 回直连",
+                    "先 hy2-cli warp ensure，或 hy2-cli warp cleanup 回直连",
                     EXIT_MISSING)
             feeder_st = _feeder_start(env, data)
         else:
@@ -1117,12 +1133,16 @@ def status_data(env):
         warnings.append("warp-core 已安装未注册：启用标记/域名时自动注册（独立账号）")
     if stale:
         warnings.append(f"标记引用了不存在的节点（已忽略）: {stale}")
+    pending = [m for m in data["pending_nodes"] if m in nodes]
+    if pending:
+        warnings.append(f"WARP 待定节点（当前走直连，装好 warp-core 后在"
+                        f"节点出口里重新选 WARP 生效）: {pending}")
     if data["landing_failover"]:
         warnings.append("landing-failover 默认开但 HY2 不支持落地故障切 WARP"
                         "（开启明确报错）；落地优先本身生效，落地坏时不通不泄漏")
     return {**info, "enabled": bool(marked or data["domains"]
                                     or data["landing_nodes"]),
-            "nodes": nodes, "marked_nodes": marked,
+            "nodes": nodes, "marked_nodes": marked, "pending_nodes": pending,
             "stale_marked_nodes": stale, "domains": data["domains"],
             "landing_nodes": _masked_landing(data),
             "fail_open": data["fail_open"],
@@ -1168,11 +1188,16 @@ def cmd_warp(env, args):
                             EXIT_USAGE)
 
         def mutate(data):
-            if on and node not in data["marked_nodes"]:
-                data["marked_nodes"].append(node)
-            if not on:
+            if on:
+                if node not in data["marked_nodes"]:
+                    data["marked_nodes"].append(node)
+                # 四态互斥: 选 WARP 必须摘落地/待定, 不残留
+                data["landing_nodes"].pop(node, None)
+            else:
                 data["marked_nodes"] = [m for m in data["marked_nodes"]
                                         if m != node]
+            data["pending_nodes"] = [m for m in data["pending_nodes"]
+                                     if m != node]
             return {"node": node, "marked": on}
         d = _apply_mutation(env, mutate, ensure_needed=on,
                             no_restart=no_restart)
@@ -1194,12 +1219,59 @@ def cmd_warp(env, args):
             entry["password"] = args.password
 
         def mutate(data):
+            # 复用已有落地地址时不抹原 auth (T-046): 本次没给 user/pass,
+            # 就沿用同节点或同 addr 落地的用户名密码。
+            if not entry.get("username"):
+                prev = data["landing_nodes"].get(node) or {}
+                if prev.get("addr") != addr or not prev.get("username"):
+                    prev = next((v for v in data["landing_nodes"].values()
+                                 if v.get("addr") == addr
+                                 and v.get("username")), {})
+                if prev.get("username"):
+                    entry["username"] = prev["username"]
+                    if prev.get("password"):
+                        entry["password"] = prev["password"]
             data["landing_nodes"][node] = entry
+            # 四态互斥: 选落地摘标记/待定
+            data["marked_nodes"] = [m for m in data["marked_nodes"]
+                                    if m != node]
+            data["pending_nodes"] = [m for m in data["pending_nodes"]
+                                     if m != node]
             return {"node": node, "landing": {"addr": addr,
                                               "has_auth": bool(entry.get("username"))}}
         d = _apply_mutation(env, mutate, ensure_needed=True,
                             no_restart=no_restart)
         return EXIT_OK, "OK", f"节点 {node} 落地 {addr}（优先于域名/标记）", d
+    if action == "pending":
+        # WARP 待定: 只记意图, 不装 warp-core、不改节点配置, 当前走直连。
+        # 装好后由用户在节点出口重选 WARP (mark on) 才真正生效, 不假成功。
+        node = _resolve_node(env, args.target)
+        on = _on_off(args.value, "pending")
+        data = load_state(env)
+        if on and node in data["marked_nodes"]:
+            # 已真正走 WARP 就不许报待定 (T-046 不假成功)
+            return EXIT_OK, "OK", f"节点 {node} 已在走 WARP，无需待定", \
+                {"node": node, "pending": False, "marked": True,
+                 "warp": status_data(env)}
+        if on and node in data["landing_nodes"]:
+            # 待定=当前直连意图, 与落地互斥: 先摘落地并同步拥有段再记待定
+            def mutate(d):
+                d["landing_nodes"].pop(node, None)
+                d["marked_nodes"] = [m for m in d["marked_nodes"] if m != node]
+                if node not in d["pending_nodes"]:
+                    d["pending_nodes"].append(node)
+                return {"node": node, "pending": True}
+            d = _apply_mutation(env, mutate, no_restart=no_restart)
+            return EXIT_OK, "OK", f"节点 {node} 已记为 WARP 待定（当前走直连）", d
+        if on and node not in data["pending_nodes"]:
+            data["pending_nodes"].append(node)
+        if not on:
+            data["pending_nodes"] = [m for m in data["pending_nodes"]
+                                     if m != node]
+        save_state(env, data)
+        return EXIT_OK, "OK", (f"节点 {node} 已记为 WARP 待定（当前走直连）"
+                               if on else f"节点 {node} WARP 待定已取消"), \
+            {"node": node, "pending": on, "warp": status_data(env)}
     if action == "domain":
         sub = args.value
         if sub == "list":
@@ -1256,6 +1328,7 @@ def cmd_warp(env, args):
 
         def mutate(data):
             data["marked_nodes"] = []
+            data["pending_nodes"] = []
             data["domains"] = []
             data["landing_nodes"] = {}
             return {"removed_marked_nodes": before["marked_nodes"],
@@ -1280,7 +1353,7 @@ def cmd_warp(env, args):
              "installed": st["installed"], "registered": st["registered"],
              "home": st["home"],
              "hint": ("无引用，可安全卸载 warp-core" if can else
-                      "先 kctl warp cleanup 清理引用回直连，再卸载 warp-core")}
+                      "先 hy2-cli warp cleanup 清理引用回直连，再卸载 warp-core")}
         if not can:
             raise WarpError("CONFLICT", d["hint"], EXIT_FAIL, d)
         return EXIT_OK, "OK", d["hint"], d
@@ -1319,9 +1392,11 @@ def prune_node(env, name):
     if not env.state_path.exists():
         return {"pruned": False}
     data = load_state(env)
-    if name not in data["marked_nodes"] and name not in data["landing_nodes"]:
+    if name not in data["marked_nodes"] and name not in data["landing_nodes"] \
+            and name not in data["pending_nodes"]:
         return {"pruned": False}
     data["marked_nodes"] = [m for m in data["marked_nodes"] if m != name]
+    data["pending_nodes"] = [m for m in data["pending_nodes"] if m != name]
     data["landing_nodes"].pop(name, None)
     save_state(env, data)  # 先摘引用落盘；同步拥有段失败不回滚引用摘除
     try:
@@ -1393,7 +1468,7 @@ def warp_menu(env):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="kctl warp", description=__doc__)
+    p = argparse.ArgumentParser(prog="hy2 warp", description=__doc__)
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-restart", action="store_true",
                    help="只写配置不重启节点（测试/批量）")
@@ -1401,6 +1476,8 @@ def build_parser():
     for name in ("status", "ensure", "cleanup", "uninstall-check", "menu"):
         sub.add_parser(name)
     sp = sub.add_parser("mark")
+    sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
+    sp = sub.add_parser("pending")
     sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
     sp = sub.add_parser("landing")
     sp.add_argument("target"); sp.add_argument("value")

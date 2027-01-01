@@ -6,7 +6,7 @@
 
 ## 节点管理
 - `node_add()` (2273) — 交互式新增。
-- `node_add_noninteractive()` (2382) — kctl 唯一实现；参数 argv；失败回滚。
+- `node_add_noninteractive()` (2382) — hy2-cli 唯一实现；参数 argv；失败回滚。
 - `node_delete_core()` (2681) — 删除（default 拒绝）。
 - `node_list()` (2604)、`node_pick()` (2625)、`validate_node_cfg()` (2818)。
 - `node_export_client()` (2061)、`node_export_all()` (2245)。
@@ -22,8 +22,8 @@
 - `server_menu()` (5861)、`client_dashboard()` (8215)、`show_menu()` (8711)。
 
 ## 复用原则
-- 业务逻辑只在引擎实现；kctl/模块只适配，不重复实现。
-- 新增功能优先扩展 create_server_config 全局 + node_add_noninteractive argv + kctl 参数。
+- 业务逻辑只在引擎实现；hy2-cli/模块只适配，不重复实现。
+- 新增功能优先扩展 create_server_config 全局 + node_add_noninteractive argv + hy2-cli 参数。
 
 ## 新增 (本轮)
 - `node_advanced_edit()` — 节点高级设置 (masquerade/obfs/mimic/QUIC) 交互入口。

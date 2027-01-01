@@ -1,9 +1,9 @@
 # 维护约束
 
 ## 修改原则
-- 业务逻辑只在 hy2-panel-b.sh；kctl/模块只适配，不重复实现。
-- 新功能：扩展 create_server_config 全局 + node_add_noninteractive argv + kctl 参数 + agent-guide 文档。
-- 改公共接口 (kctl 命令/回执形状) 前先出计划。
+- 业务逻辑只在 hy2-panel-b.sh；hy2-cli/模块只适配，不重复实现。
+- 新功能：扩展 create_server_config 全局 + node_add_noninteractive argv + hy2-cli 参数 + agent-guide 文档。
+- 改公共接口 (hy2-cli 命令/回执形状) 前先出计划。
 
 ## 兼容性
 - 客户端/服务端独立运行；不混用安装逻辑/配置字段/流程。

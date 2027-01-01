@@ -27,9 +27,9 @@ bash install.sh client     # 安装后直达客户端
 - `hy2-panel-b.sh` 仍是**业务真源**（create_server_config / node_* / validate_node_cfg / shunt_* / relay_*）。
 - `src/*.sh` 是薄壳：source lib.sh + engine，提供 SB 风格交互与非交互守卫。
 - 引擎已加 source 守卫 (`BASH_SOURCE[0] == $0`), 可被模块安全 source 而不自动 main。
-- `kctl.sh` 是机器接口，不变。
+- `hy2-panel-b.sh` 是机器接口，不变。
 
 ## 非交互
 
 - `HY2_BATCH=1` / `HY2_NONINTERACTIVE=1` 控制输入行为。
-- 机器调用走 `kctl.sh ... --json` 或 `hy2-panel-b.sh __*`。
+- 机器调用走 `hy2-panel-b.sh ... --json` 或 `hy2-panel-b.sh __*`。

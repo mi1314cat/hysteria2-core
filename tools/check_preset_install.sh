@@ -31,7 +31,7 @@ fi
 
 REPO_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO_DIR/install-preset.sh"
-KCTL="$REPO_DIR/kctl.sh"
+HY2CLI="$REPO_DIR/hy2-panel-b.sh"
 WORK="${PRESET_CHECK_DIR:-$REPO_DIR/out/preset-check}"
 CHK="pccchk"            # 本次建的节点名前缀
 CHK_C="${CHK}c"         # 冲突用例的前缀
@@ -49,10 +49,10 @@ sec()   { printf '\n== %s ==\n' "$*"; }
 # ---------------------------------------------------------------- 环境前置
 [[ $EUID -eq 0 ]] || { printf '需要 root（要真建节点）；当前 uid=%s\n' "$EUID" >&2; exit 3; }
 [[ -f "$INSTALL" ]] || { printf '找不到 %s\n' "$INSTALL" >&2; exit 3; }
-[[ -f "$KCTL" ]] || { printf '找不到 %s\n' "$KCTL" >&2; exit 3; }
+[[ -f "$HY2CLI" ]] || { printf '找不到 %s\n' "$HY2CLI" >&2; exit 3; }
 command -v python3 >/dev/null 2>&1 || { printf '缺少 python3\n' >&2; exit 3; }
-"$KCTL" server nodes --json >/dev/null 2>&1 || {
-  printf 'kctl server nodes 不可用（内核未装？）→ 跳过\n' >&2; exit 3; }
+bash "$HY2CLI" --json server nodes --json >/dev/null 2>&1 || {
+  printf 'hy2-cli server nodes 不可用（内核未装？）→ 跳过\n' >&2; exit 3; }
 
 mkdir -p "$WORK" || { printf '无法创建工作目录 %s\n' "$WORK" >&2; exit 3; }
 
@@ -67,7 +67,7 @@ preclean() {
   for t in $(node_tags); do
     case "$t" in
       "$CHK"-*|"$CHK_C"-*|"$CHK_P"-*)
-        "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1))
+        bash "$HY2CLI" --json server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1))
         ;;
     esac
   done
@@ -75,7 +75,7 @@ preclean() {
 }
 
 # ---------------------------------------------------------------- 工具
-nodes_json() { "$KCTL" server nodes --json 2>/dev/null; }
+nodes_json() { bash "$HY2CLI" --json server nodes --json 2>/dev/null; }
 node_count() { nodes_json | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
@@ -117,13 +117,13 @@ cleanup_nodes() {
   local t left
   for t in "${MADE_TAGS[@]:-}"; do
     [[ -n "$t" ]] || continue
-    "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1
+    bash "$HY2CLI" --json server node delete --name "$t" --json >/dev/null 2>&1
     if node_tags | tr ' ' '\n' | grep -qx "$t"; then
       # 删不掉就再试一次；仍失败要让人看见（按契约「不许假装成功」）
       sleep 1
-      "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1
+      bash "$HY2CLI" --json server node delete --name "$t" --json >/dev/null 2>&1
       if node_tags | tr ' ' '\n' | grep -qx "$t"; then
-        printf '警告: 节点 %s 没删掉（kctl server node delete 失败），请人工清理\n' "$t" >&2
+        printf '警告: 节点 %s 没删掉（hy2-cli server node delete 失败），请人工清理\n' "$t" >&2
       fi
     fi
   done
@@ -135,7 +135,7 @@ cleanup_prefixes() {  # 把本次所有前缀（含中断遗留）的节点删�
   for t in $(node_tags); do
     case "$t" in
       "$CHK"-*|"$CHK_C"-*|"$CHK_P"-*)
-        "$KCTL" server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1)) ;;
+        bash "$HY2CLI" --json server node delete --name "$t" --json >/dev/null 2>&1 && n=$((n + 1)) ;;
     esac
   done
   ((n > 0)) && printf '清理：删掉 %d 个测试节点\n' "$n"
@@ -191,7 +191,7 @@ cat "$WORK/dry1.out" "$WORK/dry1.err" >"$WORK/dry1.all" 2>/dev/null
 grep -q '不会建节点' "$WORK/dry1.all" && c_ok 'dry-run 明确告知不建节点' \
   || c_no 'dry-run 没告知「不会建节点」'
 grep -q -- '--port=' "$WORK/dry1.all" \
-  && c_ok 'dry-run 打印了最终传给 kctl 的逐参数列表' \
+  && c_ok 'dry-run 打印了最终传给 hy2-cli 的逐参数列表' \
   || c_no 'dry-run 没打印逐参数列表'
 
 # ---------------------------------------------------------------- ④ --json 可解析

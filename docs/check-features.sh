@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-features.sh —— 校验 docs/FEATURES.zh.md 里声明的菜单路径与 kctl 命令是否真实存在。
+# check-features.sh —— 校验 docs/FEATURES.zh.md 里声明的菜单路径与 hy2-cli 命令是否真实存在。
 #
 # 只读：不执行面板、不改任何文件、不需要 root。
 # 用法： bash docs/check-features.sh        （在仓库根目录或任意目录都行）
@@ -8,7 +8,7 @@
 # 核对的两类声明（来自 FEATURES.zh.md 里的 <!-- VERIFY ... --> 块）：
 #   menu <函数> <按键> <被调函数>   → hy2-panel-b.sh 里该函数的 case 中确有 "<按键>)" 分支，
 #                                     且分支附近确实调到 <被调函数>
-#   kctl <命令...>                  → kctl.sh 里确有对应分发分支
+#   hy2-cli <命令...>                  → hy2-panel-b.sh 里确有对应分发分支
 # 另外顺带检查：文档里所有 `文件名:行号` 引用不越界。
 
 set -u
@@ -16,7 +16,6 @@ set -u
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 DOC="$REPO/docs/FEATURES.zh.md"
 PANEL="$REPO/hy2-panel-b.sh"
-KCTL="$REPO/kctl.sh"
 
 RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; PLAIN=$'\033[0m'
 pass=0 fail=0
@@ -79,50 +78,50 @@ while IFS= read -r line; do
   fi
 done < <(sed -n '/<!-- VERIFY/,/VERIFY -->/p' "$DOC")
 
-echo "== 2) kctl 命令 =="
-# PENDING: 文档写了但 kctl.sh 里还没有这条命令 —— 常见于"文档先写、代码下一次提交补"。
+echo "== 2) hy2-cli 命令 =="
+# PENDING: 文档写了但 hy2-panel-b.sh 里还没有这条命令 —— 常见于"文档先写、代码下一次提交补"。
 # 它**既不算通过、也不算失败**，但要单独计数并打印出来（交付时必须如实列出），
 # 免得把"还没落地"混进"全绿"里。
-kctl_total=0; kctl_pending=0
-MAIN_BODY="$(body_of main "$KCTL")"
-SERVER_BODY="$(body_of _kctl_server "$KCTL")"
-SERVICE_BODY="$(body_of _kctl_cmd_service "$KCTL")"
+cli_total=0; cli_pending=0
+MAIN_BODY="$(body_of _hy2_cli_main "$PANEL")"
+SERVER_BODY="$(body_of _hy2cli_server "$PANEL")"
+SERVICE_BODY="$(body_of _hy2cli_cmd_service "$PANEL")"
 while IFS= read -r line; do
-  set -- $line                     # kctl ...
-  [[ "${1:-}" == "kctl" ]] || continue
+  set -- $line                     # hy2-cli ...
+  [[ "${1:-}" == "hy2-cli" ]] || continue
   shift
-  kctl_total=$((kctl_total+1))
+  cli_total=$((cli_total+1))
   cmd="$*"
   first="${1:-}"
   if [[ "$first" == "server" ]]; then
     sub2="${2:-}"; sub3="${3:-}"
-    if [[ -z "$sub2" ]]; then bad "kctl server 缺子命令: $cmd"; continue; fi
+    if [[ -z "$sub2" ]]; then bad "hy2-cli server 缺子命令: $cmd"; continue; fi
     if [[ -z "$(arm_line "$SERVER_BODY" "$sub2")" ]]; then
-      kctl_pending=$((kctl_pending+1))
-      printf '  %sPENDING%s kctl %s（kctl.sh 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
+      cli_pending=$((cli_pending+1))
+      printf '  %sPENDING%s hy2-cli %s（hy2-panel-b.sh 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
         "$YELLOW" "$PLAIN" "$cmd" "$sub2"
       continue
     fi
     if [[ -n "$sub3" ]] && [[ -z "$(arm_line "$SERVER_BODY" "$sub3")" ]]; then
-      kctl_pending=$((kctl_pending+1))
-      printf '  %sPENDING%s kctl %s（kctl.sh 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
+      cli_pending=$((cli_pending+1))
+      printf '  %sPENDING%s hy2-cli %s（hy2-panel-b.sh 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
         "$YELLOW" "$PLAIN" "$cmd" "$sub3"
       continue
     fi
-    ok; printf '  ok   kctl %s\n' "$cmd"
+    ok; printf '  ok   hy2-cli %s\n' "$cmd"
   elif [[ "$first" == "service" ]]; then
     sub2="${2:-status}"
     if [[ -n "$(arm_line "$SERVICE_BODY" "$sub2")" ]]; then
-      ok; printf '  ok   kctl %s\n' "$cmd"
+      ok; printf '  ok   hy2-cli %s\n' "$cmd"
     else
-      bad "kctl: _kctl_cmd_service 里没有 \"${sub2})\" 分支 ($cmd)"
+      bad "hy2-cli: _hy2cli_cmd_service 里没有 \"${sub2})\" 分支 ($cmd)"
     fi
   else
     if [[ -n "$(arm_line "$MAIN_BODY" "$first")" ]]; then
-      ok; printf '  ok   kctl %s\n' "$cmd"
+      ok; printf '  ok   hy2-cli %s\n' "$cmd"
     else
-      kctl_pending=$((kctl_pending+1))
-      printf '  %sPENDING%s kctl %s（kctl.sh main() 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
+      cli_pending=$((cli_pending+1))
+      printf '  %sPENDING%s hy2-cli %s（hy2-panel-b.sh main() 里还没有 \"%s)\" 分支 —— 文档先行，代码待补）\n' \
         "$YELLOW" "$PLAIN" "$cmd" "$first"
     fi
   fi
@@ -143,7 +142,7 @@ while IFS= read -r ref; do
   if ! grep -qE "^[[:space:]]*${fn}\(\)[[:space:]]*\{" "$path"; then
     fn_bad=$((fn_bad+1)); bad "$f 里没有函数 ${fn}()"
   fi
-done < <(grep -oE '`?(hy2-panel-b\.sh|hy2-panel\.sh|kctl\.sh|log\.sh|unlog\.sh|fast-hy2\.sh):[A-Za-z_][A-Za-z0-9_]*\(\)' "$DOC" \
+done < <(grep -oE '`?(hy2-panel-b\.sh|hy2-panel\.sh|hy2-cli\.sh|log\.sh|unlog\.sh|fast-hy2\.sh):[A-Za-z_][A-Za-z0-9_]*\(\)' "$DOC" \
          | tr -d '`' | sort -u)
 [[ $fn_bad -eq 0 ]] && { ok; echo "  ok   $fn_total 个函数名引用全部在对应文件里存在"; }
 
@@ -161,15 +160,15 @@ while IFS= read -r ref; do
   if [[ "$n" =~ ^[0-9]+$ ]] && (( n > total )); then
     ref_bad=$((ref_bad+1)); bad "$f:$n 越界（文件只有 $total 行）"
   fi
-done < <(grep -oE '`?(hy2-panel-b\.sh|hy2-panel\.sh|kctl\.sh|log\.sh|unlog\.sh|fast-hy2\.sh):[0-9]+' "$DOC" \
+done < <(grep -oE '`?(hy2-panel-b\.sh|hy2-panel\.sh|hy2-cli\.sh|log\.sh|unlog\.sh|fast-hy2\.sh):[0-9]+' "$DOC" \
          | tr -d '`' | sort -u)
 [[ $ref_bad -eq 0 ]] && { ok; echo "  ok   $ref_total 个行号引用全部在文件范围内（历史遗留，逐步替换成函数名）"; }
 
 echo
-echo "结果: 菜单 $menu_total 条 / kctl $kctl_total 条（其中 PENDING $kctl_pending 条）/ 函数名引用 $fn_total 个 / 行号引用 $ref_total 个"
-if (( kctl_pending > 0 )); then
-  printf '%s注意: 有 %d 条 kctl 命令只在文档里声明、代码里还没有（PENDING，未计入通过）%s\n' \
-    "$YELLOW" "$kctl_pending" "$PLAIN"
+echo "结果: 菜单 $menu_total 条 / hy2-cli $cli_total 条（其中 PENDING $cli_pending 条）/ 函数名引用 $fn_total 个 / 行号引用 $ref_total 个"
+if (( cli_pending > 0 )); then
+  printf '%s注意: 有 %d 条 hy2-cli 命令只在文档里声明、代码里还没有（PENDING，未计入通过）%s\n' \
+    "$YELLOW" "$cli_pending" "$PLAIN"
 fi
 if (( fail == 0 )); then
   printf '%s全部通过%s (%d 项)\n' "$GREEN" "$PLAIN" "$pass"

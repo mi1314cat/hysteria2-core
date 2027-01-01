@@ -6,7 +6,7 @@
 #   - 路径可被上层环境变量覆盖
 #   - HY2_BATCH=1 / HY2_NONINTERACTIVE=1 控制非交互
 # ==============================================================
-# HY2_ROOT 是面板/kctl 的伪根测试变量, 这里绝不能占用 (会让引擎把 /etc 收进伪根)
+# HY2_ROOT 是面板/hy2-cli 的伪根测试变量, 这里绝不能占用 (会让引擎把 /etc 收进伪根)
 HY2_HOME="${HY2_HOME:-/root/catmi/hy2}"
 HY2_CLIENT_ROOT="${HY2_CLIENT_ROOT:-$HY2_HOME/client}"
 HY2_CONFIG_DIR="${HY2_CONFIG_DIR:-/etc/hysteria}"

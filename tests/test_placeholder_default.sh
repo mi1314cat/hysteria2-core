@@ -5,7 +5,7 @@
 # listen 注释→默认 UDP 443)+裸单元; 曾被登记成 default 节点(无端口/证书
 # 失败/failed/enabled), 污染 status/nodes/doctor, 开机误启撞 443。
 # 覆盖: 占位识别 / scan_nodes / 面板状态聚合 / 隔离清理(只碰裸单元) /
-#       kctl status·server nodes·validate·doctor·node start / install.sh 隔离。
+#       hy2-cli status·server nodes·validate·doctor·node start / install.sh 隔离。
 # 全程临时目录 + 假 systemctl, 不碰真 systemd/真节点。
 # 用法: bash tests/test_placeholder_default.sh (root)
 # ============================================================================
@@ -132,7 +132,7 @@ eq "A17 真 default 不调 systemctl" "$(cat "$FAKE_SYSTEMCTL_LOG")" ""
 scan_nodes
 eq "A18 真 default 正常登记" "${NODE_NAMES[*]}" "default node-a"
 
-# ============================================================ B kctl
+# ============================================================ B hy2-cli
 ROOT="$T/root"; ETC="$ROOT/etc/hysteria"
 mkdir -p "$ETC" "$ROOT/root/catmi/hy2"
 printf '%s' "$SAMPLE" > "$ETC/config.yaml"
@@ -153,20 +153,20 @@ EOF
 printf 'dummy-cert\n' > "$ETC/server-node-a.crt"
 printf 'dummy-key\n' > "$ETC/server-node-a.key"
 printf '#!/bin/sh\necho "Version: 2.14.1"\n' > "$ROOT/hysteria"; chmod +x "$ROOT/hysteria"
-cp "$REPO/hy2-panel-b.sh" "$REPO/kctl.sh" "$REPO/VERSION" "$ROOT/root/catmi/hy2/"
+cp "$REPO/hy2-panel-b.sh" "$REPO/hy2-panel-b.sh" "$REPO/VERSION" "$ROOT/root/catmi/hy2/"
 
-run_kctl() {  # $1=输出文件 其余=args
+run_cli() {  # $1=输出文件 其余=args
     local out="$1"; shift
     env -u HY2_ETC -u INSTALL_DIR -u CLIENT_DIR \
         PATH="$T/bin:$PATH" HY2_ROOT="$ROOT" HY2_SERVICE_USER=root \
         HY2_PANEL_LOCK="$T/panel.lock" TMPDIR="$T" \
         FAKE_SYSTEMCTL_LOG="$FAKE_SYSTEMCTL_LOG" \
-        bash "$REPO/kctl.sh" "$@" > "$out" 2>"$out.err"
+        bash "$REPO/hy2-panel-b.sh" "$@" > "$out" 2>"$out.err"
     return $?
 }
 jqf() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"; }
 
-run_kctl "$T/status.json" status --json; rc=$?
+run_cli "$T/status.json" status --json; rc=$?
 eq "B1 status rc" "$rc" "0"
 eq "B2 status 只登记真节点" "$(jqf "$T/status.json" '[n["name"] for n in d["data"]["nodes"]]')" "['node-a']"
 eq "B3 status 服务 active(真节点)" "$(jqf "$T/status.json" 'd["data"]["service"]["active"]')" "active"
@@ -174,34 +174,34 @@ eq "B4 status primary 是真节点单元" "$(jqf "$T/status.json" 'd["data"]["se
 eq "B5 status 模板单列不计入" "$(jqf "$T/status.json" 'd["data"]["service"]["placeholder_default"]["counted"]')" "False"
 eq "B6 status 模板真实状态如实单列" "$(jqf "$T/status.json" 'd["data"]["service"]["placeholder_default"]["active"]')" "failed"
 
-run_kctl "$T/nodes.json" server nodes --json; rc=$?
+run_cli "$T/nodes.json" server nodes --json; rc=$?
 eq "B7 server nodes rc" "$rc" "0"
 eq "B8 server nodes count=1" "$(jqf "$T/nodes.json" 'd["data"]["count"]')" "1"
 eq "B9 server nodes 真节点" "$(jqf "$T/nodes.json" '[n["name"] for n in d["data"]["nodes"]]')" "['node-a']"
 eq "B10 server nodes 模板单列" "$(jqf "$T/nodes.json" 'd["data"]["placeholder_default"]["present"]')" "True"
 
-run_kctl "$T/val-default.json" server config validate --name default --json; rc=$?
+run_cli "$T/val-default.json" server config validate --name default --json; rc=$?
 eq "B11 validate 样本 default rc=4" "$rc" "4"
 eq "B12 validate 样本 default NOT_FOUND" "$(jqf "$T/val-default.json" 'd["code"]')" "NOT_FOUND"
 
-run_kctl "$T/val-real.json" server config validate --name node-a --json; rc=$?
+run_cli "$T/val-real.json" server config validate --name node-a --json; rc=$?
 eq "B13 validate 真节点 rc" "$rc" "0"
 eq "B14 validate 真节点 ok" "$(jqf "$T/val-real.json" 'd["data"]["ok"]')" "True"
 
-run_kctl "$T/doctor.json" server doctor --json; rc=$?
+run_cli "$T/doctor.json" server doctor --json; rc=$?
 eq "B15 doctor rc" "$rc" "0"
 eq "B16 doctor 自动对准真节点" "$(jqf "$T/doctor.json" 'd["data"]["scope"]["node"]')" "node-a"
 eq "B17 doctor 服务检查 ok" "$(jqf "$T/doctor.json" '[c["level"] for c in d["data"]["checks"] if c["id"]=="service.running"][0]')" "ok"
 
 # node start 样本 default: 拒绝 + 隔离, 绝不 enable 裸单元
 : > "$FAKE_SYSTEMCTL_LOG"
-run_kctl "$T/start-default.json" server node start --name default --json; rc=$?
+run_cli "$T/start-default.json" server node start --name default --json; rc=$?
 eq "B18 start 样本 default rc=4" "$rc" "4"
 hasnt "B19 未 enable 裸单元" "$(cat "$FAKE_SYSTEMCTL_LOG")" "enable"
 [[ ! -e "$ETC/config.yaml" ]] && ok "B20 start 尝试后样本已隔离" || bad "B20 start 尝试后样本已隔离"
 compgen -G "$ETC/config.yaml.placeholder-bak-*" >/dev/null \
     && ok "B21 隔离备份保留" || bad "B21 隔离备份保留"
-run_kctl "$T/status2.json" status --json
+run_cli "$T/status2.json" status --json
 eq "B22 隔离后无模板残留登记" "$(jqf "$T/status2.json" 'd["data"]["service"]["placeholder_default"]')" "None"
 eq "B23 隔离后真节点仍 active" "$(jqf "$T/status2.json" 'd["data"]["service"]["active"]')" "active"
 

@@ -11,7 +11,7 @@ ENGINE="${HY2_ENGINE:-$HY2_ROOT_DIR/hy2-panel-b.sh}"
 [[ -f "$ENGINE" ]] && source "$ENGINE"
 
 if [[ -n "${HY2_NONINTERACTIVE:-}" ]]; then
-    print_error "非交互模式请使用 kctl.sh"
+    print_error "非交互模式请使用 hy2-panel-b.sh"
     exit 2
 fi
 

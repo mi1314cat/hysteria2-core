@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Share-Service adapter: provider=hysteria2. Detect -> auto-install -> create/list/revoke.
+"""Share-Service adapter: provider=hysteria2. Detect -> create/list/revoke.
 
-Contract (kctl share): single-line JSON envelope {ok,code,message,data,meta}
+只读/普通命令不自动安装（T-049）：Share-Service 缺失明确 MISSING_DEPENDENCY/exit 7；
+只有显式 --auto-install（或 HY2_SHARE_AUTO_INSTALL=1）才自动安装。
+
+Contract (hy2-cli share): single-line JSON envelope {ok,code,message,data,meta}
 plus legacy top-level keys (url/token/shares/health) for existing callers.
 create accepts exactly one content source:
   --content-file F          opaque file content (legacy)
@@ -65,16 +68,21 @@ def admin_token():
     return os.environ.get("SHARE_ADMIN_TOKEN", "")
 
 
-def ensure():
-    """Return health dict, or None after emitting an error envelope."""
+def ensure(auto_install=False):
+    """Return health dict, or None after emitting an error envelope.
+
+    缺失时默认不自动安装（只读命令尤其不许有安装副作用）；
+    auto_install=True（--auto-install 或 HY2_SHARE_AUTO_INSTALL=1）才装。
+    """
     try:
         st, h = req("GET", "/api/v1/health")
         if st == 200:
             return h
     except Exception:
         pass
-    if os.environ.get("HY2_SHARE_AUTO_INSTALL", "1") == "0":
-        fail("MISSING_DEPENDENCY", "share service missing", 7)
+    if not (auto_install or os.environ.get("HY2_SHARE_AUTO_INSTALL") == "1"):
+        fail("MISSING_DEPENDENCY",
+             "share service missing（未自动安装；要装请显式 share ensure --auto-install）", 7)
         return None
     subprocess.run("curl -fsSL https://raw.githubusercontent.com/mi1314cat/Share-Service/main/install.sh | bash",
                    shell=True, check=False)
@@ -88,10 +96,10 @@ def ensure():
     return h
 
 
-def kctl(*args):
+def hy2_cli(*args):
     here = os.path.dirname(os.path.abspath(__file__))
-    script = os.path.join(os.path.dirname(here), "kctl.sh")
-    r = subprocess.run(["bash", script] + list(args) + ["--json"],
+    script = os.path.join(os.path.dirname(here), "hy2-panel-b.sh")
+    r = subprocess.run(["bash", script, "--json"] + list(args),
                        capture_output=True, text=True, timeout=120,
                        stdin=subprocess.DEVNULL)
     try:
@@ -102,11 +110,11 @@ def kctl(*args):
 
 
 def build_content(names, fmt):
-    """Export named nodes fresh via kctl; return (content, error_tuple)."""
+    """Export named nodes fresh via hy2-cli; return (content, error_tuple)."""
     uris, proxies, outbounds, native = [], [], [], []
     for name in names:
         export_fmt = "share-url" if fmt in ("uri", "share-url") else fmt
-        rc, doc = kctl("server", "node", "export", "--name", name,
+        rc, doc = hy2_cli("server", "node", "export", "--name", name,
                        "--format", export_fmt, "--reveal")
         data = doc.get("data") or {}
         formats = data.get("formats") or {}
@@ -152,7 +160,7 @@ def build_content(names, fmt):
 
 
 def main():
-    ap = Parser(prog="kctl share")
+    ap = Parser(prog="hy2 share")
     ap.add_argument("op", choices=["create", "list", "revoke", "ensure"])
     ap.add_argument("--content-file")
     ap.add_argument("--all", action="store_true",
@@ -169,9 +177,11 @@ def main():
     ap.add_argument("--token")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--auto-install", action="store_true",
+                    help="Share-Service 缺失时允许自动安装（默认不装，明确 exit 7）")
     a = ap.parse_args()
 
-    h = ensure()
+    h = ensure(auto_install=a.auto_install)
     if h is None:
         return 7
     if a.op == "ensure":
@@ -194,7 +204,7 @@ def main():
             content = open(a.content_file, encoding="utf-8").read()
         else:
             if a.all:
-                rc, doc = kctl("server", "nodes")
+                rc, doc = hy2_cli("server", "nodes")
                 nodes = (doc.get("data") or {}).get("nodes") or []
                 names = [n["name"] for n in nodes if n.get("active")]
                 if rc != 0 or not names:
