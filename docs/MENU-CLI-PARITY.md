@@ -25,7 +25,7 @@
 | 流量统计 | `server stats` |
 | 一键部署/整机初始化 | `server install` / install.sh server |
 | Realms/中继 | `server relay list\|mapping add\|mapping remove\|apply\|probe\|server show\|server set` |
-| WARP 管理 | `warp status\|rotate\|ensure\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
+| WARP 管理 | `warp status\|rotate\|ensure\|reconcile\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
 | 分享服务转交 | 建节点/导出完成页自动生成并打印链接（M内核+HY2 两版）；`share ensure\|create --name N\|list\|revoke`，create/ensure 缺失默认自动安装 |
 | 内核升级/卸载 | `server upgrade [--to]` / `server uninstall --yes-i-mean-it` |
 | 诊断/doctor | `server doctor [--name]` / `status` / `server config validate --name` |

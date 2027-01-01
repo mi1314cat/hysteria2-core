@@ -268,6 +268,16 @@ if [[ "$HY2_UNIT_DIR" == "/etc/systemd/system" && "$HY2_ETC" == "/etc/hysteria" 
         || print_warn "证书续期 timer 安装失败, 建节点时会自动重试"
 fi
 
+# 2.3.9: 重装/更新后原 WARP 标记自动恢复。warp.json/warp-core-home 与
+# /etc/hysteria 节点 yaml 本就不被覆盖安装删除; 这里补 feeder/watchdog
+# 拉起与 warp-core 缺失自动装/注册 (无标记时 reconcile 直接 no-op)。
+# 失败只警告不阻断安装, 进 WARP 管理看实际出口复核。
+if [[ -f "$HY2_INSTALL_ROOT/warp.json" ]] && { { [[ "$HY2_UNIT_DIR" == "/etc/systemd/system" && "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; } || [[ "${HY2_WARP_RECONCILE:-}" == "1" ]]; }; then
+    INSTALL_DIR="$HY2_INSTALL_ROOT" HY2_ETC="$HY2_ETC" bash "$HY2_INSTALL_ROOT/hy2-panel-b.sh" --json warp reconcile >/dev/null 2>&1 \
+        && print_info "原 WARP 标记已自动恢复 (feeder/watchdog 已确认)" \
+        || print_warn "WARP 标记自动恢复未完成, 进面板 WARP 管理看实际出口, 或手动: catmihy2 warp reconcile"
+fi
+
 print_info "install done"
 if [[ -z "$ROLE" ]]; then
     # -r /dev/tty 不够: 无控制终端时文件可读但 open 报 ENXIO, set -e 直接带走

@@ -1114,6 +1114,67 @@ def _apply_mutation(env, mutator, ensure_needed=False, no_restart=False,
     return {**result, **report, "warp": status_data(env)}
 
 
+def reconcile(env, no_restart=False, provider=None):
+    """重装/更新后自动恢复原 WARP 标记（install.sh 覆盖安装后调用）。
+
+    warp.json/warp-core-home/节点 yaml 本就不被覆盖安装删除；缺的是
+    feeder/watchdog 若已停、warp-core 若丢失，没人拉起。本函数：
+    无状态/无标记域名落地（含仅 pending）直接 no-op 不装东西；
+    一切健康（已装已注册+feeder 在跑+watchdog 在跑+节点 ACL 与
+    标记一致）no-op 不重启；否则 ensure（缺失自动装/注册，尊重
+    auto-install 开关）+ apply_state 重建 feeder/ACL/watchdog。
+    auto-install 关且 warp-core 缺失但 feeder 配置还在时，沿用旧
+    feeder 配置拉起并在回执里明说，不假成功。"""
+    if not env.state_path.is_file():
+        return {"reconciled": False, "active": False,
+                "reason": "无 warp.json，未启用过 WARP，不做任何事"}
+    data = normalize_state(load_state(env), env)
+    nodes = list_nodes(env)
+    stale = [m for m in data["marked_nodes"] if m not in nodes]
+    data["marked_nodes"] = [m for m in data["marked_nodes"] if m in nodes]
+    data["landing_nodes"] = {k: v for k, v in data["landing_nodes"].items()
+                             if k in nodes}
+    if not is_active(data):
+        return {"reconciled": False, "active": False,
+                "pending_nodes": [m for m in data["pending_nodes"]
+                                  if m in nodes],
+                "reason": "无标记/域名/落地（含仅待定），不装不改"}
+    info = detect(env)
+    feeder = feeder_status(env, data)
+    watchdog = watchdog_status(env)
+    acl_ok = all(
+        apply_to_node_text(node_file(env, n).read_text(
+            encoding="utf-8", errors="replace"), n, data)
+        == node_file(env, n).read_text(encoding="utf-8", errors="replace")
+        for n in nodes)
+    healthy = (info["installed"] and info["registered"]
+               and feeder["running"] and feeder["config_present"]
+               and (not data["fail_open"] or watchdog["running"])
+               and acl_ok and not stale)
+    base = {"active": True, "marked_nodes": data["marked_nodes"],
+            "domains": data["domains"],
+            "landing_nodes": sorted(data["landing_nodes"])}
+    if healthy:
+        return {**base, "reconciled": True, "healed": False,
+                "already_ok": True, "feeder": feeder, "watchdog": watchdog}
+    ensure_info, warning = None, None
+    if provider is None:
+        try:
+            ensure_info = ensure(env, data)
+        except WarpError as ex:
+            if ex.code != "WARP_NOT_INSTALLED" or not env.feeder_config.is_file():
+                raise
+            warning = (f"warp-core 缺失且自动安装未启用（{ex.message}）；"
+                       "沿用现有 feeder 配置拉起，WARP 出口待装回 warp-core 后复核")
+    report = apply_state(env, data, provider=provider,
+                         no_restart=no_restart)
+    out = {**base, "reconciled": True, "healed": True,
+           "already_ok": False, "ensure": ensure_info, **report}
+    if warning:
+        out["warning"] = warning
+    return out
+
+
 # ------------------------------------------------------------------ status/命令
 def _masked_landing(data):
     return {k: {"addr": v["addr"], "has_auth": bool(v.get("username"))}
@@ -1341,6 +1402,14 @@ def cmd_warp(env, args):
     if action == "rotate":
         msg, d = rotate_warp(env, no_restart=no_restart)
         return EXIT_OK, "OK", msg, d
+    if action == "reconcile":
+        d = reconcile(env, no_restart=no_restart)
+        msg = ("原 WARP 标记已自动恢复" if d.get("healed")
+               else "WARP 标记本就正常，无需恢复" if d.get("already_ok")
+               else "未启用 WARP 标记，无需恢复")
+        if d.get("warning"):
+            msg += "；⚠ " + d["warning"]
+        return EXIT_OK, "OK", msg, d
     if action == "ensure":
         d = ensure(env)
         return EXIT_OK, "OK", f"warp-core 已就绪 {d.get('version') or ''}", d
@@ -1547,7 +1616,7 @@ def cmd_warp(env, args):
         addr = validate_listen_addr(args.target)
         return EXIT_OK, "OK", "ok", {"listen": addr}
     raise WarpError("INVALID_ARGUMENT",
-                    "warp 需要 status|ensure|mark|landing|domain|fail-open|"
+                    "warp 需要 status|ensure|reconcile|mark|landing|domain|fail-open|"
                     "landing-failover|auto-install|cleanup|uninstall-check|"
                     "watchdog|rotate|menu", EXIT_USAGE)
 
@@ -1677,7 +1746,7 @@ def build_parser():
     p.add_argument("--no-restart", action="store_true",
                    help="只写配置不重启节点（测试/批量）")
     sub = p.add_subparsers(dest="action")
-    for name in ("status", "ensure", "cleanup", "uninstall-check", "rotate", "menu"):
+    for name in ("status", "ensure", "reconcile", "cleanup", "uninstall-check", "rotate", "menu"):
         sub.add_parser(name)
     sp = sub.add_parser("mark")
     sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
@@ -1715,7 +1784,7 @@ def main(argv=None, env=None):
         args = parser.parse_args(argv)
         if not args.action:
             raise WarpError("INVALID_ARGUMENT",
-                            "warp 需要 status|ensure|mark|landing|domain|"
+                            "warp 需要 status|ensure|reconcile|mark|landing|domain|"
                             "fail-open|landing-failover|auto-install|cleanup|rotate|"
                             "uninstall-check|watchdog|menu", EXIT_USAGE)
         if args.action == "menu":

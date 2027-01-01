@@ -454,6 +454,45 @@ client_node_listen_check /tmp/hy2-good-node.yaml && echo SWITCH_OK
         self.assertEqual(r.returncode, 3)
         self.assertFalse(json.loads(r.stdout.strip())["ok"])
 
+    # ---- 重装/更新后标记自动恢复 (reconcile, 2.3.9) ----
+    def test_reconcile_no_state_and_pending_noop(self):
+        d = warp.reconcile(self.env, provider=fake_provider)
+        self.assertFalse(d["active"]); self.assertFalse(d["reconciled"])
+        st = warp.default_state(); st["pending_nodes"] = ["nodeA"]
+        warp.save_state(self.env, st)
+        d = warp.reconcile(self.env, provider=fake_provider)
+        self.assertFalse(d["active"])
+        self.assertEqual(d["pending_nodes"], ["nodeA"])  # 待定不被擅自启用
+        self.assertNotIn("warp_feeder",
+                         (self.etc / "nodeA.yaml").read_text())
+
+    def test_reconcile_heals_marked_after_reinstall(self):
+        # 模拟重装前: nodeA 已标记、ACL 已注入、feeder 配置在
+        st = warp.default_state(); st["marked_nodes"] = ["nodeA"]
+        self.apply(st)
+        self.assertIn("warp_feeder(all)",
+                      (self.etc / "nodeA.yaml").read_text())
+        # 模拟覆盖安装后 ACL 被还原/feeder 没起 (mode=off 恒未运行):
+        # reconcile 应按 warp.json 把 ACL 重注入, 标记不丢
+        (self.etc / "nodeA.yaml").write_text(
+            NODE.replace('":443"', '":8443"'))
+        env = warp.Env({**self.env.e, "HY2_WARP_AUTO_INSTALL": "0"})
+        d = warp.reconcile(env, provider=fake_provider, no_restart=True)
+        self.assertTrue(d["healed"]); self.assertEqual(d["marked_nodes"],
+                                                       ["nodeA"])
+        self.assertIn("warp_feeder(all)",
+                      (self.etc / "nodeA.yaml").read_text())
+        self.assertEqual(warp.load_state(env)["marked_nodes"], ["nodeA"])
+
+    def test_install_sh_hooks_reconcile_and_preserves_state(self):
+        text = (ROOT / "install.sh").read_text()
+        self.assertIn("warp reconcile", text)
+        self.assertIn('"$HY2_INSTALL_ROOT/warp.json"', text)
+        # 覆盖安装只清程序项, 不删 warp 状态/账号/节点配置
+        for keep in ("warp.json", "warp-core-home", "warp-feeder.json"):
+            self.assertNotIn(f"rm -rf \"$HY2_INSTALL_ROOT/{keep}", text)
+            self.assertNotIn(f"rm -f \"$HY2_INSTALL_ROOT/{keep}", text)
+
 
 if __name__ == "__main__":
     unittest.main()

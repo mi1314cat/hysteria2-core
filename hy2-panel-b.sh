@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.8 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.9 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -13892,6 +13892,14 @@ cmds = {
                 "WARP_CORE_HOME=<install>/warp-core-home；HY2_WARP_AUTO_INSTALL=0 "
                 "或 auto-install off 时 WARP_NOT_INSTALLED/exit 7。",
     },
+    "warp.reconcile": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "idempotent": True,
+        "note": "重装/更新后自动恢复原 WARP 标记：install.sh 覆盖安装后自动调用；"
+                "无标记 no-op 不装东西，健康 no-op 不重启，feeder/watchdog 停了或"
+                "warp-core 丢失则 ensure 自动装/注册并重建 feeder/节点 ACL。",
+    },
     "warp.mark": {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
         "options": ["<node>", "on|off"], "root_required": True,
@@ -24378,7 +24386,7 @@ _hy2_cli_main() {
       echo "      hy2-panel-b.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      hy2-panel-b.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       echo "      hy2-panel-b.sh share {ensure|create|list|revoke} [--all|--name N|--content-file F] [--format uri|mihomo|sing-box|hysteria] [--ttl 秒] [--max-uses N] [--token T] [--json]" >&2
-      echo "      hy2-panel-b.sh warp {status|rotate|ensure|mark <node> on/off|landing <node> <host:port>|off|domain add/remove/list|fail-open on/off|landing-failover on/off|auto-install on/off|cleanup|uninstall-check|watchdog|menu} [--json]" >&2
+      echo "      hy2-panel-b.sh warp {status|rotate|ensure|reconcile|mark <node> on/off|landing <node> <host:port>|off|domain add/remove/list|fail-open on/off|landing-failover on/off|auto-install on/off|cleanup|uninstall-check|watchdog|menu} [--json]" >&2
       echo "      hy2-panel-b.sh server upgrade [--to latest|版本] [--allow-downgrade] [--reinstall] [--dry-run] [--from-file F]   # 内核升级: 备份→校验→预检→替换→重启→验证→失败自动回退" >&2
       if [[ "$CMD" == "-h" || "$CMD" == "--help" ]]; then
         if [[ "$JSON" == "1" ]]; then
