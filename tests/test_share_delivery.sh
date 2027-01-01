@@ -73,6 +73,8 @@ PY
 
 export HY2_ROOT="$TMP/root" INSTALL_DIR="$TMP/root/root/catmi/hy2" HY2_ETC="$TMP/root/etc/hysteria"
 export SHARE_SERVICE_URL="http://127.0.0.1:$PORT" SHARE_ADMIN_TOKEN="test-admin-token"
+# 隔离: 本机若真装了分享服务, admin.token 文件会抢在 env 前面污染假服务
+export SHARE_ETC="$TMP/share-etc" SHARE_ENV_FILE="$TMP/share-etc/env" SHARE_PORT_FILE="$TMP/share-port" SHARE_ADMIN_TOKEN_FILE="$TMP/no-admin-token"
 export SHARE_SERVICE_INSTALL_CMD="nohup python3 $TMP/fake_share.py $PORT >/dev/null 2>&1 & echo \$! > $TMP/svc.pid; sleep 1"
 mkdir -p "$HY2_ETC" "$INSTALL_DIR" "$TMP/nodes" "$TMP/client/nodes"
 openssl req -x509 -nodes -newkey rsa:2048 -keyout "$TMP/k.key" -out "$TMP/c.crt" \

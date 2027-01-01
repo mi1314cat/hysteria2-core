@@ -233,7 +233,7 @@ def build_content(names, fmt, host="", user=""):
 
 def main():
     ap = Parser(prog="hy2 share")
-    ap.add_argument("op", choices=["create", "list", "revoke", "ensure"])
+    ap.add_argument("op", choices=["create", "list", "revoke", "ensure", "status"])
     ap.add_argument("--content-file")
     ap.add_argument("--all", action="store_true",
                     help="create: 含全部当前 active 节点（现导出，不用旧产物）")
@@ -257,6 +257,29 @@ def main():
     ap.add_argument("--user", default="", help="create --name: 多用户节点选用户")
     a = ap.parse_args()
 
+    if a.op == "status":
+        # 只读状态 (菜单「分享服务管理→状态」/ CLI share status): 不自动安装,
+        # 没装也 ok=true 如实报 installed=false + 应在的地址/端口, 不假成功。
+        base = admin_base()
+        parsed = urllib.parse.urlparse(base)
+        health, installed = {}, False
+        try:
+            st, h = req("GET", "/api/v1/health")
+            if st == 200 and isinstance(h, dict):
+                health, installed = h, True
+        except Exception:
+            pass
+        pub, pub_src = public_base(health)
+        data = {"installed": installed, "running": installed,
+                "admin_base": base, "host": parsed.hostname or "",
+                "port": parsed.port or health.get("port"),
+                "public_base": pub, "public_base_source": pub_src,
+                "provider": PROVIDER, "health": health,
+                "auto_install": os.environ.get("HY2_SHARE_AUTO_INSTALL", "") != "0",
+                "hint": ("" if installed else
+                         "分享服务未安装/未运行; 生成链接或 share ensure 会自动安装")}
+        return emit(True, "OK", "ok" if installed else "not installed", data,
+                    {"health": health, "installed": installed})
     auto = False if a.no_auto_install else (True if a.auto_install or a.op in ("create", "ensure") else False)
     h = ensure(auto_install=auto)
     if h is None:

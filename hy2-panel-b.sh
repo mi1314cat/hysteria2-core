@@ -67,6 +67,7 @@ HY2_DIST_FILES=(
   "presets/_README.md:644"
   "tools/check_preset_install.sh:755"
   "src/warp.py:644"
+  "src/share_client.py:644"
 )
 
 # =========================================================
@@ -212,7 +213,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.12 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.14 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -353,7 +354,7 @@ PYEOF
 generate_port() {
     local protocol="$1" user_input port udp_used
     # 注意: 本函数 stdout 只允许出现最终端口号; 任何提示一律走 stderr (历史 bug: 提示被 command substitution 写进 listen)
-    udp_used=$(ss -ulHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un; grep -h '^listen:' /etc/hysteria/*.yaml 2>/dev/null | sed 's/[^0-9-]/ /g' | tr ' -' '\n' | grep -E '^[0-9]+$' | sort -un)
+    udp_used=$(ss -ulHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un; grep -h '^listen:' "${HY2_ETC:-/etc/hysteria}"/*.yaml 2>/dev/null | sed 's/[^0-9-]/ /g' | tr ' -' '\n' | grep -E '^[0-9]+$' | sort -un)
     tcp_used=$(ss -tlHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un)
     while :; do
         port=$((RANDOM % 10001 + 10000))
@@ -1288,7 +1289,7 @@ ask_cert() {
     CERT_PATH=""; KEY_PATH=""; CERT_DOMAIN=""
     local choice f pair lbl
     _ask_cert_selfsigned() {
-        CERT_PATH="/etc/hysteria/server.crt"; KEY_PATH="/etc/hysteria/server.key"
+        CERT_PATH="${HY2_ETC:-/etc/hysteria}/server.crt"; KEY_PATH="${HY2_ETC:-/etc/hysteria}/server.key"
         CERT_DOMAIN="$MASQ_DOMAIN"; CERT_TRUSTED=false
     }
     while true; do
@@ -3002,6 +3003,9 @@ EOF
 # 存储 nodes/<n>/share-service.json (0600): 内容哈希没变且未过期则复用,
 # 查看页不重复造链接; 导出/建节点 fresh 强制新发。
 share_delivery_enabled() {
+    # 菜单里用户显式点「生成链接」时 HY2_SHARE_FORCE=1: 自动交付开关/隔离
+    # 默认只管自动生成, 不挡用户当次明确操作 (失败仍如实报, 不假成功)。
+    [[ "${HY2_SHARE_FORCE:-}" == "1" ]] && return 0
     [[ "${HY2_SHARE_DELIVERY:-1}" == "0" ]] && return 1
     # 伪根隔离测试默认不碰真分享服务/不自动安装; 显式给地址才走 (隔离实测)
     if [[ -n "${HY2_ROOT:-}" && -z "${SHARE_SERVICE_URL:-}" ]]; then return 1; fi
@@ -3108,6 +3112,182 @@ print_share_service_delivery() {  # $1=节点 [$2=mode] [$3=host] [$4=user]
     fi
 }
 
+
+# ---- 分享服务管理菜单 (陈平 2027-01-01 实测: 找不到分享服务入口) ----
+# 服务端菜单 12 / 多节点管理 14 同入口。复用 share CLI (src/share_client.py)
+# 与导出完成页同一交付实现; 选节点/选链接一律列表编号, 不手打名字/token。
+share_cli_run() {  # $@=share 子命令参数 → stdout 单行 JSON; 退出码透传
+    local py; py=$(share_client_py)
+    [[ -f "$py" ]] || { print_error "分享模块 src/share_client.py 不在安装根 (更新面板后重试)" >&2; return 7; }
+    INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" HY2_ROOT="${HY2_ROOT:-}" \
+        python3 "$py" "$@" --json
+}
+
+share_menu_status() {
+    local out rc
+    out=$(share_cli_run status 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 || -z "$out" ]]; then
+        print_error "分享服务状态读不到 (share status 退出码 $rc)"
+        print_info "生成链接时会自动安装; 也可手工: bash hy2-panel-b.sh --json share ensure"
+        return 1
+    fi
+    printf '%s' "$out" | python3 -c '
+import json, sys
+d = (json.load(sys.stdin).get("data") or {})
+if d.get("installed"):
+    print("  分享服务: 已安装并运行")
+else:
+    print("  分享服务: 未安装/未运行 (选 2 生成链接时会自动安装, 不用手工装)")
+print("  本机管理地址: %s (端口 %s)" % (d.get("admin_base") or "?", d.get("port") or "?"))
+pub = d.get("public_base") or ""
+src = d.get("public_base_source") or ""
+if pub and src != "loopback":
+    print("  对外链接前缀: %s (%s)" % (pub, src))
+elif d.get("installed"):
+    print("  对外链接前缀: 未配域名, 生成时用节点对外主机+分享端口拼链接")
+if d.get("hint"):
+    print("  提示: " + str(d["hint"]))
+'
+}
+
+# 拉已有链接清单 → 全局 SHARE_MENU_TOKENS[] + 打印编号列表; 无/失败返回 1
+SHARE_MENU_TOKENS=()
+share_menu_fetch_list() {
+    SHARE_MENU_TOKENS=()
+    local out rc tokf
+    out=$(share_cli_run list 2>/dev/null); rc=$?
+    if [[ $rc -ne 0 || -z "$out" ]]; then
+        local msg
+        msg=$(printf '%s' "$out" | python3 -c 'import json,sys
+try: print(json.loads(sys.stdin.read().strip().splitlines()[-1]).get("message") or "")
+except Exception: print("")' 2>/dev/null)
+        print_warning "已有链接读不到: ${msg:-share list 退出码 $rc}"
+        print_info "分享服务可能还没装: 先选 2 生成一条链接 (会自动安装), 或看 1 状态"
+        return 1
+    fi
+    tokf=$(mktemp)
+    printf '%s' "$out" | SHARE_TOKF="$tokf" python3 -c '
+import json, os, sys, time
+d = json.load(sys.stdin)
+data = d.get("data") or {}
+shares = data.get("shares") if isinstance(data, dict) else data
+if not isinstance(shares, list):
+    shares = d.get("shares") or []
+    if isinstance(shares, dict):
+        shares = shares.get("shares") or []
+toks = []
+if not shares:
+    print("  (还没有已生成的分享链接)")
+for i, r in enumerate(shares, 1):
+    if not isinstance(r, dict):
+        continue
+    tok = str(r.get("token") or "")
+    toks.append(tok)
+    meta = r.get("meta") or {}
+    nodes = meta.get("nodes") or r.get("nodes") or []
+    fmt = meta.get("format") or r.get("format") or ""
+    exp = r.get("expires_at") or 0
+    exp_s = time.strftime("%F %T", time.localtime(exp)) if exp else "永久/未知"
+    uses = r.get("uses", r.get("used_count", r.get("use_count", "?")))
+    maxu = r.get("max_uses", "?")
+    print("  %d) 节点=%s 格式=%s 到期=%s 已拉取=%s/%s" % (
+        i, ",".join(map(str, nodes)) or "?", fmt or "?", exp_s, uses, maxu))
+    print("     %s" % (r.get("url") or ("/share/" + tok)))
+open(os.environ["SHARE_TOKF"], "w").write("\n".join(toks))
+'
+    mapfile -t SHARE_MENU_TOKENS < "$tokf"
+    rm -f "$tokf"
+    ((${#SHARE_MENU_TOKENS[@]} > 0))
+}
+
+share_menu_create() {
+    local n user="" summary atype users
+    n=$(node_pick) || return
+    summary="$(node_auth_summary "$(node_file "$n")" 2>/dev/null)"
+    atype="$(printf '%s' "$summary" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("type") or "password")
+except Exception: print("password")' 2>/dev/null)"
+    if [[ "$atype" == "userpass" ]]; then
+        users="$(printf '%s' "$summary" | python3 -c 'import json,sys
+try: print("\n".join(str(u) for u in (json.load(sys.stdin).get("users") or [])))
+except Exception: print("")' 2>/dev/null)"
+        [[ -n "$users" ]] || { print_error "该节点是多用户认证但没有用户, 先在 多节点管理→12 添加"; return; }
+        echo "该节点是多用户认证, 用哪个用户生成链接?"
+        local i=1 u
+        while IFS= read -r u; do echo "  ${i}) ${u}"; i=$((i+1)); done <<< "$users"
+        ask_choice "选择用户" $((i-1)) 1 || return
+        user=$(printf '%s\n' "$users" | sed -n "${ASK_CHOICE}p")
+    fi
+    echo "为节点 $n 生成分享服务链接 (M内核版 + HY2版, 24 小时/最多拉取 ${HY2_SHARE_MAX_USES:-5} 次)"
+    ask_export_family_host || return
+    ensure_node_dirs
+    local _force_old="${HY2_SHARE_FORCE:-}"
+    HY2_SHARE_FORCE=1
+    print_share_service_delivery "$n" fresh "$EXPORT_HOST" "$user"
+    HY2_SHARE_FORCE="$_force_old"
+}
+
+share_menu_revoke() {
+    echo "已有分享链接 (撤销后链接立刻失效, 已导入客户端的配置不受影响):"
+    share_menu_fetch_list || return
+    ask_choice "撤销第几条" "${#SHARE_MENU_TOKENS[@]}" 1 || return
+    local tok="${SHARE_MENU_TOKENS[$((ASK_CHOICE-1))]}"
+    [[ -n "$tok" ]] || { print_error "这条链接没有 token, 无法撤销"; return; }
+    ask_yn "确认撤销第 ${ASK_CHOICE} 条链接?" false || return
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消撤销"; return; }
+    local out rc
+    out=$(share_cli_run revoke --token "$tok" 2>/dev/null); rc=$?
+    if [[ $rc -eq 0 ]]; then
+        print_ok "已撤销该分享链接"
+        # 本地交付缓存里若存着这条死链接一并清掉, 查看页不再复用打印
+        local f
+        for f in "${NODES_OUT_DIR}"/*/share-service.json; do
+            [[ -f "$f" ]] && grep -qF "$tok" "$f" 2>/dev/null && rm -f "$f"
+        done
+    else
+        print_error "撤销失败 (退出码 $rc): $(printf '%s' "$out" | head -c 300)"
+    fi
+}
+
+share_menu_help() {
+    cat <<'EOF'
+  分享服务是干什么的:
+    服务端生成的节点配置, 通过一条 https/http 链接转交给客户端导入,
+    不用手工复制整段配置。链接 24 小时内有效、最多拉取 5 次 (默认),
+    含节点凭据, 别公开转发; 不用了在「4. 撤销链接」里吊销。
+
+  客户端怎么导入:
+    · M内核 (Mihomo): 用「M内核(Mihomo)客户端导入」那条链接,
+      在客户端选添加节点/订阅导入粘贴链接 (内容是 proxies 整段)。
+    · HY2 客户端: 客户端菜单选「粘贴分享服务链接导入」,
+      粘「HY2 客户端导入」那条链接。
+    · 命令行: bash hy2-panel-b.sh --json client import --url <分享链接>
+
+  说明:
+    · 没装分享服务不用手工装: 生成链接时自动安装。
+    · 已发链接内容不变: 节点改了端口/密码要重新生成, 旧的记得撤销。
+EOF
+}
+
+share_service_menu() {
+    while true; do
+        echo -e "\n  ${GREEN}分享服务管理${PLAIN} (生成链接转交客户端导入)\n  ----------------------\n  ${GREEN}1.${PLAIN} 状态 (装没装 / 地址 / 端口)\n  ${GREEN}2.${PLAIN} 生成某节点链接 (列表选节点, 没装自动安装)\n  ${GREEN}3.${PLAIN} 查看已有链接\n  ${GREEN}4.${PLAIN} 撤销链接 (列表选)\n  ${GREEN}5.${PLAIN} 说明 (客户端怎么导入)\n  ${GREEN}0.${PLAIN} 返回\n  ----------------------"
+        local sc
+        read -p "请输入选项 [0-5]: " sc || { echo "输入流已结束(EOF), 返回"; return; }
+        case "$sc" in
+            0) return ;;
+            1) share_menu_status ;;
+            2) share_menu_create ;;
+            3) echo "已有分享链接:"; share_menu_fetch_list || true ;;
+            4) share_menu_revoke ;;
+            5) share_menu_help ;;
+            *) print_error "无效的选项" ;;
+        esac
+        echo && read -p "按回车键继续..." || return
+        echo
+    done
+}
+
 # 完成即交付 (UX 原则, 见 ~/workspace/ux-lessons.md): 建完/导出完直接打印
 # 用户下一步要用的正文 (分享链接 + 客户端配置), 文件路径只作下方附注,
 # 不让用户自己 cat。菜单完成页与查看页共用; CLI 在 JSON 里带正文 (见 create)。
@@ -3145,13 +3325,21 @@ node_export_all() {
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点可导出"; return; }
     echo "导出全部 ${#NODE_NAMES[@]} 个节点 (链接 + 三类配置, 完整凭据)"
     ask_export_family_host || return
-    local n st
+    local n st okc=0 failc=0
     for n in "${NODE_NAMES[@]}"; do
         st=$(node_unit_state "$n")
         [[ "$st" != "active" ]] && print_warning "节点 $n 当前未运行, 导出的配置现在连不上"
         echo "==================== 节点 $n ===================="
-        node_export_one "$n" "$EXPORT_HOST"
+        # 单节点导出/分享交付失败只记账跳过, 不卡住其余节点 (陈平实测)
+        if node_export_one "$n" "$EXPORT_HOST"; then
+            okc=$((okc+1))
+        else
+            failc=$((failc+1))
+            print_warning "节点 $n 导出未完成, 已跳过继续下一个 (原因见上方)"
+        fi
     done
+    print_info "导出全部完成: 成功 ${okc} 个, 未完成 ${failc} 个 (共 ${#NODE_NAMES[@]} 个)"
+    (( failc == 0 ))
 }
 
 # =====================================================================
@@ -3653,7 +3841,7 @@ node_modify_menu() {
     while true; do
         local uf; uf=$(node_file "$sn")
         echo ""
-        echo "修改节点 ${sn} (监听 $(node_get "$uf" listen 2>/dev/null) / 出口 $(hy2_egress_label "$sn") / $(node_state_label "$(node_unit_state "$sn")"))"
+        echo -e "修改节点 ${sn} (监听 $(node_get "$uf" listen 2>/dev/null) / 出口 $(hy2_egress_label "$sn") / $(node_state_label "$(node_unit_state "$sn")"))"
         echo "  1. 改出口 (直连/WARP/落地)"
         echo "  2. 改高级配置 (混淆/mimic/QUIC 等, Y/N 或数字)"
         if [[ "$sn" == "default" ]]; then
@@ -4324,63 +4512,125 @@ traffic_stats_menu() {
 }
 
 node_auth_manage() {
+    # 多用户管理 (菜单): 编号选用户删、覆盖/删空先确认、口令不回显、
+    # 写入走 node_auth_user_add/remove 同一 core (备份/校验/回滚/定向编辑),
+    # 改完明确问是否立即重启 (不重启明说未生效)。EOF/0 一律取消不落盘。
     local n; n=$(node_pick) || return
     local uf; uf=$(node_file "$n")
-    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return; }
-    local atype
-    atype=$(python3 - "$uf" /tmp/.atype_out 2>/dev/null <<'PYEOF'
-import yaml, sys
-d=yaml.safe_load(open(sys.argv[1])) or {}
-t=(d.get("auth") or {}).get("type","password")
-open(sys.argv[2],"w").write(t)
-PYEOF
-)
-    atype=$(cat /tmp/.atype_out 2>/dev/null)
-    if [[ "$atype" != "userpass" ]]; then
-        print_warning "该节点 auth.type=$atype，不是 userpass 多用户。"
-        return
+    [[ -f "$uf" ]] || { print_error "节点文件不存在: $uf"; return 1; }
+    local summary atype
+    summary=$(node_auth_summary "$uf" 2>/dev/null)
+    atype=$(printf '%s' "$summary" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("type") or "password")
+except Exception: print("")' 2>/dev/null)
+    if [[ -z "$atype" ]]; then
+        print_error "读不出节点 $n 的 auth 类型 (python3 不可用?), 未做任何修改"
+        return 1
     fi
-    echo "当前用户:"
-    python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])) or {}; up=(d.get('auth') or {}).get('userpass') or {}; [print('  ',u) for u in up]" "$uf"
+    if [[ "$atype" != "userpass" ]]; then
+        print_warning "该节点 auth.type=$atype，不是 userpass 多用户，未做任何修改。"
+        print_info "单口令节点改口令: 多节点管理→7 修改→3 默认节点完整修改 (仅 default); 多用户需先把 auth 改为 userpass。"
+        return 0
+    fi
+    local -a users=()
+    mapfile -t users < <(node_auth_users "$uf" 2>/dev/null)
+    echo "节点 $n 当前用户 (${#users[@]} 个):"
+    if ((${#users[@]} == 0)); then
+        echo "  (无用户)"
+    else
+        local i
+        for i in "${!users[@]}"; do echo "  $((i + 1))) ${users[$i]}"; done
+    fi
     echo "1) 添加用户  2) 删除用户  0) 返回"
-    read -p "选择: " op || return
-    case "$op" in
-        1)
-            printf "用户名: "; read -r u
-            printf "口令: "; read -r pw
-            [[ -z "$u" || -z "$pw" ]] && { print_error "用户名/口令不能为空"; return; }
-            python3 - "$uf" "$u" "$pw" <<'PYEOF'
-import sys, yaml
-f,u,pw=sys.argv[1:]
-d=yaml.safe_load(open(f)) or {}
-auth=d.setdefault("auth",{})
-auth["type"]="userpass"
-up=auth.setdefault("userpass",{})
-up[u]=pw
-yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
-print("OK")
-PYEOF
-            validate_node_cfg "$uf" && print_ok "已添加用户 $u" ;;
-        2)
-            printf "要删除的用户名: "; read -r u
-            python3 - "$uf" "$u" <<'PYEOF'
-import sys, yaml
-f,u=sys.argv[1:]
-d=yaml.safe_load(open(f)) or {}
-auth=d.get("auth",{})
-up=auth.get("userpass",{})
-if u in up:
-    del up[u]
-    yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
-    print("OK")
-else:
-    print("NOTFOUND")
-PYEOF
-            validate_node_cfg "$uf" && print_ok "已删除用户 $u" ;;
-        0) return ;;
-        *) print_error "无效选项" ;;
-    esac
+    ask_choice "选择" 2 0; local _arc=$?
+    if (( _arc != 0 )); then
+        (( _arc == 1 )) && print_info "已取消，未做任何修改"
+        return $_arc
+    fi
+    [[ "$ASK_CHOICE" == "0" ]] && { print_info "已取消，未做任何修改"; return 0; }
+
+    # 改完重启确认 (两分支共用): 重启失败明说已写入未生效, 不假成功
+    _auth_restart_prompt() {
+        if ask_yn "立即重启节点 $n 使改动生效?" true && [[ "$ASK_YN" == "true" ]]; then
+            node_ctl_core restart "$n"
+            if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
+                print_ok "已重启 $n 并确认 active，改动已生效"
+            else
+                print_error "✗ 改动已写入配置，但重启失败、尚未生效: ${NODE_CTL_ERR:-未知}; 修好后去 多节点管理→3 重启"
+                return 1
+            fi
+        else
+            print_warning "未重启: 改动已写入配置但尚未生效，重启节点 (多节点管理→3) 后才生效"
+        fi
+    }
+
+    if [[ "$ASK_CHOICE" == "1" ]]; then
+        local u="" pw="" pw2="" existed=false x
+        while true; do
+            printf "用户名 (0=返回): "
+            if ! read -r u; then print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2; fi
+            u=$(clean_input2 "$u" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            [[ "$u" == "0" || "$u" == "q" || "$u" == "Q" ]] && { print_info "已取消，未做任何修改"; return 0; }
+            [[ "$u" =~ ^[^[:space:]:]+$ ]] && break
+            print_error "用户名不能为空且不能含空格/冒号，重新输入 (0=返回)"
+        done
+        for x in "${users[@]+${users[@]}}"; do [[ "$x" == "$u" ]] && existed=true; done
+        if [[ "$existed" == "true" ]]; then
+            ask_yn "用户 $u 已存在，覆盖其口令?" false || { print_info "已取消，未做任何修改"; return 0; }
+            [[ "$ASK_YN" == "true" ]] || { print_info "已取消覆盖，未做任何修改"; return 0; }
+        fi
+        printf "口令 (输入不回显, 0=返回): "
+        if ! IFS= read -r -s pw; then echo; print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2; fi
+        echo
+        [[ -z "$pw" || "$pw" == "0" ]] && { print_info "已取消，未做任何修改"; return 0; }
+        printf "再输一次口令确认 (不回显): "
+        if ! IFS= read -r -s pw2; then echo; print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2; fi
+        echo
+        [[ "$pw" == "$pw2" ]] || { print_error "两次口令不一致，已取消，未做任何修改"; return 1; }
+        if ! node_auth_user_add "$n" "$u" "$pw"; then
+            print_error "✗ 添加用户 $u 失败: ${AUTH_ERR:-未知错误} (未假装成功)"
+            return 1
+        fi
+        if [[ "$existed" == "true" ]]; then
+            print_ok "已覆盖用户 $u 的口令 (写前备份: ${AUTH_BAK_FILE:-无})"
+        else
+            print_ok "已添加用户 $u (写前备份: ${AUTH_BAK_FILE:-无})"
+        fi
+        _auth_restart_prompt
+        return $?
+    fi
+
+    # 删除: 编号选, 不手打名字 (删不存在从入口上杜绝, core 仍兜底报错)
+    if ((${#users[@]} == 0)); then
+        print_warning "节点 $n 没有用户可删，未做任何修改"
+        return 0
+    fi
+    local i
+    for i in "${!users[@]}"; do echo "  $((i + 1))) ${users[$i]}"; done
+    ask_choice "选择要删除的用户" "${#users[@]}" 0; local _arc=$?
+    if (( _arc != 0 )); then
+        (( _arc == 1 )) && print_info "已取消，未做任何修改"
+        return $_arc
+    fi
+    [[ "$ASK_CHOICE" == "0" ]] && { print_info "已取消，未做任何修改"; return 0; }
+    local u="${users[$((ASK_CHOICE - 1))]}"
+    if ((${#users[@]} == 1)); then
+        ask_yn "用户 $u 是最后一个用户，删除后该节点将无用户可登录。确认删除?" false \
+            || { print_info "已取消，未做任何修改"; return 0; }
+    else
+        ask_yn "确认删除用户 $u?" false || { print_info "已取消，未做任何修改"; return 0; }
+    fi
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消，未做任何修改"; return 0; }
+    if ! node_auth_user_remove "$n" "$u"; then
+        print_error "✗ 删除用户 $u 失败: ${AUTH_ERR:-未知错误} (未假装成功)"
+        return 1
+    fi
+    print_ok "已删除用户 $u (写前备份: ${AUTH_BAK_FILE:-无})"
+    ((${#users[@]} == 1)) && print_warning "该节点现在无用户可登录 (userpass 为空)"
+    _auth_restart_prompt
+    return $?
 }
+
 
 
 # 节点日志 (唯一实现: 多节点管理 13 与服务端菜单 2 共用, 列表选节点 0 返回)
@@ -4411,8 +4661,8 @@ node_menu() {
   2. 新增节点
   3. 节点 启动/停止/重启/状态
   4. 删除节点
-  5. 导出全部客户端配置 (只问 IPv4/IPv6)
-  6. 导出某节点配置 + 分享链接 (只问 IPv4/IPv6, 其余默认全给)
+  5. 导出全部客户端配置 (选 IPv4/IPv6/手动地址)
+  6. 导出某节点配置 + 分享链接 (选 IPv4/IPv6/手动地址, 其余默认全给)
   7. 修改节点配置 (改出口 / 改高级配置)
   8. 证书清单 (只读: 每个证书/私钥的 copy|link、源路径、副本是否落后、被哪个节点用)
   9. 单节点导出 (已合并到 6)
@@ -4420,9 +4670,10 @@ node_menu() {
   11. 高级设置默认值 (只影响新建节点; 改某节点去 7)
   12. 多用户管理 (auth.userpass)
   13. 节点日志 (选节点看最近 40 行)
+  14. 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-13]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-14]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -4490,6 +4741,7 @@ node_menu() {
             11) adv_defaults_menu ;;
             12) node_auth_manage ;;
             13) node_logs_menu ;;
+            14) share_service_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -6473,9 +6725,9 @@ update_hysteria() {
 }
 
 # 从服务端配置解析当前值 (供客户端管理/修改配置使用)
-server_port()    { grep -oP '(?<=listen: ":)[0-9]+' /etc/hysteria/config.yaml; }
-server_password(){ grep -oP '(?<=^  password: ).*' /etc/hysteria/config.yaml; }
-server_domain()  { grep -oP '(?<=url: https://)[^/]+' /etc/hysteria/config.yaml; }
+server_port()    { grep -oP '(?<=listen: ":)[0-9]+' "${HY2_ETC:-/etc/hysteria}/config.yaml"; }
+server_password(){ grep -oP '(?<=^  password: ).*' "${HY2_ETC:-/etc/hysteria}/config.yaml"; }
+server_domain()  { grep -oP '(?<=url: https://)[^/]+' "${HY2_ETC:-/etc/hysteria}/config.yaml"; }
 client_server()  { grep -oP '(?<=server: ).*' "$INSTALL_DIR/config.yaml" | head -1; }
 
 # 查看客户端配置
@@ -6519,23 +6771,49 @@ relay_list() {
 relay_add() {
     # 菜单入口只做 read 输入 + 打印; 校验/备份/写入全部走 relay_mapping_add_core
     # （与 原生CLI `server relay mapping add` 同一实现, 不存在第二份写 relay.conf 的代码）
+    # 每步 EOF/0 一律取消返回 (旧版端口步 read 不查返回值, EOF 空转死循环刷屏);
+    # 协议非法重问, 不再静默当 TCP。
     print_info "添加中继映射 (客户端机器上: 监听本地端口 -> 转发到服务器网络上的地址)"
-    echo "协议: 1) TCP  2) UDP"
-    read -p "请选择协议 [1-2]: " proto
-    case "$proto" in
-        2) proto="udp" ;;
-        *) proto="tcp" ;;
-    esac
+    echo "协议: 1) TCP  2) UDP  0) 返回"
+    ask_choice "请选择协议" 2 0; local _arc=$?
+    if (( _arc != 0 )); then
+        (( _arc == 1 )) && print_info "已取消添加映射，未做任何修改"
+        return $_arc
+    fi
+    [[ "$ASK_CHOICE" == "0" ]] && { print_info "已取消添加映射，未做任何修改"; return 0; }
+    local proto="tcp"; [[ "$ASK_CHOICE" == "2" ]] && proto="udp"
 
-    read -p "客户端本地监听地址 (默认 127.0.0.1): " listen_addr
+    local listen_addr listen_port remote
+    printf "客户端本地监听地址 (回车=127.0.0.1, 0=返回): "
+    if ! read -r listen_addr; then
+        print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+    fi
+    listen_addr=$(clean_input2 "$listen_addr" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [[ "$listen_addr" == "0" || "$listen_addr" == "q" || "$listen_addr" == "Q" ]] \
+        && { print_info "已取消添加映射，未做任何修改"; return; }
     listen_addr=${listen_addr:-127.0.0.1}
-    read -p "客户端本地监听端口: " listen_port
-    while [[ ! "$listen_port" =~ ^[0-9]+$ ]] || [ -z "$listen_port" ]; do
-        read -p "端口必须是数字, 重新输入: " listen_port
+
+    while true; do
+        printf "客户端本地监听端口 (1-65535, 0=返回): "
+        if ! read -r listen_port; then
+            print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+        fi
+        listen_port=$(clean_input2 "$listen_port" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        [[ "$listen_port" == "0" || "$listen_port" == "q" || "$listen_port" == "Q" ]] \
+            && { print_info "已取消添加映射，未做任何修改"; return; }
+        if [[ "$listen_port" =~ ^[0-9]+$ ]] && (( 10#$listen_port >= 1 && 10#$listen_port <= 65535 )); then
+            listen_port=$((10#$listen_port)); break
+        fi
+        print_error "端口必须是 1-65535 的数字, 重新输入 (0=返回)"
     done
 
-    read -p "远端地址 (服务器网络上的目标, 如 127.0.0.1:80 或 10.0.0.6:6600): " remote
-    [[ -z "$remote" ]] && { print_error "远端地址不能为空"; return; }
+    printf "远端地址 (服务器网络上的目标, 如 127.0.0.1:80 或 10.0.0.6:6600, 0=返回): "
+    if ! read -r remote; then
+        print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+    fi
+    remote=$(clean_input2 "$remote" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [[ -z "$remote" || "$remote" == "0" || "$remote" == "q" || "$remote" == "Q" ]] \
+        && { print_info "已取消添加映射，未做任何修改"; return; }
 
     local rc=0
     relay_mapping_add_core "${listen_addr}:${listen_port}" "$remote" "$proto" || rc=$?
@@ -6552,6 +6830,7 @@ relay_add() {
     esac
     print_warning "中继是客户端功能, 请在客户端机器使用生成的原生客户端配置 (不是 Clash 格式)"
 }
+
 
 relay_del() {
     relay_list
@@ -6807,7 +7086,7 @@ relay_gen_config() {
 relay_server_set() {
     relay_server_info
     echo "==================== 中继服务端配置 ===================="
-    echo "当前: 地址=${RS_ADDR:-未设置}  认证=${RS_AUTH:-未设置}  SNI=${RS_SNI:-未设置}  节点=${RS_NODE:-未记录}"
+    echo "当前: 地址=${RS_ADDR:-未设置}  认证=$([[ -n "${RS_AUTH:-}" ]] && echo 已设置 || echo 未设置)  SNI=${RS_SNI:-未设置}  节点=${RS_NODE:-未记录}"
     echo ""
     echo "  1) 从本机服务端节点导入 (自动填 地址+认证+SNI, 并记下节点名好抄 obfs/ECH/跳跃)"
     echo "  2) 手动输入"
@@ -6815,13 +7094,12 @@ relay_server_set() {
     local new_node="${RS_NODE:-}"
     if [[ "${rs_mode:-1}" == "1" ]]; then
         local rn; rn=$(node_pick) || return
-        local rnf="/etc/hysteria/${rn}.yaml"
-        [[ "$rn" == "default" ]] && rnf="/etc/hysteria/config.yaml"
+        local rnf; rnf=$(node_file "$rn")
         new_addr="127.0.0.1:$(listen_portspec "$(node_get "$rnf" listen 2>/dev/null)" | sed 's/-.*$//')"
         new_auth=$(node_get "$rnf" auth 2>/dev/null | head -n1 | tr -d '\"')
         new_sni=$(node_get "$rnf" masq 2>/dev/null | head -n1 | tr -d '\"')
         new_node="$rn"
-        printf "已就绪: 地址=%s 认证=%s SNI=%s (回车往下)\n" "$new_addr" "$new_auth" "$new_sni"
+        printf "已就绪: 地址=%s 认证=%s SNI=%s\n" "$new_addr" "$([[ -n "$new_auth" ]] && echo 已设置 || echo 未设置)" "$new_sni"
     else
     echo "(直接回车保持不变)"
     read -p "服务端地址 (IP:端口, 如 1.2.3.4:16680): " new_addr
@@ -7762,7 +8040,8 @@ if isinstance(data, dict):
     # server relay server show|set: 只打摘要; auth 只报"是否已设置"，绝不回显口令
     line("服务端地址", data.get("addr"))
     line("SNI", data.get("sni"))
-    line("认证口令", "已设置" if data.get("auth_set") else "未设置")
+    if "auth_set" in data:
+        line("认证口令", "已设置" if data.get("auth_set") else "未设置")
     line("关联节点", data.get("node"))
     line("配置文件", data.get("conf_file"))
     line("备份", data.get("backup"))
@@ -7796,7 +8075,7 @@ if isinstance(data, dict):
     for n in (data.get("notes") or [])[:6]:
         print("    · %s" % n)
     for n in (data.get("nodes") if isinstance(data.get("nodes"), list) else [])[:8]:
-        if isinstance(n, dict) and n.get("name"):
+        if isinstance(n, dict) and n.get("name") and "first_port_open" in n:
             print("    · 节点 %s: listen=%s 首端口放行=%s 区间全放行=%s"
                   % (n.get("name"), n.get("listen"), n.get("first_port_open"), n.get("hop_range_open")))
     errs = d.get("errors")
@@ -7890,24 +8169,94 @@ cert_list_menu() {
 # 内部临时调用现有导出实现, 人类文案不暴露内部实现名; 不往旧接口加新功能,
 # 地址族由面板探测出具体地址后传入 (v6 方括号由导出实现负责)。
 detect_export_host() {  # $1=4|6 → 输出公网地址; 探测不到/非公网返回 1
-    local fam="$1" h="" cand
+    # 多源探测 (陈平生产机实测: 单源 ipify 不通 + hostname 只有私网时旧版
+    # 无限重问): 环境注入 → 多个公网回显服务 → 网卡全局地址。每源短超时,
+    # 全失败明确返回 1 交给上层给手动输入/返回, 绝不在这里循环。
+    # HY2_EXPORT_NO_PROBE=1 跳过联网回显 (离线/测试); HY2_EXPORT_PROBE_URLS
+    # 可覆盖回显服务清单 (空格分隔, 测试注入)。
+    local fam="$1" cand url
+    local -a cands=()
     if [[ "$fam" == "6" ]]; then
-        for cand in "${HY2_EXPORT_IPV6:-}" \
-                    "$(curl -6 -s --max-time 5 https://api6.ipify.org 2>/dev/null)" \
-                    $(hostname -I 2>/dev/null | tr ' ' '\n' | grep ':'); do
-            cand="${cand#[}"; cand="${cand%]}"
-            if [[ -n "$cand" ]] && hy2_is_public_ip "$cand" 6; then h="$cand"; break; fi
-        done
-        [[ -n "$h" ]] || return 1
+        cands+=("${HY2_EXPORT_IPV6:-}" "${HY2_EXPORT_HOST:-}")
     else
-        for cand in "${HY2_EXPORT_IPV4:-}" \
-                    "$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null)" \
-                    $(hostname -I 2>/dev/null); do
-            if [[ -n "$cand" ]] && hy2_is_public_ip "$cand" 4; then h="$cand"; break; fi
-        done
-        [[ -n "$h" ]] || return 1
+        cands+=("${HY2_EXPORT_IPV4:-}" "${HY2_EXPORT_HOST:-}" "${NODE_PUBLIC_IP:-}")
     fi
-    printf '%s' "$h"
+    if [[ "${HY2_EXPORT_NO_PROBE:-}" != "1" ]] && command -v curl >/dev/null 2>&1; then
+        local -a urls=()
+        if [[ -n "${HY2_EXPORT_PROBE_URLS:-}" ]]; then
+            # shellcheck disable=SC2206
+            urls=(${HY2_EXPORT_PROBE_URLS})
+        elif [[ "$fam" == "6" ]]; then
+            urls=("https://api6.ipify.org" "https://ifconfig.co/ip" "https://icanhazip.com")
+        else
+            urls=("https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com")
+        fi
+        for url in "${urls[@]}"; do
+            cand=$(curl -"$fam" -fsS --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]')
+            [[ -n "$cand" ]] && cands+=("$cand")
+            if [[ -n "$cand" ]] && hy2_is_public_ip "${cand#[}" "$fam" 2>/dev/null; then break; fi
+        done
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        while IFS= read -r cand; do [[ -n "$cand" ]] && cands+=("$cand"); done \
+            < <(ip -"$fam" -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+    fi
+    for cand in $(hostname -I 2>/dev/null); do cands+=("$cand"); done
+    for cand in "${cands[@]}"; do
+        cand="${cand#[}"; cand="${cand%]}"; cand="${cand//[[:space:]]/}"
+        [[ -n "$cand" ]] || continue
+        if hy2_is_public_ip "$cand" "$fam"; then printf '%s' "$cand"; return 0; fi
+    done
+    return 1
+}
+
+# 手动输入的对外地址校验: 公网 IP (v4/v6, v6 可带 []) 或域名。
+# 私网/回环/链路本地明确拒绝 (产物地址只能公网 IP 或设计域名);
+# 输出归一化地址 (v6 去 []), 非法返回 1 并把原因写 stderr。
+validate_export_host_manual() {  # $1=输入
+    python3 - "$1" <<'PYEOF2'
+import ipaddress, re, sys
+v = sys.argv[1].strip().strip("[]")
+doc = [ipaddress.ip_network(n) for n in
+       ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
+try:
+    ip = ipaddress.ip_address(v)
+except Exception:
+    ip = None
+if ip is not None:
+    if ip.is_global or any(ip in n for n in doc):
+        print(v); raise SystemExit(0)
+    print("这是私网/回环/保留地址, 客户端在外网连不上; 请填公网 IP 或域名", file=sys.stderr)
+    raise SystemExit(1)
+if v.lower() in ("localhost",) or v.endswith(".local") or v.endswith(".lan"):
+    print("这是内网名字, 外网客户端解析不到; 请填公网域名或公网 IP", file=sys.stderr)
+    raise SystemExit(1)
+if re.fullmatch(r"(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", v):
+    print(v); raise SystemExit(0)
+print("格式不对: 填公网 IPv4 / IPv6 / 域名 (如 198.51.100.10 / 2001:db8::1 / example.com)", file=sys.stderr)
+raise SystemExit(1)
+PYEOF2
+}
+
+ask_export_manual_host() {  # → EXPORT_HOST; 0/EOF 返回 1; 最多试 3 次不无限循环
+    local ans norm tries=0
+    echo "手动输入对外地址 (这台机器的公网 IP, 或解析到它的域名):"
+    while (( tries < 3 )); do
+        printf "公网 IP / 域名 (0=返回): "
+        if ! read -r ans; then print_error "输入流已结束 (EOF), 已取消导出"; return 1; fi
+        ans=$(clean_input2 "$ans" | tr -d '[:space:]')
+        [[ "$ans" == "0" || "$ans" == "q" || "$ans" == "Q" ]] && { print_info "已取消, 返回上一层"; return 1; }
+        [[ -n "$ans" ]] || { print_error "不能为空 (填公网 IP/域名, 或 0 返回)"; tries=$((tries+1)); continue; }
+        if norm=$(validate_export_host_manual "$ans"); then
+            EXPORT_HOST="$norm"
+            print_info "对外地址: ${EXPORT_HOST} (手动输入)"
+            return 0
+        fi
+        tries=$((tries+1))
+        (( tries < 3 )) && print_error "再试一次 (还剩 $((3-tries)) 次, 0=返回)"
+    done
+    print_error "手动输入 3 次都不合格, 已取消导出 (回菜单重选即可)"
+    return 1
 }
 
 node_export_one() {  # $1=节点 $2=对外地址 (已定族)
@@ -7939,23 +8288,53 @@ except Exception:
     fi
     local -a _a=(server node export --name "$n" --format all --host "$host" --reveal)
     [[ -n "$user" ]] && _a+=(--user "$user")
-    panel_cli_run "${_a[@]}"
-    print_share_service_delivery "$n" fresh "$host" "$user"
+    if ! panel_cli_run "${_a[@]}"; then
+        print_error "节点 $n 导出失败 (原因见上方), 未生成分享链接"
+        return 1
+    fi
+    # 分享交付失败只警告 (print 内已说明+给重试命令), 不把已成功的导出判失败,
+    # 导出全部时也不会卡住后面节点。
+    print_share_service_delivery "$n" fresh "$host" "$user" || true
+    return 0
 }
 
-ask_export_family_host() {  # → EXPORT_HOST; 0 返回 1; 探测不到明说并重问
+ask_export_family_host() {  # → EXPORT_HOST; 0/EOF 返回 1; 探测失败给手动/换族/返回, 不无限循环
+    local tried4=0 tried6=0 fam other preset=""
     while true; do
+      if [[ -n "$preset" ]]; then fam="$preset"; preset=""
+      else
         echo "用哪个地址连?"
-        echo "  1) IPv4 (默认)"
-        echo "  2) IPv6"
+        echo "  1) IPv4 (自动探测公网地址, 默认)"
+        echo "  2) IPv6 (自动探测公网地址)"
+        echo "  3) 手动输入公网 IP / 域名"
         echo "  0) 返回"
-        ask_choice "选择" 2 1 || return 1
-        local fam=4; [[ "$ASK_CHOICE" == "2" ]] && fam=6
+        ask_choice "选择" 3 1 || return 1
+        case "$ASK_CHOICE" in
+            3) ask_export_manual_host && return 0; return 1 ;;
+            2) fam=6 ;;
+            *) fam=4 ;;
+        esac
+      fi
         if EXPORT_HOST=$(detect_export_host "$fam"); then
             print_info "对外地址: ${EXPORT_HOST} (IPv${fam})"
             return 0
         fi
-        print_error "这台机器探测不到公网 IPv${fam} 地址, 换一个地址族或先检查网络"
+        [[ "$fam" == "4" ]] && tried4=1 || tried6=1
+        other=6; [[ "$fam" == "6" ]] && other=4
+        print_error "这台机器探测不到公网 IPv${fam} 地址 (回显服务不通/网卡只有私网地址)"
+        echo "怎么办?"
+        echo "  1) 手动输入公网 IP / 域名 (推荐: 填云控制台看到的公网 IP, 或解析到本机的域名)"
+        if { [[ "$other" == "4" && $tried4 -eq 0 ]] || [[ "$other" == "6" && $tried6 -eq 0 ]]; }; then
+            echo "  2) 改试 IPv${other} 自动探测"
+            echo "  0) 返回 (取消导出)"
+            ask_choice "选择" 2 1 || return 1
+            [[ "$ASK_CHOICE" == "2" ]] && { preset="$other"; continue; }
+        else
+            echo "  0) 返回 (取消导出)"
+            ask_choice "选择" 1 1 || return 1
+        fi
+        ask_export_manual_host && return 0
+        return 1
     done
 }
 
@@ -8006,8 +8385,13 @@ relay_probe_menu() {
 #   ● "从本机节点导入" 走 原生CLI `--from-node N`（自动抄 127.0.0.1:首端口 / auth.password / 证书 SAN）；
 #   ● 保存后 relay-server.conf 不会自动生效：要 apply（菜单 6 / 原生CLI server relay apply）。
 #   ● userpass 多用户节点：中继服务端导入只认单口令 auth.password，这里明确提示改用手动填写。
-one_click_deploy() {
+one_click_deploy() {  # [$1=--confirm 菜单入口先确认, 误点可取消; deploy 直达不问]
     print_title "一键部署 Hysteria2"
+    if [[ "${1:-}" == "--confirm" ]]; then
+        print_info "将: 没装内核就安装内核 → 没默认节点就创建 (自签证书) → 启动并导出交付"
+        ask_yn "继续一键部署?" false || return 1
+        [[ "$ASK_YN" == "true" ]] || { print_info "已取消一键部署, 未做任何修改"; return 1; }
+    fi
     # 1) 内核
     if [[ ! -x /usr/local/bin/hysteria ]]; then
         print_info "未检测到 hysteria 内核, 开始安装..."
@@ -8169,7 +8553,7 @@ realms_create_node() {
     rv_token=$(echo "$rv_link" | sed -E 's#realm(\+http)?://([^@]+)@.*##')
     rv_host=$(echo "$rv_link" | sed -E 's#realm(\+http)?://[^@]+@([^/]+)/?##')
     print_info "Rendezvous 主机: $rv_host"
-    print_info "Rendezvous token: $rv_token"
+    print_info "Rendezvous token: 已读取 (不回显)"
 
     # 2. Realm 名称
     rv_name=$(safe_read "Realm 名称 (6-64 字符, 字母/数字/-/_)" "")
@@ -8216,53 +8600,11 @@ realms_create_node() {
     print_info "Realm URI: $realm_uri"
     mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
     echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt"
-    echo "$AUTH_PASSWORD" > "${NODES_OUT_DIR}/${name}/auth.txt"
+    ( umask 077; echo "$AUTH_PASSWORD" > "${NODES_OUT_DIR}/${name}/auth.txt" )
     echo "$CERT_PATH" > "${NODES_OUT_DIR}/${name}/cert.txt"
     echo "$KEY_PATH" > "${NODES_OUT_DIR}/${name}/key.txt"
     print_info "运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取客户端配置"
-
-    # STUN
-    local stun; stun=$(safe_read "STUN 服务器 (逗号分隔, 留空用默认)" "")
-    # 节点名称
-    printf "节点名称 (默认 realm-node): "; read -r name
-    name=$(sanitize_node_name "${name:-realm-node}")
-    local sf; sf=$(node_file "$name")
-    [[ -f "$sf" ]] && { print_error "节点 $name 已存在"; return; }
-
-    # 证书 (自签推荐)
-    MASQ_DOMAIN="bing.com"
-    select_masq_domain || return
-    ask_cert "$MASQ_DOMAIN" || { print_info "已取消新增节点 (未落盘)"; return; }
-    local ncert="$CERT_PATH" nkey="$KEY_PATH"
-    if [[ "$CERT_TRUSTED" != "true" ]]; then
-        ncert="${HY2_ETC}/server-${name}.crt"
-        nkey="${HY2_ETC}/server-${name}.key"
-        gen_node_selfsigned_cert "$name" "$CERT_DOMAIN" || { print_error "自签证书生成失败"; return; }
-        CERT_PATH="$ncert"; KEY_PATH="$nkey"; CERT_TRUSTED=false
-    fi
-    local nauth nport
-    nauth=$(openssl rand -base64 16)
-    nport=""  # Realms 不需要端口
-
-    # 全局设置
-    REALM_URI="$realm_uri"
-    REALM_STUN="$stun"
-    MASQ_TYPE="proxy"
-    OBFS_PASSWORD=""
-    OBFS_TYPE="salamander"
-    ECH_ENABLED=false; ECH_PEM=""
-    AUTH_PASSWORD="$nauth"
-    PORT="443"
-    create_server_config "$sf" || { print_error "配置写入失败"; return; }
-    print_ok "节点 $name 已创建 (Realms 模式)"
-    print_info "Realm URI: $realm_uri"
-    print_info "请运行 hysteria cert 查看 pinSHA256, 然后在 导出客户端 中获取客户端配置"
-    # 保存 realm info for export
-    echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt" 2>/dev/null
-    mkdir -p "${NODES_OUT_DIR}/${name}" 2>/dev/null
-    echo "$realm_uri" > "${NODES_OUT_DIR}/${name}/realm_uri.txt"
 }
-
 realms_export_client() {
     print_title "导出客户端配置 (Realms)"
     local n; n=$(node_pick) || return
@@ -8345,7 +8687,7 @@ realms_help() {
     echo "=== 如果 Realms 不可用 (对称 NAT) ==="
     echo "  使用传统中转: 介绍服务器运行 HY2 服务端, 服务端作为客户端连接并开启 relay"
 }
-server_menu() {
+relay_server_menu() {
     local mode node addr auth sni atype
     echo "  == 当前中继服务端配置 =="
     panel_cli_run server relay server show
@@ -8432,10 +8774,11 @@ server_menu() {
   ${GREEN}9.${PLAIN} 一键部署 (安装内核 + 默认节点 + 启动)
   ${GREEN}10.${PLAIN} Realms P2P 中转 (无公网 IP 场景)
   ${GREEN}11.${PLAIN} WARP 管理 (warp-core 可选增强: 标记/域名/落地出口)
+  ${GREEN}12.${PLAIN} 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-11]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-12]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -8446,9 +8789,10 @@ server_menu() {
             6) firewall_menu ;;
             7) preset_install_menu ;;
             8) traffic_stats_menu ;;
-            9) one_click_deploy ;;
+            9) one_click_deploy --confirm ;;
             10) realms_menu ;;
             11) warp_menu ;;
+            12) share_service_menu ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键继续..." && echo
@@ -8548,7 +8892,8 @@ warp_menu() {
         print_warning "WARP 接入模块 src/warp.py 不在安装根 (更新面板后重试); 建节点不受影响走原出口"
         return 1
     fi
-    INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" python3 "$py" menu
+    # -u: 不缓冲 stdin, 管道喂输入时不吞掉返回上级菜单的后续行
+    INSTALL_DIR="$INSTALL_DIR" HY2_ETC="$HY2_ETC" python3 -u "$py" menu
 }
 
 # 删节点后摘 WARP 标记/落地引用并同步拥有段; 失败只警告不挡删除 (status 会报 stale)
@@ -10592,9 +10937,10 @@ shunt_add_outbound() {
     if [[ "$typ" == "socks5" ]]; then
         print_info "预设 socks01: 127.0.0.1:33934 用户 DfD42wmG (直接回车即用此预设)"
     fi
-    printf "出口名称: "
+    printf "出口名称 (0=返回): "
     read -r name || return 130
     name=$(echo "$name" | xargs)
+    [[ -z "$name" || "$name" == "0" ]] && { print_info "已取消添加出站, 未写入"; return; }
     if [[ "$typ" == "socks5" ]]; then
         printf "SOCKS 服务地址 (回车=默认 127.0.0.1:33934): "
         read -r addr || return 130
@@ -10631,7 +10977,9 @@ shunt_add_rule() {
     echo "  1) reject(geoip:cn)        拒绝中国 IP"
     echo "  2) direct(geoip:cn)        中国 IP 直连"
     echo "  3) 自由填写 (匹配类型 + 表达式 + 出口)"
+    echo "  0) 返回"
     read -p "选择: " sr1 || return 130
+    [[ "$sr1" == "0" ]] && { print_info "已取消添加规则, 未写入"; return; }
     case "$sr1" in
         1) match="geoip"; value="cn"; tag="reject" ;;
         2) match="geoip"; value="cn"; tag="direct" ;;
@@ -10673,7 +11021,8 @@ shunt_add_rule() {
 
 shunt_del_rule() {
     local nf="$1" dn
-    read -p "要删除的规则编号: " dn || return 130
+    read -p "要删除的规则编号 (0/回车=返回): " dn || return 130
+    [[ -z "$dn" || "$dn" == "0" ]] && { print_info "已取消删除规则"; return; }
     [[ "$dn" =~ ^[0-9]+$ ]] || { print_error "编号必须是数字"; return; }
     if ! shunt_rule_del_core "$nf" "$dn" ""; then
         print_error "✗ 删除失败: ${SHUNT_ERR:-未知错误}"
@@ -10766,6 +11115,8 @@ shunt_apply() {
 
 shunt_clear() {
     local nf="$1" sn="$2"
+    ask_yn "确认清空节点 $sn 全部分流回到 direct 直连? (有备份可恢复)" false || return
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消清空分流, 未做任何修改"; return; }
     if ! shunt_clear_core "$nf"; then
         print_error "✗ 清空失败: ${SHUNT_ERR:-未知错误}"
         return 1
@@ -11042,101 +11393,319 @@ client_menu() {
     done
 }
 
-# 修改配置
-modify_config() {
-    # 获取当前的端口和密码
-    current_port=$(server_port)
-    current_password=$(server_password)
-    current_domain=$(server_domain)
+# 修改默认节点配置 (多节点→7→3): 明确编号选项 + 0 返回, EOF/乱输绝不落入
+# 改端口密码分支; 口令不回显、不 cat 整份配置; 写前备份 (服务端/客户端/
+# 证书/私钥) → 定向文本编辑 (sed 无匹配不再假成功) → validate_node_cfg →
+# 原在运行才重启并确认 active; 任一步失败恢复备份 (重启失败恢复后按原
+# 配置再拉起)。路径走 HY2_ETC, 不硬编码 /etc/hysteria。
+_modify_backup() {  # $1=cfg $2=client_cfg $3=cert $4=key
+    MODIFY_BAK_DIR=""; MODIFY_BAK_HAD_CLIENT=0; MODIFY_BAK_HAD_CERT=0; MODIFY_BAK_HAD_KEY=0
+    MODIFY_BAK_DIR=$(mktemp -d "$(dirname "$1")/.hy2-modify-bak.XXXXXX") || return 1
+    chmod 700 "$MODIFY_BAK_DIR" || { rm -rf "$MODIFY_BAK_DIR"; return 1; }
+    cp -p "$1" "$MODIFY_BAK_DIR/server.yaml" || { rm -rf "$MODIFY_BAK_DIR"; return 1; }
+    if [[ -f "$2" ]]; then
+        cp -p "$2" "$MODIFY_BAK_DIR/client.yaml" || { rm -rf "$MODIFY_BAK_DIR"; return 1; }
+        MODIFY_BAK_HAD_CLIENT=1
+    fi
+    if [[ -f "$3" ]]; then
+        cp -p "$3" "$MODIFY_BAK_DIR/server.crt" || { rm -rf "$MODIFY_BAK_DIR"; return 1; }
+        MODIFY_BAK_HAD_CERT=1
+    fi
+    if [[ -f "$4" ]]; then
+        cp -p "$4" "$MODIFY_BAK_DIR/server.key" || { rm -rf "$MODIFY_BAK_DIR"; return 1; }
+        MODIFY_BAK_HAD_KEY=1
+    fi
+    chmod 600 "$MODIFY_BAK_DIR"/* 2>/dev/null
+    return 0
+}
+_modify_restore() {  # $1=cfg $2=client_cfg $3=cert $4=key; 恢复后删备份目录
+    [[ -n "${MODIFY_BAK_DIR:-}" && -d "$MODIFY_BAK_DIR" ]] || return 1
+    cp -p "$MODIFY_BAK_DIR/server.yaml" "$1" || return 1
+    if (( MODIFY_BAK_HAD_CLIENT )); then cp -p "$MODIFY_BAK_DIR/client.yaml" "$2" || return 1
+    else rm -f "$2"; fi
+    if (( MODIFY_BAK_HAD_CERT )); then cp -p "$MODIFY_BAK_DIR/server.crt" "$3" || return 1
+    else rm -f "$3"; fi
+    if (( MODIFY_BAK_HAD_KEY )); then cp -p "$MODIFY_BAK_DIR/server.key" "$4" || return 1
+    else rm -f "$4"; fi
+    rm -rf "$MODIFY_BAK_DIR"; MODIFY_BAK_DIR=""
+    return 0
+}
+# 定向编辑服务端 (+客户端同步): $1=cfg $2=client_cfg $3=mode(port|domain)
+# $4=新端口/新域名; 口令经环境 HY2_NEW_PW 传入 (空=保持), 不进 argv/日志。
+# stdout: CLIENT_HITS=n; 失败 stdout ERR=原因 且不写任何文件, 返回非 0。
+_modify_apply_edit() {
+    HY2_NEW_PW="${HY2_NEW_PW:-}" python3 - "$1" "$2" "$3" "$4" <<'PYEOF' 2>/dev/null
+import json, os, re, sys, urllib.parse
+cfg, client, mode, val = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+new_pw = os.environ.pop("HY2_NEW_PW", "")
+try:
+    text = open(cfg, encoding="utf-8").read()
+except Exception as e:
+    print("ERR=读服务端配置失败: %s" % e); raise SystemExit(1)
+lines = text.splitlines(keepends=True)
 
-    echo "当前配置: 端口=${current_port}, 伪装域名=${current_domain}"
+def section_span(key):
+    start = next((i for i, ln in enumerate(lines)
+                  if re.match(r"^%s\s*:" % re.escape(key), ln)), None)
+    if start is None:
+        return None
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if re.match(r"^[A-Za-z_][\w-]*\s*:", lines[j]):
+            end = j; break
+    return start, end
+
+if mode == "port":
+    li = next((i for i, ln in enumerate(lines) if re.match(r"^listen\s*:", ln)), None)
+    if li is None:
+        print("ERR=配置里没有 listen 行, 未做任何修改"); raise SystemExit(1)
+    m = re.match(r"^(listen\s*:\s*)([\"']?)([^\"'\s#]+)\2(\s*(?:#.*)?)$",
+                 lines[li].rstrip("\n"))
+    if not m:
+        print("ERR=listen 行格式无法安全识别: %s, 未做任何修改" % lines[li].strip())
+        raise SystemExit(1)
+    addr = m.group(3)
+    if re.search(r":\d+-\d+$", addr) or re.fullmatch(r"\d+-\d+", addr):
+        print("ERR=当前 listen 是端口跳跃范围 (%s), 不能在这里改单端口, 未做任何修改" % addr)
+        raise SystemExit(1)
+    if ":" in addr:
+        prefix = addr.rsplit(":", 1)[0]
+        new_addr = "%s:%s" % (prefix, val)
+    elif addr.isdigit():
+        new_addr = val
+    else:
+        print("ERR=listen 地址无法安全识别: %s, 未做任何修改" % addr); raise SystemExit(1)
+    quote = m.group(2) or '"'
+    lines[li] = "%s%s%s%s%s\n" % (m.group(1), quote, new_addr, quote, m.group(4))
+    if new_pw:
+        span = section_span("auth")
+        pw_i = None
+        if span:
+            for j in range(span[0] + 1, span[1]):
+                if re.match(r"^[ \t]+password\s*:", lines[j]):
+                    pw_i = j; break
+        if pw_i is None:
+            print("ERR=auth 段里没有 password 行 (多用户节点请去多用户管理改口令), 未做任何修改")
+            raise SystemExit(1)
+        indent = lines[pw_i][:len(lines[pw_i]) - len(lines[pw_i].lstrip(" \t"))]
+        lines[pw_i] = "%spassword: %s\n" % (indent, json.dumps(new_pw, ensure_ascii=False))
+else:  # domain
+    hit = False
+    for i, ln in enumerate(lines):
+        if re.search(r"url:\s*https://", ln):
+            lines[i] = re.sub(r"(url:\s*https://)[^/\s\"']+",
+                              lambda mm: mm.group(1) + val, ln, count=1)
+            hit = True; break
+    if not hit:
+        print("ERR=配置里没有 masquerade url 行, 未做任何修改"); raise SystemExit(1)
+
+# 客户端同步 (文件存在才同步; 命中的字段数如实回报, 零命中由调用方警告)
+client_text = None
+client_hits = 0
+if client and os.path.isfile(client):
+    try:
+        client_text = open(client, encoding="utf-8").read()
+    except Exception:
+        client_text = None
+    if client_text is not None:
+        if mode == "port":
+            def sub1(pat, repl, s):
+                global client_hits
+                s2, n = re.subn(pat, repl, s, count=1, flags=re.M)
+                client_hits += n
+                return s2
+            client_text = sub1(r"^([ \t]*port:[ \t]*)\d+",
+                               lambda mm: mm.group(1) + val, client_text)
+            client_text = sub1(r"^(server:[ \t]*[^:\s]+:)\d+[ \t]*$",
+                               lambda mm: mm.group(1) + val, client_text)
+            if new_pw:
+                client_text = sub1(r"^([ \t]*password:[ \t]*).*$",
+                                   lambda mm: mm.group(1) + json.dumps(new_pw, ensure_ascii=False),
+                                   client_text)
+            if "hysteria2://" in client_text:
+                def link_repl(mm):
+                    global client_hits
+                    client_hits += 1
+                    auth = urllib.parse.quote(new_pw, safe="") if new_pw else mm.group(1)
+                    return "hysteria2://%s@%s:%s?" % (auth, mm.group(2), val)
+                client_text = re.sub(r"hysteria2://([^@\s]*)@([^:\s/?#]+):\d+\?",
+                                     link_repl, client_text, count=1)
+        else:
+            client_text, n = re.subn(r"^([ \t]*sni:[ \t]*).*$",
+                                     lambda mm: mm.group(1) + val,
+                                     client_text, count=1, flags=re.M)
+            client_hits += n
+            client_text, n = re.subn(r"([?&]sni=)[^&\s]*",
+                                     lambda mm: mm.group(1) + val,
+                                     client_text, count=1)
+            client_hits += n
+
+def atomic_write(path, content):
+    tmp = path + ".modify-tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+try:
+    atomic_write(cfg, "".join(lines))
+    if client_text is not None:
+        atomic_write(client, client_text)
+except Exception as e:
+    print("ERR=写入失败: %s" % e); raise SystemExit(1)
+print("CLIENT_HITS=%d" % client_hits)
+PYEOF
+}
+
+modify_config() {
+    local cfg="${HY2_ETC}/config.yaml"
+    local client_cfg="$INSTALL_DIR/config.yaml"
+    local cert="${HY2_ETC}/server.crt" key="${HY2_ETC}/server.key"
+    [[ -f "$cfg" ]] || { print_error "默认节点配置不存在: $cfg (先建默认节点)"; return 1; }
+    local current_port current_domain atype
+    current_port=$(server_port 2>/dev/null)
+    current_domain=$(server_domain 2>/dev/null)
+    atype=$(node_auth_summary "$cfg" 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("type") or "password")
+except Exception: print("password")' 2>/dev/null)
+    echo "当前配置: 端口=${current_port:-$(node_get "$cfg" listen 2>/dev/null)}, 伪装域名=${current_domain:-未知} (口令不回显)"
     echo "1) 修改端口和密码"
     echo "2) 修改伪装域名 (重新生成证书, 需同步更新客户端)"
-    read -p "请选择 [1-2]: " mtype
+    echo "0) 返回"
+    ask_choice "请选择" 2 0; local _arc=$?
+    if (( _arc != 0 )); then
+        (( _arc == 1 )) && print_info "已取消，未做任何修改"
+        return $_arc
+    fi
+    [[ "$ASK_CHOICE" == "0" ]] && { print_info "已取消，未做任何修改"; return 0; }
+    local was_active=false
+    [[ "$(node_unit_state default 2>/dev/null)" == "active" ]] && was_active=true
 
-    if [[ "$mtype" == "2" ]]; then
-        # ---- 修改伪装域名 (证书 + masquerade + 客户端 sni 三处联动) ----
+    # 校验+重启/回滚收尾 (两分支共用): $1=成功文案
+    _modify_finish() {
+        local verr out hits
+        out="$1"; hits="$2"
+        if ! verr=$(validate_node_cfg "$cfg" 2>&1); then
+            _modify_restore "$cfg" "$client_cfg" "$cert" "$key"
+            print_error "✗ 配置校验失败，已恢复修改前配置 (本次修改未生效): $(printf '%s' "$verr" | head -n 1)"
+            return 1
+        fi
+        if [[ "$was_active" == "true" ]]; then
+            node_ctl_core restart default
+            if [[ "${NODE_CTL_OK:-}" != "true" ]]; then
+                local rerr="${NODE_CTL_ERR:-未知}"
+                _modify_restore "$cfg" "$client_cfg" "$cert" "$key"
+                node_ctl_core restart default
+                if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
+                    print_error "✗ 重启失败 ($rerr)，已恢复修改前配置并重启 active (本次修改未生效)"
+                else
+                    print_error "✗ 重启失败 ($rerr)，已恢复修改前配置但原配置重启也失败: ${NODE_CTL_ERR:-未知}; 请看节点日志"
+                fi
+                return 1
+            fi
+            print_ok "$out，已重启默认节点并确认 active"
+        else
+            print_ok "$out，配置校验通过"
+            print_warning "默认节点当前未运行，未擅自启动; 启动后 (多节点管理→3) 才生效"
+        fi
+        if [[ -f "$client_cfg" && "${hits:-0}" == "0" ]]; then
+            print_warning "客户端配置 $client_cfg 里没找到可同步的字段，未同步; 请重新导出客户端配置"
+        elif [[ -f "$client_cfg" ]]; then
+            print_info "客户端配置已同步: $client_cfg"
+        fi
+        print_info "写前备份: ${MODIFY_BAK_DIR:-无}"
+        return 0
+    }
+
+    if [[ "$ASK_CHOICE" == "2" ]]; then
         select_masq_domain || return
-        gen_selfsigned_cert "$MASQ_DOMAIN"
-        sed -i "s|^    url: https://.*|    url: https://${MASQ_DOMAIN}|" /etc/hysteria/config.yaml
-        # 同步客户端配置中的 sni
-        sed -i "s|^    sni: .*|    sni: ${MASQ_DOMAIN}|" "$INSTALL_DIR/config.yaml"
-        sed -i "s|sni=[^&]*|sni=${MASQ_DOMAIN}|" "$INSTALL_DIR/config.yaml"
-        systemctl restart hysteria-server.service
-        print_info "伪装域名已修改为: ${MASQ_DOMAIN} (证书/masquerade/客户端已同步)"
-        return
+        ask_yn "确认把伪装域名改成 ${MASQ_DOMAIN} 并重新生成自签证书?" false \
+            || { print_info "已取消，未做任何修改"; return 0; }
+        [[ "$ASK_YN" == "true" ]] || { print_info "已取消，未做任何修改"; return 0; }
+        _modify_backup "$cfg" "$client_cfg" "$cert" "$key" \
+            || { print_error "备份失败，未做任何修改"; return 1; }
+        gen_selfsigned_cert "$MASQ_DOMAIN" >/dev/null 2>&1
+        if [[ ! -f "$cert" || ! -f "$key" ]] \
+           || ! openssl x509 -in "$cert" -noout -subject -ext subjectAltName 2>/dev/null \
+                | grep -qF "$MASQ_DOMAIN"; then
+            _modify_restore "$cfg" "$client_cfg" "$cert" "$key"
+            print_error "✗ 自签证书生成失败，已恢复原证书与配置 (未做任何修改)"
+            return 1
+        fi
+        local out rc hits
+        out=$(_modify_apply_edit "$cfg" "$client_cfg" domain "$MASQ_DOMAIN"); rc=$?
+        if (( rc != 0 )); then
+            _modify_restore "$cfg" "$client_cfg" "$cert" "$key"
+            print_error "✗ $(printf '%s\n' "$out" | sed -n 's/^ERR=//p' | head -n 1)"
+            return 1
+        fi
+        hits=$(printf '%s\n' "$out" | sed -n 's/^CLIENT_HITS=//p' | head -n 1)
+        _modify_finish "伪装域名已修改为 ${MASQ_DOMAIN} (证书/masquerade 已同步)" "${hits:-0}"
+        return $?
     fi
 
-    read -p "请输入新的端口号 (当前: ${current_port}, 默认随机生成): " new_port
-    new_port=${new_port:-$(generate_port "Hysteria")}
-
-    read -p "请输入新的密码 (当前: ${current_password}, 默认随机生成): " new_password
-    new_password=${new_password:-$(openssl rand -base64 16)}
-
-    # 输出修改前的配置
-    echo "修改前服务端配置内容:"
-    cat /etc/hysteria/config.yaml
-
-    # 修改服务端配置，保持 listen 行格式
-    if sed -i "s|^listen: \":[0-9]*\"|listen: \":${new_port}\"|" /etc/hysteria/config.yaml; then
-        echo "成功修改服务端的端口号"
+    # ---- 1) 端口 + 密码: 回车=保持当前, 0=返回, EOF=取消 (绝不随机) ----
+    local new_port="" new_pw="" pw2=""
+    while true; do
+        printf "新端口 (当前: %s, 回车=保持, 0=返回): " "${current_port:-未知}"
+        if ! read -r new_port; then
+            print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+        fi
+        new_port=$(clean_input2 "$new_port" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        [[ "$new_port" == "0" || "$new_port" == "q" || "$new_port" == "Q" ]] \
+            && { print_info "已取消，未做任何修改"; return 0; }
+        [[ -z "$new_port" ]] && { new_port="$current_port"; break; }
+        if [[ "$new_port" =~ ^[0-9]+$ ]] && (( 10#$new_port >= 1 && 10#$new_port <= 65535 )); then
+            new_port=$((10#$new_port)); break
+        fi
+        print_error "端口必须是 1-65535 的数字, 重新输入 (回车=保持, 0=返回)"
+    done
+    [[ -n "$new_port" ]] || { print_error "读不到当前端口且未输入新端口，已取消，未做任何修改"; return 1; }
+    if [[ "$atype" == "userpass" ]]; then
+        print_info "该节点是多用户 (userpass)，口令不在这里改 (多节点管理→12)，本次只改端口"
     else
-        echo "修改服务端的端口号失败"
+        printf "新密码 (回车=保持当前, 输入不回显, 0=返回): "
+        if ! IFS= read -r -s new_pw; then
+            echo; print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+        fi
+        echo
+        [[ "$new_pw" == "0" ]] && { print_info "已取消，未做任何修改"; return 0; }
+        if [[ -n "$new_pw" ]]; then
+            printf "再输一次新密码确认 (不回显): "
+            if ! IFS= read -r -s pw2; then
+                echo; print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
+            fi
+            echo
+            [[ "$new_pw" == "$pw2" ]] \
+                || { print_error "两次密码不一致，已取消，未做任何修改"; return 1; }
+        fi
+    fi
+    if [[ "$new_port" == "$current_port" && -z "$new_pw" ]]; then
+        print_info "端口与密码都保持不变，未做任何修改"
+        return 0
+    fi
+    local pw_desc="保持不变"; [[ -n "$new_pw" ]] && pw_desc="更换 (不回显)"
+    ask_yn "确认修改默认节点: 端口 ${current_port:-未知} → ${new_port}, 密码${pw_desc}?" false \
+        || { print_info "已取消，未做任何修改"; return 0; }
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消，未做任何修改"; return 0; }
+    _modify_backup "$cfg" "$client_cfg" "$cert" "$key" \
+        || { print_error "备份失败，未做任何修改"; return 1; }
+    local out rc hits
+    out=$(HY2_NEW_PW="$new_pw" _modify_apply_edit "$cfg" "$client_cfg" port "$new_port"); rc=$?
+    if (( rc != 0 )); then
+        _modify_restore "$cfg" "$client_cfg" "$cert" "$key"
+        local emsg; emsg=$(printf '%s\n' "$out" | sed -n 's/^ERR=//p' | head -n 1)
+        print_error "✗ ${emsg:-修改失败，已恢复原配置}"
         return 1
     fi
-
-    # 修改服务端密码 (只改 auth: 块内的 password 行; 盲改全局 password 会破坏 obfs 密码)
-    if grep -q '^auth:' /etc/hysteria/config.yaml && sed -i "/^auth:/{n;s|^ *password: .*|  password: ${new_password}|;}" /etc/hysteria/config.yaml; then
-        echo "成功修改服务端的密码"
-    else
-        echo "修改服务端的密码失败"
-        return 1
-    fi
-
-    # 客户端配置
-    # (原 7890 逻辑为误写, 已移除)
-
-    # 修改客户端中的代理端口为服务端新端口
-    if sed -i "s|^\s*port: [0-9]*$|    port: ${new_port}|" "$INSTALL_DIR/config.yaml"; then
-        echo "成功修改客户端的端口号"
-    else
-        echo "修改客户端的端口号失败"
-        return 1
-    fi
-
-    # 修改客户端密码
-    if sed -i "s|^\s*password: .*|    password: ${new_password}|" "$INSTALL_DIR/config.yaml"; then
-        echo "成功修改客户端的密码"
-    else
-        echo "修改客户端的密码失败"
-        return 1
-    fi
-
-    # 同步分享链接中的端口和密码
-    if sed -i "s|hysteria2://[^@]*@|hysteria2://${new_password}@|" "$INSTALL_DIR/config.yaml" && \
-       sed -i "s|:[0-9]*?sni=|:${new_port}?sni=|" "$INSTALL_DIR/config.yaml"; then
-        echo "成功同步分享链接"
-    else
-        echo "分享链接同步失败 (可忽略, 手动更新)"
-    fi
-
-    # 输出修改后的配置
-    echo "修改后服务端配置内容:"
-    cat /etc/hysteria/config.yaml
-    echo "修改后客户端配置内容:"
-    cat "$INSTALL_DIR/config.yaml"
-
-    echo "配置已修改为："
-    echo "端口：${new_port}"
-    echo "密码：${new_password}"
-
-    # 重启服务
-    if systemctl restart hysteria-server.service; then
-        echo "服务已重启"
-    else
-        echo "重启服务失败"
-    fi
+    hits=$(printf '%s\n' "$out" | sed -n 's/^CLIENT_HITS=//p' | head -n 1)
+    _modify_finish "端口已修改为 ${new_port}，密码${pw_desc}" "${hits:-0}"
+    return $?
 }
+
 
 
 # ============== 总状态页 (Server/Client/版本/特性一览 + 真实出站探测) ==============
@@ -13101,44 +13670,201 @@ PYEOF
 }
 
 
-node_auth_user_add() {  # $1=node $2=user $3=password
-    local n="$1" u="$2" pw="$3"
-    local uf; uf=$(node_file "$n")
-    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return 1; }
-    python3 - "$uf" "$u" "$pw" <<'PYEOF'
-import sys, yaml
-f,u,pw=sys.argv[1:]
-d=yaml.safe_load(open(f)) or {}
-auth=d.setdefault("auth",{})
-auth["type"]="userpass"
-up=auth.setdefault("userpass",{})
-up[u]=pw
-yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
-print("OK")
+# 多用户增删唯一 core (菜单 node_auth_manage 与原生 CLI __auth_user_add/remove 共用)
+# 定向文本编辑 auth.userpass 段: 其它段/注释/WARP marker 逐字节保留, 不整份
+# YAML 重序列化。写前备份 (同目录 0600) → 原子写 → validate_node_cfg →
+# 复读确认用户增删真落盘; 任一步失败恢复备份并返回非 0, 绝不假成功。
+# 返回: 0 成功 / 2 参数非法 / 4 节点或用户不存在 / 5 非 userpass / 7 缺 PyYAML / 1 其它失败
+# 输出全局: AUTH_ERR / AUTH_BAK_FILE / AUTH_EXISTED / AUTH_USER_COUNT
+node_auth_user_apply() {  # $1=node $2=add|remove $3=user [$4=password]
+    local n="$1" op="$2" u="$3" pw="${4:-}" uf bak out rc
+    AUTH_ERR=""; AUTH_BAK_FILE=""; AUTH_EXISTED="false"; AUTH_USER_COUNT=""
+    uf=$(node_file "$n")
+    [[ -f "$uf" ]] || { AUTH_ERR="节点文件不存在: $uf"; return 4; }
+    [[ "$u" =~ ^[^[:space:]:]+$ ]] || { AUTH_ERR="用户名非法 (不能为空/含空格/冒号): '$u'"; return 2; }
+    if [[ "$op" == "add" && -z "$pw" ]]; then AUTH_ERR="口令不能为空"; return 2; fi
+    bak=$(mktemp "$(dirname "$uf")/.hy2-auth-bak.XXXXXX") || { AUTH_ERR="备份创建失败, 未修改"; return 1; }
+    chmod 600 "$bak"
+    if ! cp -p "$uf" "$bak" || ! chmod 600 "$bak"; then
+        rm -f "$bak"; AUTH_ERR="备份失败, 未修改"; return 1
+    fi
+    out=$(HY2_AUTH_PW="$pw" python3 - "$uf" "$op" "$u" <<'PYEOF' 2>/dev/null
+import json, os, re, sys
+f, op, user = sys.argv[1], sys.argv[2], sys.argv[3]
+pw = os.environ.pop("HY2_AUTH_PW", "")
+try:
+    import yaml
+except Exception:
+    print("ERR=缺少 PyYAML (python3-yaml), 无法安全编辑多用户配置, 未做任何修改")
+    raise SystemExit(7)
+try:
+    text = open(f, encoding="utf-8").read()
+    doc = yaml.safe_load(text) or {}
+except Exception as e:
+    print("ERR=节点配置读/解析失败: %s" % e); raise SystemExit(1)
+if not isinstance(doc, dict):
+    print("ERR=节点配置不是 YAML 映射, 未做任何修改"); raise SystemExit(1)
+auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
+atype = str(auth.get("type") or "password")
+if atype != "userpass":
+    print("ERR=该节点 auth.type=%s, 不是 userpass 多用户, 未做任何修改" % atype)
+    raise SystemExit(5)
+up = auth.get("userpass") or {}
+if not isinstance(up, dict):
+    print("ERR=auth.userpass 不是映射, 未做任何修改"); raise SystemExit(1)
+users = {str(k): ("" if v is None else str(v)) for k, v in up.items()}
+existed = user in users
+if op == "remove" and not existed:
+    print("ERR=用户不存在: %s (未做任何修改)" % user); raise SystemExit(4)
+if op == "add":
+    users[user] = pw
+else:
+    users.pop(user, None)
+
+def q(v):
+    return json.dumps(str(v), ensure_ascii=False)
+
+def user_lines(indent):
+    return ["%s%s: %s\n" % (indent, q(k), q(v)) for k, v in users.items()]
+
+lines = text.splitlines(keepends=True)
+# auth 段定位 (block 或 flow)
+auth_i = next((i for i, ln in enumerate(lines) if re.match(r"^auth\s*:", ln)), None)
+if auth_i is None:
+    print("ERR=配置里没有 auth 段, 未做任何修改"); raise SystemExit(1)
+if re.match(r"^auth\s*:\s*\{", lines[auth_i]):
+    # flow 风格 auth: 只重建 auth 段, 其余段原样保留
+    block = ["auth:\n", "  type: userpass\n"]
+    if users:
+        block.append("  userpass:\n"); block += user_lines("    ")
+    else:
+        block.append("  userpass: {}\n")
+    for k, v in auth.items():
+        if k in ("type", "userpass"):
+            continue
+        dumped = yaml.safe_dump({k: v}, default_flow_style=False,
+                                sort_keys=False, allow_unicode=True)
+        block += ["  " + ln + "\n" for ln in dumped.splitlines()]
+    lines[auth_i:auth_i + 1] = block
+else:
+    end = len(lines)
+    for j in range(auth_i + 1, len(lines)):
+        if re.match(r"^[A-Za-z_][\w-]*\s*:", lines[j]):
+            end = j; break
+    type_i = up_i = None
+    up_indent = ""
+    for j in range(auth_i + 1, end):
+        m = re.match(r"^([ \t]+)(type|userpass)\s*:(.*)$", lines[j])
+        if m and type_i is None and m.group(2) == "type":
+            type_i = j
+        if m and up_i is None and m.group(2) == "userpass":
+            up_i, up_indent = j, m.group(1)
+    if up_i is None:
+        at = (type_i + 1) if type_i is not None else (auth_i + 1)
+        ins = ["%suserpass:\n" % (up_indent or "  ")] + user_lines((up_indent or "  ") + "  ") \
+            if users else ["%suserpass: {}\n" % (up_indent or "  ")]
+        lines[at:at] = ins
+    elif re.match(r"^[ \t]+userpass\s*:\s*\{", lines[up_i]):
+        # flow 风格 userpass: 只重写这一行成 block
+        if users:
+            lines[up_i:up_i + 1] = ["%suserpass:\n" % up_indent] + user_lines(up_indent + "  ")
+        else:
+            lines[up_i] = "%suserpass: {}\n" % up_indent
+    else:
+        # block 风格: 逐行找用户条目, 只动目标行 (注释/其它用户原样)
+        entry_indent = up_indent + "  "
+        entries = {}   # 用户名 -> 行号
+        last_entry = None
+        for j in range(up_i + 1, end):
+            ln = lines[j]
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            indent = ln[:len(ln) - len(ln.lstrip(" \t"))]
+            if len(indent) <= len(up_indent):
+                break
+            try:
+                parsed = yaml.safe_load(ln.strip())
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and len(parsed) == 1:
+                key = str(next(iter(parsed)))
+                entries[key] = j
+                entry_indent = indent
+                last_entry = j
+            elif last_entry is None:
+                print("ERR=auth.userpass 段格式无法安全识别, 未做任何修改")
+                raise SystemExit(1)
+        if op == "add" and existed:
+            if user not in entries:
+                print("ERR=用户 %s 在配置中定位不到, 未做任何修改" % user)
+                raise SystemExit(1)
+            lines[entries[user]] = "%s%s: %s\n" % (entry_indent, q(user), q(pw))
+        elif op == "add":
+            at = (last_entry + 1) if last_entry is not None else (up_i + 1)
+            lines[at:at] = ["%s%s: %s\n" % (entry_indent, q(user), q(pw))]
+        else:
+            if user not in entries:
+                print("ERR=用户 %s 在配置中定位不到, 未做任何修改" % user)
+                raise SystemExit(1)
+            del lines[entries[user]]
+            if not users:
+                lines[up_i] = "%suserpass: {}\n" % up_indent
+
+tmp = f + ".auth-tmp"
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("".join(lines))
+    try:
+        os.chmod(tmp, os.stat(f).st_mode & 0o777)
+    except OSError:
+        pass
+    os.replace(tmp, f)
+except Exception as e:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    print("ERR=写入失败: %s" % e); raise SystemExit(1)
+print("EXISTED=%s" % ("true" if existed else "false"))
+print("COUNT=%d" % len(users))
 PYEOF
-    validate_node_cfg "$uf"
+); rc=$?
+    if (( rc != 0 )); then
+        rm -f "$bak"
+        AUTH_ERR=$(printf '%s\n' "$out" | sed -n 's/^ERR=//p' | head -n 1)
+        [[ -n "$AUTH_ERR" ]] || AUTH_ERR="多用户编辑失败 (rc=$rc), 未做任何修改"
+        return "$rc"
+    fi
+    AUTH_EXISTED=$(printf '%s\n' "$out" | sed -n 's/^EXISTED=//p' | head -n 1)
+    AUTH_USER_COUNT=$(printf '%s\n' "$out" | sed -n 's/^COUNT=//p' | head -n 1)
+    # 校验不过 / 复读对不上 → 恢复备份, 不留坏配置不假成功
+    local verr
+    if ! verr=$(validate_node_cfg "$uf" 2>&1); then
+        cp -p "$bak" "$uf"; rm -f "$bak"
+        AUTH_ERR="配置校验失败, 已恢复原配置 (未保存本次修改): $(printf '%s' "$verr" | head -n 1)"
+        return 1
+    fi
+    if [[ "$op" == "add" ]]; then
+        node_auth_users "$uf" 2>/dev/null | grep -Fxq "$u" || {
+            cp -p "$bak" "$uf"; rm -f "$bak"
+            AUTH_ERR="写入后复读不到用户 $u, 已恢复原配置"; return 1; }
+    else
+        if node_auth_users "$uf" 2>/dev/null | grep -Fxq "$u"; then
+            cp -p "$bak" "$uf"; rm -f "$bak"
+            AUTH_ERR="删除后复读用户 $u 仍在, 已恢复原配置"; return 1
+        fi
+    fi
+    AUTH_BAK_FILE="$bak"
+    return 0
+}
+
+node_auth_user_add() {  # $1=node $2=user $3=password
+    node_auth_user_apply "$1" add "$2" "$3"
 }
 
 node_auth_user_remove() {  # $1=node $2=user
-    local n="$1" u="$2"
-    local uf; uf=$(node_file "$n")
-    [[ -f "$uf" ]] || { print_error "节点文件不存在"; return 1; }
-    python3 - "$uf" "$u" <<'PYEOF'
-import sys, yaml
-f,u=sys.argv[1:]
-d=yaml.safe_load(open(f)) or {}
-auth=d.get("auth",{})
-up=auth.get("userpass",{})
-if u in up:
-    del up[u]
-    yaml.safe_dump(d, open(f,"w"), default_flow_style=False, sort_keys=False, allow_unicode=True)
-    print("OK")
-else:
-    print("NOTFOUND")
-PYEOF
-    validate_node_cfg "$uf"
+    node_auth_user_apply "$1" remove "$2"
 }
-
 
 
 
@@ -13864,9 +14590,15 @@ cmds = {
     },
     "share.ensure": {
         "supported": True, "since": 20, "isolated": False, "isolation": iso,
-        "options": ["--auto-install"], "root_required": True,
-        "note": "检测公共 Share-Service 健康；缺失默认明确 MISSING_DEPENDENCY/exit 7 不自动装，"
-                "显式 --auto-install（或 HY2_SHARE_AUTO_INSTALL=1）才自动安装。",
+        "options": ["--auto-install", "--no-auto-install"], "root_required": True,
+        "note": "检测公共 Share-Service 健康；缺失默认自动安装，"
+                "--no-auto-install/HY2_SHARE_AUTO_INSTALL=0 才禁用并明确 MISSING_DEPENDENCY/exit 7。",
+    },
+    "share.status": {
+        "supported": True, "since": 23, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "只读分享服务状态 (菜单 服务端12/多节点14→1 同入口): 不自动安装，"
+                "没装 ok=true 且 data.installed=false + admin_base/host/port/public_base/hint。",
     },
     # ---- WARP 可选增强（唯一实现 src/warp.py；只调用 warp-core CLI）----
     "warp.status": {
@@ -14153,7 +14885,7 @@ gate("server.shunt.rule.add", [SRV, marker_cond("__shunt_rule_add")])
 gate("server.shunt.rule.delete", [SRV, marker_cond("__shunt_rule_del")])
 gate("server.shunt.apply", [SRV, SYS, marker_cond("__shunt_apply")])
 gate("server.shunt.clear", [SRV, marker_cond("__shunt_clear")])
-for _k in ("share.create", "share.list", "share.revoke", "share.ensure"):
+for _k in ("share.create", "share.list", "share.revoke", "share.ensure", "share.status"):
     gate(_k, [SRV])
 for _k in ("warp.ensure", "warp.mark", "warp.landing", "warp.domain",
            "warp.fail-open", "warp.auto-install", "warp.cleanup",

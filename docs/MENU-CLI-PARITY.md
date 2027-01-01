@@ -26,7 +26,8 @@
 | 一键部署/整机初始化 | `server install` / install.sh server |
 | Realms/中继 | `server relay list\|mapping add\|mapping remove\|apply\|probe\|server show\|server set` |
 | WARP 管理 | `warp status\|rotate\|recover\|ensure\|reconcile\|mark\|landing\|domain\|fail-open\|auto-install\|cleanup\|uninstall-check\|watchdog` |
-| 分享服务转交 | 建节点/导出完成页自动生成并打印链接（M内核+HY2 两版）；`share ensure\|create --name N\|list\|revoke`，create/ensure 缺失默认自动安装 |
+| 分享服务管理（服务端菜单 12 / 多节点 14：状态/生成某节点链接/查看已有/撤销/导入说明，列表编号选） | `share status`（只读不自动装，没装 installed=false）/ `share create --name N [--host H]` / `share list` / `share revoke --token T` / `share ensure`；建节点/导出完成页自动生成并打印链接（M内核+HY2 两版），create/ensure 缺失默认自动安装 |
+| 导出地址选择（多节点 5/6：IPv4/IPv6 自动多源探测，探测不到手动输入公网 IP/域名或 0 返回，不无限循环） | `server export-all --host H` / `server node export --name N --host H`（H 可为公网 IP 或域名） |
 | 内核升级/卸载 | `server upgrade [--to]` / `server uninstall --yes-i-mean-it` |
 | 诊断/doctor | `server doctor [--name]` / `status` / `server config validate --name` |
 | 客户端导入/列表/切换/当前/删除 | `client import [--name N] (--uri\|--url 分享服务链接\|--file)` / `client list` / `client switch --name` / `client current` / `client remove --name --yes` |

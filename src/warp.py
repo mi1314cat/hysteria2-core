@@ -16,6 +16,7 @@ closed 时 feeder 直连 warp endpoint，无直连回退。落地故障切 WARP
 状态 <install>/warp.json（0600）；独立账号 WARP_CORE_HOME=<install>/warp-core-home。
 """
 import argparse
+import builtins
 import ipaddress
 import json
 import os
@@ -332,7 +333,7 @@ def _run(env, cmd, timeout=60, extra_env=None):
     e["WARP_CORE_HOME"] = str(env.warp_home)
     if extra_env:
         e.update(extra_env)
-    return subprocess.run([str(c) for c in cmd], capture_output=True,
+    return subprocess.run([str(c) for c in cmd], capture_output=True, stdin=subprocess.DEVNULL,
                           text=True, timeout=timeout, env=e)
 
 
@@ -817,7 +818,7 @@ def _kill_pid(pid_file, needle):
 
 def _systemctl(env, *args, timeout=30):
     return subprocess.run(["systemctl", *args], capture_output=True,
-                          text=True, timeout=timeout)
+                          stdin=subprocess.DEVNULL, text=True, timeout=timeout)
 
 
 def feeder_mode(env):
@@ -869,7 +870,7 @@ def _feeder_start(env, data):
         return {**feeder_status(env, data),
                 "skipped": "sing-box 未找到（非生产环境跳过启动）"}
     check = subprocess.run([binary, "check", "-c", str(env.feeder_config)],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30)
     if check.returncode != 0:
         raise WarpError("INTERNAL", "feeder 配置 sing-box check 失败: "
                         f"{(check.stderr or check.stdout).strip()[-300:]}")
@@ -1267,7 +1268,7 @@ def _trace_probe_socks(env, socks_port):
         r = subprocess.run(
             [curl, "-fsS", "--max-time", "10", "-x",
              f"socks5h://127.0.0.1:{socks_port}", TRACE_URL],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=15)
         kv = dict(line.split("=", 1) for line in r.stdout.splitlines()
                   if "=" in line)
         if r.returncode != 0 or not kv.get("ip"):
@@ -1918,6 +1919,29 @@ def print_warp_status(st):
         print(f"  {_c(YELLOW, '提示:')} {_c(YELLOW, w) if '⚠' in w else w}")
 
 
+_ORIG_INPUT = builtins.input
+
+
+def _menu_input(prompt=""):
+    """逐字节读一行: Python input() 的缓冲会把管道里后续行整块吞掉,
+    返回上级 bash 菜单时输入就没了 (逐菜单模拟实测)。EOF 抛 EOFError。"""
+    if builtins.input is not _ORIG_INPUT:
+        return builtins.input(prompt)  # 测试/嵌入方 mock 了 input 时尊重它
+    if prompt:
+        sys.stdout.write(prompt); sys.stdout.flush()
+    buf = bytearray()
+    while True:
+        ch = os.read(0, 1)
+        if not ch:
+            if buf:
+                break
+            raise EOFError
+        if ch == b"\n":
+            break
+        buf += ch
+    return buf.decode("utf-8", "replace").rstrip("\r")
+
+
 def _pick_from_list(title, rows, empty_msg):
     """编号列表选择（不手打名字）：rows=[(值, 显示后缀)]，0/q 返回 None，
     选错重问，EOF 上抛给菜单退出。空列表明说后返回 None，不卡输入。"""
@@ -1931,7 +1955,7 @@ def _pick_from_list(title, rows, empty_msg):
     print(f"  {_c(GREEN, '0.')} 返回")
     print("  ----------------------")
     while True:
-        choice = input(f"请选择 [0-{len(rows)}]: ").strip()
+        choice = _menu_input(f"请选择 [0-{len(rows)}]: ").strip()
         if choice in ("0", "q", "Q"):
             return None
         if choice.isdigit() and 1 <= int(choice) <= len(rows):
@@ -1966,7 +1990,7 @@ def warp_menu(env):
         print(f"  {GREEN}0.{PLAIN} 返回")
         print("  ----------------------")
         try:
-            choice = input("请输入选项 [0-13]: ").strip()
+            choice = _menu_input("请输入选项 [0-13]: ").strip()
         except EOFError:
             print()
             return EXIT_OK
@@ -1982,7 +2006,7 @@ def warp_menu(env):
             elif choice == "1":
                 continue
             elif choice == "2":
-                if input("确认换 WARP 出口 IP? [y/N]: ").strip().lower() == "y":
+                if _menu_input("确认换 WARP 出口 IP? [y/N]: ").strip().lower() == "y":
                     run("rotate")
                 else:
                     print("已取消")
@@ -1999,7 +2023,7 @@ def warp_menu(env):
                     run("mark", node, "off")
             elif choice == "5":
                 # 新域名只能手打；0/空取消
-                domain = input("要走 WARP 的域名 (0 返回): ").strip()
+                domain = _menu_input("要走 WARP 的域名 (0 返回): ").strip()
                 if domain and domain != "0":
                     run("domain", domain, "add")
             elif choice == "6":
@@ -2014,7 +2038,7 @@ def warp_menu(env):
                                   empty_msg="还没有节点，先去多节点管理新增节点")
                 if node:
                     # 落地地址是新值只能手打；0/空取消
-                    addr = input("落地 socks5 host:port (0 返回): ").strip()
+                    addr = _menu_input("落地 socks5 host:port (0 返回): ").strip()
                     if addr and addr != "0":
                         run("landing", node, addr)
             elif choice == "8":
@@ -2032,7 +2056,7 @@ def warp_menu(env):
             elif choice == "13":
                 run("recover")
             elif choice == "12":
-                if input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
+                if _menu_input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
                     run("cleanup")
                 else:
                     print("已取消")

@@ -4,7 +4,7 @@ set -u
 cd "$(dirname "$0")/.."
 fail=0; ok(){ echo "ok - $1"; }; bad(){ echo "FAIL - $1"; fail=1; }
 grep -q 'client_batch_import_url' hy2-panel-b.sh && ok "批量导入函数存在" || bad "批量导入函数"
-grep -q '粘贴分享 URL 批量导入' hy2-panel-b.sh && ok "菜单4批量导入" || bad "菜单4"
+grep -q '粘贴分享服务链接导入' hy2-panel-b.sh && ok "菜单4批量导入" || bad "菜单4"
 grep -q 'Mozilla/5.0' hy2-panel-b.sh && ok "浏览器UA拉取" || bad "UA"
 grep -q '客户端已启动并使用节点' hy2-panel-b.sh && ok "切换自动启动" || bad "切换启动"
 grep -q 'content_type' src/share_client.py && ok "content_type纠正" || bad "content_type"
