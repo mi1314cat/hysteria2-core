@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.1 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.2 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -730,7 +730,7 @@ scan_certs() {
 #   ★ 安全底线: 不把私钥放宽成"所有人可读"，只做 0644(证书)/0600(私钥) + 属主 hysteria，
 #     或 setfacl u:hysteria:r--；任何一步做不到就如实拒绝，不静默降级。
 # =========================================================
-HY2_SERVICE_USER="${HY2_SERVICE_USER:-hysteria}"   # 伪根回归测试可覆盖；生产恒为 hysteria
+HY2_SERVICE_USER="${HY2_SERVICE_USER:-hysteria}"   # 陈平改定: 普通用户跑, copy 副本由 timer 自动同步续期; 可配置
 CERT_INSTALL_NAME="default"                        # 调用方设置: 证书元数据按节点名存
 
 hy2_svc_user_exists() { id -u "$HY2_SERVICE_USER" >/dev/null 2>&1; }
@@ -745,6 +745,7 @@ hy2_svc_group() {
 hy2_can_read_as_svc() {  # $1=文件 → 0 可读 / 1 不可读 / 2 无法判定(服务用户或工具缺失)
     local f="$1" uid gid
     [[ -n "$f" && -e "$f" ]] || return 1
+    [[ "$HY2_SERVICE_USER" == "root" ]] && return 0
     hy2_svc_user_exists || return 2
     uid=$(id -u "$HY2_SERVICE_USER" 2>/dev/null) || return 2
     gid=$(id -g "$HY2_SERVICE_USER" 2>/dev/null) || return 2
@@ -809,6 +810,7 @@ hy2_dir_writable() {  # $1=目录 → 0 可写 / 1 不可写(原因写 HY2_WRITE
 
 # 服务用户能否进入某个目录 (属组匹配 或 other 有 x 位)
 hy2_svc_can_traverse() {  # $1=目录 → 0 可进入 / 1 不可
+    [[ "$HY2_SERVICE_USER" == "root" ]] && return 0
     local d="$1" mode gid
     mode=$(stat -c '%a' "$d" 2>/dev/null) || return 0
     [[ "$mode" =~ ^[0-7]+$ ]] || return 0
@@ -872,6 +874,7 @@ hy2_cert_renewal_dir() {  # $1=路径 → 0 = 续期目录
 }
 
 cert_mode_guess() {  # $1=证书路径 → auto 模式的默认值 (link|copy)
+    if [[ "$HY2_SERVICE_USER" == "root" ]]; then printf 'link'; return; fi
     if hy2_cert_renewal_dir "$1"; then printf 'link'; else printf 'copy'; fi
 }
 
@@ -910,6 +913,151 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PY
     return 0
+}
+
+
+# ---- 服务用户 unit drop-in + 证书续期跟随 (2.3.2, 陈平拍板 root 主路径) ----
+# 主路径: 服务以 hysteria 普通用户跑, 不可达源证书 copy 到 /etc/hysteria,
+# 续期后源内容自动是新的; hysteria 只在启动时读证书, 故 timer 定期比对
+# certmeta 登记的源 hash, 变了就重启使用节点。copy 兜底: 同步副本+重启。
+# 源不可读/配对失败: 不覆盖旧副本, 状态记 error 并写日志报警。
+HY2_SYSTEMD_DIR="${HY2_SYSTEMD_DIR:-/etc/systemd/system}"
+cert_sync_log() { mkdir -p "$INSTALL_DIR" 2>/dev/null; printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$INSTALL_DIR/cert-sync.log" 2>/dev/null; printf '%s\n' "$*" >&2; }
+hy2_ensure_service_user_unit() {  # 写 drop-in 使存量/新节点按 HY2_SERVICE_USER 跑; 伪根/隔离不碰真 systemd
+    [[ "${HY2_ETC:-}" == "/etc/hysteria" || -n "${HY2_SYSTEMD_DIR_EXPLICIT:-}" ]] || return 0
+    local u d
+    for u in hysteria-server.service 'hysteria-server@.service'; do
+        d="$HY2_SYSTEMD_DIR/$u.d"; mkdir -p "$d" 2>/dev/null || return 1
+        cat > "$d/10-catmi-service-user.conf" <<EOF
+[Service]
+User=$HY2_SERVICE_USER
+Group=$(hy2_svc_group)
+ProtectHome=false
+ProtectSystem=false
+EOF
+    done
+    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null || true
+    return 0
+}
+cert_sync_install_timer() {  # 自动安装/更新 timer (每日+开机后检查); 隔离环境需显式 HY2_SYSTEMD_DIR_EXPLICIT
+    [[ "${HY2_ETC:-}" == "/etc/hysteria" || -n "${HY2_SYSTEMD_DIR_EXPLICIT:-}" ]] || return 0
+    hy2_ensure_service_user_unit || true
+    mkdir -p "$HY2_SYSTEMD_DIR" 2>/dev/null || return 1
+    cat > "$HY2_SYSTEMD_DIR/hy2-cert-sync.service" <<EOF
+[Unit]
+Description=HY2 certificate renewal follow (link restart / copy sync)
+After=network.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALL_DIR/hy2-panel-b.sh --json server cert sync
+EOF
+    cat > "$HY2_SYSTEMD_DIR/hy2-cert-sync.timer" <<'EOF'
+[Unit]
+Description=HY2 certificate renewal follow timer
+[Timer]
+OnBootSec=5min
+OnCalendar=daily
+Persistent=true
+Unit=hy2-cert-sync.service
+[Install]
+WantedBy=timers.target
+EOF
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable --now hy2-cert-sync.timer >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+cert_sync_remove_timer() {
+    command -v systemctl >/dev/null 2>&1 && { systemctl disable --now hy2-cert-sync.timer >/dev/null 2>&1 || true; }
+    rm -f "$HY2_SYSTEMD_DIR/hy2-cert-sync.service" "$HY2_SYSTEMD_DIR/hy2-cert-sync.timer" \
+          "$HY2_SYSTEMD_DIR/hysteria-server.service.d/10-catmi-service-user.conf" \
+          "$HY2_SYSTEMD_DIR/hysteria-server@.service.d/10-catmi-service-user.conf" 2>/dev/null
+    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null || true
+}
+cert_pair_ok() {  # $1=crt $2=key → 公钥一致
+    local a b
+    a=$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform der 2>/dev/null | sha256sum | awk '{print $1}')
+    b=$(openssl pkey -in "$2" -pubout -outform der 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$a" && "$a" == "$b" ]]
+}
+cert_sync_restart_node() {  # $1=节点名; 测试可用 HY2_CERT_SYNC_RESTART_CMD 注入
+    if [[ -n "${HY2_CERT_SYNC_RESTART_CMD:-}" ]]; then "$HY2_CERT_SYNC_RESTART_CMD" "$1"; return $?; fi
+    local unit; unit=$(node_unit "$1" 2>/dev/null || printf 'hysteria-server@%s.service' "$1")
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl is-active --quiet "$unit" 2>/dev/null || { cert_sync_log "节点 $1 未运行, 不重启 (下次启动读新证书)"; return 0; }
+    node_ctl_core restart "$1" >/dev/null 2>&1
+}
+cert_sync_run() {  # 遍历 certmeta 登记; 输出 JSON 一行到 CERT_SYNC_JSON; rc 0 全好/1 有失败
+    local d; d="$(cert_meta_dir)"; CERT_SYNC_JSON=""; local results=() fails=0 f
+    shopt -s nullglob
+    for f in "$d"/*.json; do
+        local name mode cs ks cd kd
+        name=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("name",""))' "$f" 2>/dev/null)
+        mode=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("mode",""))' "$f" 2>/dev/null)
+        cs=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cert_source",""))' "$f" 2>/dev/null)
+        ks=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("key_source",""))' "$f" 2>/dev/null)
+        cd=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cert_path",""))' "$f" 2>/dev/null)
+        kd=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("key_path",""))' "$f" 2>/dev/null)
+        [[ -n "$name" && -n "$cs" ]] || continue
+        local status="ok" msg="" changed=false
+        if [[ ! -r "$cs" || ! -r "$ks" ]]; then
+            status="error"; msg="源证书/私钥不可读: $cs $ks (旧副本/旧链接未动)"; fails=$((fails+1))
+        elif ! cert_pair_ok "$cs" "$ks"; then
+            status="error"; msg="源证书与私钥不配对, 不覆盖旧副本: $cs"; fails=$((fails+1))
+        elif [[ "$mode" == "link" ]] && [[ "$(sha256sum "$cs" | awk '{print $1}')" == "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("source_cert_sha256",""))' "$f")" && "$(sha256sum "$ks" | awk '{print $1}')" == "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("source_key_sha256",""))' "$f")" ]]; then
+            msg="未变化"
+        elif [[ "$mode" != "link" ]] && cmp -s "$cs" "$cd" && cmp -s "$ks" "$kd"; then
+            msg="未变化"
+        else
+            changed=true
+            if [[ "$mode" == "copy" ]]; then
+                if cp -f -- "$cs" "$cd.tmp.$$" && cp -f -- "$ks" "$kd.tmp.$$" \
+                   && chmod 644 "$cd.tmp.$$" && chmod 600 "$kd.tmp.$$" \
+                   && { chown "${HY2_SERVICE_USER}:$(hy2_svc_group)" "$cd.tmp.$$" "$kd.tmp.$$" 2>/dev/null || true; } \
+                   && mv -f "$cd.tmp.$$" "$cd" && mv -f "$kd.tmp.$$" "$kd"; then
+                    msg="copy 副本已同步源续期"
+                else
+                    rm -f "$cd.tmp.$$" "$kd.tmp.$$"; status="error"; msg="copy 同步失败, 旧副本保留"; fails=$((fails+1)); changed=false
+                fi
+            else
+                msg="link 源已续期"
+            fi
+            if [[ "$status" == "ok" ]]; then
+                if cert_sync_restart_node "$name"; then msg="$msg; 节点已重启/待下次启动生效"
+                else status="error"; msg="$msg; 节点重启失败"; fails=$((fails+1)); fi
+            fi
+        fi
+        cert_sync_log "cert-sync node=$name mode=$mode status=$status changed=$changed $msg"
+        python3 - "$f" "$status" "$msg" <<'PY' 2>/dev/null || true
+import json,sys,datetime,os
+p,st,msg=sys.argv[1:4]; d=json.load(open(p))
+d["sync_status"]=st; d["sync_message"]=msg
+d["last_sync_at"]=datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+if st=="ok":
+    import hashlib
+    for k,path in [("source_cert_sha256",d.get("cert_source","")),("source_key_sha256",d.get("key_source","")),("cert_sha256",d.get("cert_path","")),("key_sha256",d.get("key_path",""))]:
+        try: d[k]=hashlib.sha256(open(path,"rb").read()).hexdigest()
+        except Exception: pass
+tmp=p+".tmp"; open(tmp,"w").write(json.dumps(d,ensure_ascii=False,indent=2)); os.chmod(tmp,0o600); os.replace(tmp,p)
+PY
+        results+=("{\"name\":\"$name\",\"mode\":\"$mode\",\"status\":\"$status\",\"changed\":$changed,\"message\":$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1],ensure_ascii=False))' "$msg")}")
+    done
+    shopt -u nullglob
+    local joined=""; local IFS=,; joined="${results[*]:-}"; unset IFS
+    CERT_SYNC_JSON="{\"checked\":${#results[@]},\"failed\":$fails,\"results\":[$joined],\"timer\":\"hy2-cert-sync.timer\",\"service_user\":\"$HY2_SERVICE_USER\"}"
+    [[ $fails -eq 0 ]]
+}
+cert_sync_status_json() {
+    python3 - "$(cert_meta_dir)" "$HY2_SERVICE_USER" <<'PY'
+import json,glob,os,sys
+d,su=sys.argv[1],sys.argv[2]; out=[]
+for f in sorted(glob.glob(os.path.join(d,"*.json"))):
+    try: m=json.load(open(f))
+    except Exception: continue
+    out.append({k:m.get(k,"") for k in ("name","mode","domain","cert_source","cert_path","sync_status","sync_message","last_sync_at")})
+print(json.dumps({"service_user":su,"timer":"hy2-cert-sync.timer","registered":out},ensure_ascii=False))
+PY
 }
 
 # cert_install_core <copy|link|auto> <节点名> <证书> <私钥> <域名>
@@ -964,7 +1112,7 @@ cert_install_core() {
         [[ -z "$blk_auto" ]] && blk_auto="$(hy2_path_blocker "$key_src" 2>/dev/null)"
         if [[ -n "$blk_auto" ]]; then
             mode="copy"
-            fallback_note="直引(link)因目录 $blk_auto ($(hy2_stat_brief "$blk_auto")) 对 ${HY2_SERVICE_USER} 缺 x 位不可达，已自动降级为复制(copy)；未改动源目录/源文件权限，副本不跟随续期，续期后需重新选择证书或重建节点"
+            fallback_note="直引(link)因目录 $blk_auto ($(hy2_stat_brief "$blk_auto")) 对 ${HY2_SERVICE_USER} 缺 x 位不可达，已自动降级为复制(copy)；未改动源目录/源文件权限，副本由 hy2-cert-sync.timer 自动跟随续期同步并重启节点"
         fi
     fi
     CERT_MODE="$mode"
@@ -991,7 +1139,7 @@ cert_install_core() {
             if ! hy2_grant_svc_read "$f"; then
                 # 授权做不到也全自动降级 copy，不让用户手动 setfacl/chmod
                 mode="copy"; CERT_MODE="copy"
-                fallback_note="直引(link)因 ${HY2_SERVICE_USER} 读不到源文件 $f 且自动授权失败，已自动降级为复制(copy)；副本不跟随续期，续期后需重新选择证书或重建节点"
+                fallback_note="直引(link)因 ${HY2_SERVICE_USER} 读不到源文件 $f 且自动授权失败，已自动降级为复制(copy)；副本由 hy2-cert-sync.timer 自动跟随续期同步并重启节点"
                 break
             fi
         done
@@ -1028,7 +1176,7 @@ cert_install_core() {
             if ! hy2_can_read_as_svc "$f"; then
                 rm -f -- "$crt_dst" "$key_dst" 2>/dev/null
                 mode="copy"; CERT_MODE="copy"
-                fallback_note="直引(link)建立后 ${HY2_SERVICE_USER} 仍读不到 $f，已自动降级为复制(copy)；副本不跟随续期，续期后需重新选择证书或重建节点"
+                fallback_note="直引(link)建立后 ${HY2_SERVICE_USER} 仍读不到 $f，已自动降级为复制(copy)；副本由 hy2-cert-sync.timer 自动跟随续期同步并重启节点"
                 break
             fi
         done
@@ -1040,6 +1188,8 @@ cert_install_core() {
         [[ -n "$HY2_PERM_ACTIONS" ]] && CERT_INSTALL_NOTE+="；已授权: $HY2_PERM_ACTIONS"
         [[ -n "$dflt_note" ]] && CERT_INSTALL_NOTE+="；$dflt_note"
         cert_meta_write "$CERT_INSTALL_NAME" link "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
+        cert_sync_install_timer || CERT_INSTALL_WARN+="证书续期 timer 安装失败, 续期后需手动重启节点; "
+        CERT_INSTALL_NOTE+="；续期跟随: hy2-cert-sync.timer 每日检查源变化并自动重启节点"
         return 0
         fi
         fi
@@ -1101,9 +1251,11 @@ cert_install_core() {
     CERT_PATH="$crt_dst"; KEY_PATH="$key_dst"
     CERT_INSTALL_NOTE="${auto_note:+$auto_note；}${fallback_note:+$fallback_note；}复制(copy): $crt_src -> $crt_dst (${HY2_SERVICE_USER}:$(hy2_svc_group) 644/600)"
     if hy2_cert_renewal_dir "$crt_src"; then
-        CERT_INSTALL_WARN+="源证书位于续期目录 $(dirname "$crt_src"): 副本不随续期更新，续期后需重新复制/重建节点（想自动跟随请用 --cert-mode link）; "
+        CERT_INSTALL_WARN+="源证书位于续期目录 $(dirname "$crt_src"): 副本由 hy2-cert-sync.timer 自动同步续期并重启节点; "
     fi
     cert_meta_write "$CERT_INSTALL_NAME" copy "$crt_src" "$key_src" "$crt_dst" "$key_dst" "$domain"
+    cert_sync_install_timer || CERT_INSTALL_WARN+="证书续期 timer 安装失败; "
+    CERT_INSTALL_NOTE+="；续期跟随: hy2-cert-sync.timer 每日同步副本并重启节点"
     return 0
 }
 
@@ -6046,6 +6198,7 @@ uninstall_hysteria() {
     systemctl disable hysteria-server.service 2>/dev/null
     systemctl stop hysteria-client.service 2>/dev/null
     systemctl disable hysteria-client.service 2>/dev/null
+    cert_sync_remove_timer
     systemctl stop $RELAY_SERVICE 2>/dev/null
     systemctl disable $RELAY_SERVICE 2>/dev/null
     rm -f /etc/systemd/system/$RELAY_SERVICE
@@ -7512,7 +7665,9 @@ print(d.get("range") or "")' 2>/dev/null)
 # 证书清单（只读；唯一实现: 原生CLI server certs）
 cert_list_menu() {
     panel_cli_run server certs
-    print_info "  说明: copy=副本(续期后可能变旧) / link=直引(源文件更新即生效); stale=true 表示副本已落后于源"
+    print_info "  续期跟随状态 (服务用户=$HY2_SERVICE_USER, timer=hy2-cert-sync.timer 每日检查):"
+    cert_sync_status_json
+    print_info "  说明: link=直引源文件续期自动跟随+timer 重启节点 / copy=timer 自动同步副本+重启; stale=true 表示副本已落后于源(下次 timer 同步)"
 }
 
 # 单节点导出统一入口 (T-044: 原 6/9/10 合并, 只问 IPv4 还是 IPv6)
@@ -12191,6 +12346,10 @@ hy2_machine_uninstall() {
         "$unit_dir/hysteria-server@.service"
         "$unit_dir/hysteria-client.service"
         "$unit_dir/hysteria-relayclient.service"
+        "$unit_dir/hy2-cert-sync.service"
+        "$unit_dir/hy2-cert-sync.timer"
+        "$unit_dir/hysteria-server.service.d/10-catmi-service-user.conf"
+        "$unit_dir/hysteria-server@.service.d/10-catmi-service-user.conf"
     )
     local -a rm_paths=()
     local p
@@ -20593,6 +20752,14 @@ _hy2cli_server() {
     nodes)  _hy2cli_cmd_server_nodes ;;
     doctor) _hy2cli_cmd_server_doctor "$@" ;;
     certs)  _hy2cli_cmd_server_certs ;;
+    cert)
+      local cop="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$cop" in
+        sync) if cert_sync_run; then _hy2cli_emit "$CERT_SYNC_JSON" "ok"; else _json_fail CERT_SYNC_FAILED "证书续期同步有失败项, 见 data 与 cert-sync.log" "$CERT_SYNC_JSON" 1; fi ;;
+        sync-status|status) _hy2cli_emit "$(cert_sync_status_json)" "ok" ;;
+        sync-install) cert_sync_install_timer && _hy2cli_emit "{\"timer\":\"hy2-cert-sync.timer\",\"service_user\":\"$HY2_SERVICE_USER\"}" "ok" || _json_fail INTERNAL "timer 安装失败" "null" 1 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server cert $cop (sync|sync-status|sync-install)" "null" 2 ;;
+      esac ;;
     auth)   # 只读: 节点 auth.userpass 的用户名 (server auth users list)
       local aop="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$aop" in

@@ -41,7 +41,7 @@ rc=$?
 eq "auto 不可达降级 copy 成功" "$rc" "0"
 eq "CERT_MODE=copy" "${CERT_MODE:-}" "copy"
 has "明说自动降级" "${CERT_INSTALL_NOTE:-}" "已自动降级为复制(copy)"
-has "明说不跟随续期" "${CERT_INSTALL_NOTE:-}" "不跟随续期"
+has "明说 timer 跟随续期" "${CERT_INSTALL_NOTE:-}" "自动跟随续期"
 [[ -f "$CERT_PATH" && ! -L "$CERT_PATH" ]] && ok "证书副本是普通文件非链接" || bad "证书副本形态不对: $CERT_PATH"
 [[ -f "$KEY_PATH" && ! -L "$KEY_PATH" ]] && ok "私钥副本是普通文件非链接" || bad "私钥副本形态不对: $KEY_PATH"
 eq "证书副本 mode 644" "$(stat -c %a "$CERT_PATH")" "644"

@@ -261,6 +261,12 @@ if [[ "$SKIP_KERNEL" -eq 0 ]]; then
 fi
 # 无论内核新装/已存在/跳过: 样本占位残留一律隔离自愈(真节点不动)
 hy2_quarantine_placeholder_default
+# 2.3.2: 服务保持 hysteria 普通用户 + copy 证书 timer 自动同步续期 (每日低频)。
+if [[ "$HY2_UNIT_DIR" == "/etc/systemd/system" && "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; then
+    INSTALL_DIR="$HY2_INSTALL_ROOT" HY2_ETC="$HY2_ETC" bash "$HY2_INSTALL_ROOT/hy2-panel-b.sh" --json server cert sync-install >/dev/null 2>&1 \
+        && print_info "证书续期 timer (hy2-cert-sync.timer, 每日低频) 已安装" \
+        || print_warn "证书续期 timer 安装失败, 建节点时会自动重试"
+fi
 
 print_info "install done"
 if [[ -z "$ROLE" ]]; then
