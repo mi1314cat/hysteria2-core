@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.7 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.8 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -3520,6 +3520,16 @@ except Exception:
     print(raw)' >&2
         return "$rc"
     fi
+    # 成功也不能吞警告: fail-open 切直连等 ⚠ 必须当场给用户看, 不假装走 WARP
+    printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read().strip().splitlines()[-1])
+    for w in ((d.get("data") or {}).get("warp") or {}).get("warnings") or []:
+        if "⚠" in w:
+            print("  " + w)
+except Exception:
+    pass' >&2
     return 0
 }
 

@@ -102,6 +102,29 @@ class WarpPanelTest(unittest.TestCase):
                 warp.rotate_warp(self.env)
         self.assertEqual(cm.exception.code, "WARP_NOT_INSTALLED")
 
+    def test_actual_egress_off_warns_not_warp(self):
+        # probe 口强制 WARP 显示 on, 但 feeder 实际口 warp=off
+        # (fail-open 切直连) 时必须警告, 不能只显示 WARP IP 假装生效
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe",
+                               side_effect=self._probe("198.51.100.7")), \
+             mock.patch.object(warp, "_trace_probe_socks", return_value={
+                 "ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                 "colo": "NRT", "error": None, "checked_at": "t"}):
+            st = warp.status_data(self.env)
+        self.assertEqual(st["egress"]["actual_warp"], "off")
+        self.assertTrue(any("实际出口不是 WARP" in w
+                            for w in st["warnings"]))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            warp.print_warp_status(st)
+        self.assertIn("标记节点实际出口 IP: 203.0.113.9", buf.getvalue())
+        self.assertIn("不是 WARP，当前走直连", buf.getvalue())
+
     def test_cli_rotate_parser(self):
         args = warp.build_parser().parse_args(["rotate", "--json"])
         self.assertEqual(args.action, "rotate")

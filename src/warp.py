@@ -1157,13 +1157,41 @@ def _trace_probe(env, proxy_port=None):
                 "error": f"{type(ex).__name__}: {ex}"[:200],
                 "checked_at": _now()}
 
+def _trace_probe_socks(env, socks_port):
+    """经 feeder socks 口实测节点实际出口（fail-open 切直连时这里是
+    warp=off；probe 口强制 WARP 测不到这点，状态页不能只看 probe）。"""
+    if env.e.get("HY2_WARP_PROBE") == "0":
+        return {"ip": None, "warp": None, "loc": None, "colo": None,
+                "error": "探测已关 (HY2_WARP_PROBE=0)", "checked_at": _now()}
+    curl = shutil.which("curl")
+    if not curl:
+        return {"ip": None, "warp": None, "loc": None, "colo": None,
+                "error": "无 curl，未实测实际出口", "checked_at": _now()}
+    try:
+        r = subprocess.run(
+            [curl, "-fsS", "--max-time", "10", "-x",
+             f"socks5h://127.0.0.1:{socks_port}", TRACE_URL],
+            capture_output=True, text=True, timeout=15)
+        kv = dict(line.split("=", 1) for line in r.stdout.splitlines()
+                  if "=" in line)
+        if r.returncode != 0 or not kv.get("ip"):
+            raise ValueError((r.stderr or "trace 无 ip 字段").strip()[-150:])
+        return {"ip": kv["ip"], "warp": kv.get("warp"),
+                "loc": kv.get("loc"), "colo": kv.get("colo"),
+                "error": None, "checked_at": _now()}
+    except Exception as ex:
+        return {"ip": None, "warp": None, "loc": None, "colo": None,
+                "error": f"{type(ex).__name__}: {ex}"[:200],
+                "checked_at": _now()}
+
 def egress_data(env, data, info, feeder):
     """当前 WARP IP / 原出口 IP / 上次 IP。实测成功才更新持久化记录：
     current 与记录不同时旧值降为 previous（rotate 前后对比靠它）。"""
     hist = dict(data.get("ip_history") or {})
-    warp_probe = direct_probe = None
+    warp_probe = direct_probe = actual_probe = None
     if info["installed"] and info["registered"] and feeder.get("running"):
         warp_probe = _trace_probe(env, data["probe_port"])
+        actual_probe = _trace_probe_socks(env, data["feeder_port"])
     direct_probe = _trace_probe(env)
     changed = False
     if warp_probe and warp_probe["ip"]:
@@ -1187,6 +1215,12 @@ def egress_data(env, data, info, feeder):
             "warp_loc": (warp_probe or {}).get("loc"),
             "warp_colo": (warp_probe or {}).get("colo"),
             "warp_probe_error": (warp_probe or {}).get(
+                "error", "feeder 未运行，未实测"),
+            "actual_ip": (actual_probe or {}).get("ip"),
+            "actual_warp": (actual_probe or {}).get("warp"),
+            "actual_loc": (actual_probe or {}).get("loc"),
+            "actual_colo": (actual_probe or {}).get("colo"),
+            "actual_probe_error": (actual_probe or {}).get(
                 "error", "feeder 未运行，未实测"),
             "direct_ip": direct_probe.get("ip"),
             "direct_probe_error": direct_probe.get("error"),
@@ -1255,6 +1289,18 @@ def status_data(env):
     if data["landing_failover"]:
         warnings.append("landing-failover 默认开但 HY2 不支持落地故障切 WARP"
                         "（开启明确报错）；落地优先本身生效，落地坏时不通不泄漏")
+    feeder = feeder_status(env, data)
+    egress = egress_data(env, data, info, feeder)
+    if marked and egress.get("actual_warp") == "off":
+        warnings.append(
+            "⚠ 标记节点实际出口不是 WARP（实测 warp=off，当前走直连）："
+            "多为 WARP 连不上被 fail-open 切回直连，或 feeder 未生效；"
+            "查 journalctl -u hy2-warp-feeder 与 WARP 管理页实际出口行")
+    elif marked and not egress.get("actual_ip"):
+        warnings.append(
+            "⚠ 标记节点实际出口未测到（"
+            + str(egress.get("actual_probe_error") or "未知")
+            + "），不能确认已走 WARP")
     return {**info, "enabled": bool(marked or data["domains"]
                                     or data["landing_nodes"]),
             "nodes": nodes, "marked_nodes": marked, "pending_nodes": pending,
@@ -1265,9 +1311,8 @@ def status_data(env):
             "landing_failover_supported": False,
             "auto_install": effective_auto_install(env, data),
             "state_path": str(env.state_path),
-            "feeder": feeder_status(env, data),
-            "egress": egress_data(env, data, info,
-                                  feeder_status(env, data)),
+            "feeder": feeder,
+            "egress": egress,
             "watchdog": watchdog_status(env), "warnings": warnings}
 
 
@@ -1543,6 +1588,12 @@ def print_warp_status(st):
              + (f"，{eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
              + "）" if eg.get("warp_ip") else
              f"（{eg.get('warp_probe_error') or '未实测'}）"))
+    if st.get("marked_nodes"):
+        print(f" 标记节点实际出口 IP: {eg.get('actual_ip') or '未测到'}"
+              + (f"（warp={eg['actual_warp']}）" if eg.get("actual_ip") else
+                 f"（{eg.get('actual_probe_error') or '未实测'}）")
+              + ("  ⚠ 不是 WARP，当前走直连" if eg.get("actual_warp") == "off"
+                 else ""))
     print(f" 上次 WARP 出口 IP: {eg.get('previous_warp_ip') or '无记录'}")
     print(f" 原出口 IP（直连）: {eg.get('direct_ip') or '未测到'}")
     lr = eg.get("last_rotate") or {}
