@@ -167,7 +167,7 @@ run_case() { # name inputs marker cmd...
 # ---- 静态: 分享入口显眼 + 版本 ----
 grep -q "12.*分享服务管理" "$PANEL" && grep -q "12. 分享服务管理" "$PANEL" \
   && ok "分享入口: 服务端12 + 多节点12" || bad "分享入口缺失"
-[[ "$(cat "$REPO/VERSION")" == "2.3.16" ]] && ok "VERSION 2.3.16" || bad "VERSION 未 bump"
+[[ "$(cat "$REPO/VERSION")" == "2.3.17" ]] && ok "VERSION 2.3.17" || bad "VERSION 未 bump"
 grep -q "src/share_client.py:644" "$PANEL" && ok "share_client.py 进分发清单" || bad "share_client.py 不在分发清单"
 
 # ---- 导出探测: 多源/手动校验单元 ----

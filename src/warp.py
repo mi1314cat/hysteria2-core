@@ -728,9 +728,11 @@ def build_feeder_config(data, provider):
             if ob.get("tag") == "warp-direct-v4" or ob.get("type") == "direct":
                 ob["domain_resolver"] = {"server": "local",
                                          "strategy": "ipv4_only"}
-                # fail-open 直连强制 IPv4: 拨号策略锁 ipv4_only, 摘掉片段
-                # 可能带的 v6 绑定, 域名/字面目标都不得走服务器 IPv6 暴露
-                ob["network_strategy"] = "ipv4_only"
+                # fail-open 直连强制 IPv4 靠 domain_resolver ipv4_only +
+                # 全局 ip_version=6 reject (RN 实测成立); sing-box 1.14
+                # direct 出站无 network_strategy 字段, 写了 check 失败
+                # feeder 起不来 (2.3.17 P0)。摘片段可能带的 v6 绑定。
+                ob.pop("network_strategy", None)
                 ob.pop("inet6_bind_address", None)
             outbounds.append(ob)
         if not any(o.get("tag") == "warp-fallback" for o in outbounds):
@@ -738,7 +740,6 @@ def build_feeder_config(data, provider):
                             "warp-core sing-box route 片段缺 warp-fallback selector")
     else:
         outbounds.append({"type": "direct", "tag": "warp-direct-v4",
-                          "network_strategy": "ipv4_only",
                           "domain_resolver": {"server": "local",
                                               "strategy": "ipv4_only"}})
     dns_servers = []

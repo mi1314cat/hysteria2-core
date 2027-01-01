@@ -107,8 +107,9 @@ class Fed001WarpTest(unittest.TestCase):
         self.assertEqual(direct["domain_resolver"],
                          {"server": "local", "strategy": "ipv4_only"})
         self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
-        # 2.3.16 fail-open 直连强制 IPv4
-        self.assertEqual(direct["network_strategy"], "ipv4_only")
+        # 2.3.17: sing-box 1.14 direct 无 network_strategy, 写了 check
+        # 失败 feeder 起不来; 直连 IPv4 靠 resolver + 全局 v6 reject
+        self.assertNotIn("network_strategy", direct)
         self.assertNotIn("inet6_bind_address", direct)
         self.assertEqual(cfg["route"]["default_domain_resolver"],
                          {"server": "local", "strategy": "ipv4_only"})
