@@ -25,6 +25,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 META = {"schema": 1, "project": "hysteria2"}
@@ -130,7 +132,7 @@ def default_state():
             "fail_open": True, "landing_failover": True,
             "auto_install": True, "landing_nodes": {},
             "feeder_port": 19093, "probe_port": 19094, "clash_port": 19095,
-            "clash_secret": ""}
+            "clash_secret": "", "ip_history": {}}
 
 
 def normalize_domain(raw):
@@ -249,6 +251,8 @@ def normalize_state(data, env=None):
                                 if x not in out["landing_nodes"]
                                 and x not in out["marked_nodes"]]
         out["clash_secret"] = str(data.get("clash_secret") or "")
+        hist = data.get("ip_history") or {}
+        out["ip_history"] = hist if isinstance(hist, dict) else {}
         for k in ("feeder_port", "probe_port", "clash_port"):
             try:
                 v = int(data.get(k) or out[k])
@@ -1116,6 +1120,117 @@ def _masked_landing(data):
             for k, v in data["landing_nodes"].items()}
 
 
+
+# ------------------------------------------------------------------ 出口 IP
+TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _trace_probe(env, proxy_port=None):
+    """trace 实测出口；proxy_port 给定时经 feeder probe 口（强制 WARP 出站）。
+    失败如实回 ip=None+error，不拿旧值冒充当前。"""
+    if env.e.get("HY2_WARP_PROBE") == "0":
+        return {"ip": None, "warp": None, "loc": None, "colo": None,
+                "error": "探测已关 (HY2_WARP_PROBE=0)", "checked_at": _now()}
+    try:
+        if proxy_port:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+                {"http": f"http://127.0.0.1:{proxy_port}",
+                 "https": f"http://127.0.0.1:{proxy_port}"}))
+        else:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(TRACE_URL,
+                                     headers={"User-Agent": "hy2-warp/1"})
+        with opener.open(req, timeout=8) as r:
+            body = r.read().decode("utf-8", "replace")
+        kv = dict(line.split("=", 1) for line in body.splitlines()
+                  if "=" in line)
+        if not kv.get("ip"):
+            raise ValueError("trace 无 ip 字段")
+        return {"ip": kv["ip"], "warp": kv.get("warp"),
+                "loc": kv.get("loc"), "colo": kv.get("colo"),
+                "error": None, "checked_at": _now()}
+    except Exception as ex:
+        return {"ip": None, "warp": None, "loc": None, "colo": None,
+                "error": f"{type(ex).__name__}: {ex}"[:200],
+                "checked_at": _now()}
+
+def egress_data(env, data, info, feeder):
+    """当前 WARP IP / 原出口 IP / 上次 IP。实测成功才更新持久化记录：
+    current 与记录不同时旧值降为 previous（rotate 前后对比靠它）。"""
+    hist = dict(data.get("ip_history") or {})
+    warp_probe = direct_probe = None
+    if info["installed"] and info["registered"] and feeder.get("running"):
+        warp_probe = _trace_probe(env, data["probe_port"])
+    direct_probe = _trace_probe(env)
+    changed = False
+    if warp_probe and warp_probe["ip"]:
+        if hist.get("current_warp_ip") not in (None, warp_probe["ip"]):
+            hist["previous_warp_ip"] = hist["current_warp_ip"]
+        hist["current_warp_ip"] = warp_probe["ip"]
+        hist["warp_checked_at"] = warp_probe["checked_at"]
+        changed = True
+    if direct_probe and direct_probe["ip"]:
+        hist["direct_ip"] = direct_probe["ip"]
+        hist["direct_checked_at"] = direct_probe["checked_at"]
+        changed = True
+    if changed and env.state_path.exists():
+        data["ip_history"] = hist
+        try:
+            save_state(env, data)
+        except Exception:
+            pass
+    return {"warp_ip": (warp_probe or {}).get("ip"),
+            "warp_on": (warp_probe or {}).get("warp"),
+            "warp_loc": (warp_probe or {}).get("loc"),
+            "warp_colo": (warp_probe or {}).get("colo"),
+            "warp_probe_error": (warp_probe or {}).get(
+                "error", "feeder 未运行，未实测"),
+            "direct_ip": direct_probe.get("ip"),
+            "direct_probe_error": direct_probe.get("error"),
+            "previous_warp_ip": hist.get("previous_warp_ip"),
+            "last_known_warp_ip": hist.get("current_warp_ip"),
+            "last_rotate": hist.get("last_rotate"),
+            "checked_at": _now()}
+
+def rotate_warp(env, no_restart=False):
+    """换 WARP 出口 IP：记旧 IP -> warp-core rotate -> 重建 feeder -> 复测对比。"""
+    data = load_state(env)
+    info = detect(env)
+    if not (info["installed"] and info["registered"]):
+        raise WarpError("WARP_NOT_INSTALLED",
+                        "warp-core 未安装/未注册，先启用 WARP 标记或 ensure",
+                        EXIT_MISSING)
+    before = egress_data(env, data, info, feeder_status(env, data))
+    before_ip = before["warp_ip"] or before["last_known_warp_ip"]
+    result = _warp_json(env, ["rotate"], 300)
+    # rotate 换了账号/endpoint，feeder 配置必须重建才吃新出口
+    report = {}
+    if is_active(data):
+        report = apply_state(env, data, no_restart=no_restart)
+        data = load_state(env)
+    after = egress_data(env, data, detect(env), feeder_status(env, data))
+    hist = dict(data.get("ip_history") or {})
+    if before_ip:
+        hist["previous_warp_ip"] = before_ip
+    hist["last_rotate"] = {"before_ip": before_ip,
+                           "after_ip": after["warp_ip"], "at": _now(),
+                           "changed": bool(before_ip and after["warp_ip"]
+                                           and before_ip != after["warp_ip"])}
+    data["ip_history"] = hist
+    save_state(env, data)
+    after["previous_warp_ip"] = hist.get("previous_warp_ip")
+    after["last_rotate"] = hist["last_rotate"]
+    msg = (f"WARP 出口 IP: {before_ip or '未知'} -> "
+           f"{after['warp_ip'] or '复测失败'}"
+           + ("（已变化）" if hist["last_rotate"]["changed"]
+              else "（未变化或复测未确认）"))
+    return msg, {"before_ip": before_ip, "after_ip": after["warp_ip"],
+                 "changed": hist["last_rotate"]["changed"],
+                 "egress": after, "rotate": result, "apply": report}
+
 def status_data(env):
     data = load_state(env)
     info = detect(env)
@@ -1151,6 +1266,8 @@ def status_data(env):
             "auto_install": effective_auto_install(env, data),
             "state_path": str(env.state_path),
             "feeder": feeder_status(env, data),
+            "egress": egress_data(env, data, info,
+                                  feeder_status(env, data)),
             "watchdog": watchdog_status(env), "warnings": warnings}
 
 
@@ -1176,6 +1293,9 @@ def cmd_warp(env, args):
     if action == "status":
         d = status_data(env)
         return EXIT_OK, "OK", "；".join(d["warnings"]) or "ok", d
+    if action == "rotate":
+        msg, d = rotate_warp(env, no_restart=no_restart)
+        return EXIT_OK, "OK", msg, d
     if action == "ensure":
         d = ensure(env)
         return EXIT_OK, "OK", f"warp-core 已就绪 {d.get('version') or ''}", d
@@ -1384,7 +1504,7 @@ def cmd_warp(env, args):
     raise WarpError("INVALID_ARGUMENT",
                     "warp 需要 status|ensure|mark|landing|domain|fail-open|"
                     "landing-failover|auto-install|cleanup|uninstall-check|"
-                    "watchdog|menu", EXIT_USAGE)
+                    "watchdog|rotate|menu", EXIT_USAGE)
 
 
 def prune_node(env, name):
@@ -1406,21 +1526,49 @@ def prune_node(env, name):
     return {"pruned": True, **report}
 
 
+def _yn(v):
+    return "是" if v else "否"
+
+def _onoff(v):
+    return "开" if v else "关"
+
+def print_warp_status(st):
+    eg = st.get("egress") or {}
+    print("\nWARP 管理")
+    print(f" 状态: {'已安装' if st['installed'] else '未安装'} · "
+          f"{'已注册' if st['registered'] else '未注册'} · "
+          f"{'已启用' if st['enabled'] else '未启用'}")
+    print(f" 当前 WARP 出口 IP: {eg.get('warp_ip') or '未测到'}"
+          + (f"（warp={eg['warp_on']}"
+             + (f"，{eg['warp_loc']}/{eg['warp_colo']}" if eg.get("warp_loc") else "")
+             + "）" if eg.get("warp_ip") else
+             f"（{eg.get('warp_probe_error') or '未实测'}）"))
+    print(f" 上次 WARP 出口 IP: {eg.get('previous_warp_ip') or '无记录'}")
+    print(f" 原出口 IP（直连）: {eg.get('direct_ip') or '未测到'}")
+    lr = eg.get("last_rotate") or {}
+    if lr:
+        print(f" 上次换 IP: {lr.get('before_ip') or '?'} -> "
+              f"{lr.get('after_ip') or '?'}（{lr.get('at') or ''}）")
+    print(f" 走 WARP 的节点: {', '.join(st['marked_nodes']) or '无'}")
+    if st.get("pending_nodes"):
+        print(f" 待定节点（当前直连）: {', '.join(st['pending_nodes'])}")
+    print(f" 走 WARP 的域名: {', '.join(st['domains']) or '无'}")
+    print(f" 落地节点: {', '.join(sorted(st['landing_nodes'])) or '无'}")
+    print(f" WARP 坏时回直连: {_onoff(st['fail_open'])} · "
+          f"自动安装: {_onoff(st['auto_install'])} · "
+          f"转发进程: {'运行中' if st['feeder']['running'] else '未运行'} · "
+          f"健康监测: {'运行中' if st['watchdog']['running'] else '未运行'}")
+    for w in st["warnings"]:
+        print(f" 提示: {w}")
+
 def warp_menu(env):
     while True:
         st = status_data(env)
-        print("\nWARP 管理（warp-core 可选增强）")
-        print(f" 已安装={st['installed']} 已注册={st['registered']} "
-              f"启用={st['enabled']} 标记={st['marked_nodes']} "
-              f"域名={st['domains']} 落地={sorted(st['landing_nodes'])} "
-              f"fail-open={st['fail_open']} 自动安装={st['auto_install']} "
-              f"feeder={st['feeder']['running']} "
-              f"watchdog={st['watchdog']['running']}")
-        for w in st["warnings"]:
-            print(f" 提示: {w}")
-        print(" 1 状态  2 标记节点  3 取消标记  4 添加域名  5 删除域名")
-        print(" 6 设置落地(socks5)  7 取消落地  8 fail-open 开关")
-        print(" 9 自动安装开关  10 卸载检查  11 清理引用回直连  0 返回")
+        print_warp_status(st)
+        print(" 1 刷新状态/IP  2 换 WARP 出口 IP  3 标记节点走 WARP  4 取消标记")
+        print(" 5 添加域名走 WARP  6 删除域名  7 设置落地(socks5)  8 取消落地")
+        print(" 9 WARP坏时回直连 开关  10 自动安装 开关  11 卸载检查")
+        print(" 12 清理全部引用回直连  0 返回")
         try:
             choice = input("请选择: ").strip()
         except EOFError:
@@ -1435,25 +1583,30 @@ def warp_menu(env):
             if choice in ("0", "q", "exit"):
                 return EXIT_OK
             elif choice == "1":
-                print(json.dumps(st, ensure_ascii=False, indent=2))
-            elif choice in ("2", "3"):
+                continue
+            elif choice == "2":
+                if input("确认换 WARP 出口 IP? [y/N]: ").strip().lower() == "y":
+                    run("rotate")
+                else:
+                    print("已取消")
+            elif choice in ("3", "4"):
                 run("mark", input("节点名: ").strip(),
-                    "on" if choice == "2" else "off")
-            elif choice in ("4", "5"):
+                    "on" if choice == "3" else "off")
+            elif choice in ("5", "6"):
                 run("domain", input("域名: ").strip(),
-                    "add" if choice == "4" else "remove")
-            elif choice == "6":
+                    "add" if choice == "5" else "remove")
+            elif choice == "7":
                 node = input("节点名: ").strip()
                 run("landing", node, input("落地 socks5 host:port: ").strip())
-            elif choice == "7":
+            elif choice == "8":
                 run("landing", input("节点名: ").strip(), "off")
-            elif choice in ("8", "9"):
-                cur = st["fail_open"] if choice == "8" else st["auto_install"]
-                run("fail-open" if choice == "8" else "auto-install", "",
+            elif choice in ("9", "10"):
+                cur = st["fail_open"] if choice == "9" else st["auto_install"]
+                run("fail-open" if choice == "9" else "auto-install", "",
                     "off" if cur else "on")
-            elif choice == "10":
-                run("uninstall-check")
             elif choice == "11":
+                run("uninstall-check")
+            elif choice == "12":
                 if input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
                     run("cleanup")
                 else:
@@ -1473,7 +1626,7 @@ def build_parser():
     p.add_argument("--no-restart", action="store_true",
                    help="只写配置不重启节点（测试/批量）")
     sub = p.add_subparsers(dest="action")
-    for name in ("status", "ensure", "cleanup", "uninstall-check", "menu"):
+    for name in ("status", "ensure", "cleanup", "uninstall-check", "rotate", "menu"):
         sub.add_parser(name)
     sp = sub.add_parser("mark")
     sp.add_argument("target"); sp.add_argument("value", choices=["on", "off"])
@@ -1512,7 +1665,7 @@ def main(argv=None, env=None):
         if not args.action:
             raise WarpError("INVALID_ARGUMENT",
                             "warp 需要 status|ensure|mark|landing|domain|"
-                            "fail-open|landing-failover|auto-install|cleanup|"
+                            "fail-open|landing-failover|auto-install|cleanup|rotate|"
                             "uninstall-check|watchdog|menu", EXIT_USAGE)
         if args.action == "menu":
             return warp_menu(env)

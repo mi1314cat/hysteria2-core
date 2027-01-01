@@ -212,7 +212,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.2 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.3.4 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -2924,7 +2924,30 @@ EOF
     [[ -n "$ech_param" ]] && link="${link}&${ech_param}"
     link="${link}#${name}"
     echo "$link" > "$outl"
-    printf "导出完成: %s\n        %s\n" "$outc" "$outl"
+    print_node_delivery "$name"
+}
+
+# 完成即交付 (UX 原则, 见 ~/workspace/ux-lessons.md): 建完/导出完直接打印
+# 用户下一步要用的正文 (分享链接 + 客户端配置), 文件路径只作下方附注,
+# 不让用户自己 cat。菜单完成页与查看页共用; CLI 在 JSON 里带正文 (见 create)。
+print_node_delivery() {
+    local n="$1" d="${NODES_OUT_DIR}/$1"
+    echo ""
+    echo "==================== 节点 $n 客户端交付 (直接复制给客户端) ===================="
+    if [[ -f "${d}/share.txt" ]]; then
+        echo "分享链接:"
+        cat "${d}/share.txt"
+    else
+        print_warning "分享链接尚未生成 (先执行导出)"
+    fi
+    if [[ -f "${d}/client.yaml" ]]; then
+        echo ""
+        echo "客户端配置 (client.yaml):"
+        cat "${d}/client.yaml"
+    fi
+    echo ""
+    echo "  文件保存在: ${d}/client.yaml"
+    echo "              ${d}/share.txt"
 }
 
 node_export_all() {
@@ -3692,8 +3715,7 @@ node_add() {
         print_info "修正问题后可在『多节点管理 3.节点 启停』里再次启动"
     else
         echo "  出口      : $(hy2_egress_label "$name")"
-        echo "  客户端配置: ${NODES_OUT_DIR}/${name}/client.yaml"
-        echo "  分享链接  : ${NODES_OUT_DIR}/${name}/share.txt"
+        print_node_delivery "$name"
     fi
 }
 # (配置/链接路径在 validate 失败时已单独提示错误; 不静默覆盖)
@@ -4024,16 +4046,10 @@ node_show_client() {
     local n; n=$(node_pick) || return
     ensure_node_dirs
     local d="${NODES_OUT_DIR}/${n}"
-    if [[ -f "${d}/client.yaml" ]]; then
-        echo "==================== 节点 $n 客户端配置 (client.yaml) ===================="
-        cat "${d}/client.yaml"
+    if [[ -f "${d}/client.yaml" || -f "${d}/share.txt" ]]; then
+        print_node_delivery "$n"
     else
         print_warning "$n 尚未导出过; 先执行菜单 5 一键导出"
-    fi
-    if [[ -f "${d}/share.txt" ]]; then
-        echo ""
-        echo "分享链接:"
-        cat "${d}/share.txt"
     fi
 }
 
@@ -7868,8 +7884,7 @@ one_click_deploy() {
     echo ""
     print_info "部署完成。默认节点配置: $cfg (listen/masquerade 以该文件为准)"
     if [[ -f "${NODES_OUT_DIR}/default/share.txt" ]]; then
-        print_info "客户端配置: ${NODES_OUT_DIR}/default/client.yaml"
-        print_info "分享链接  : ${NODES_OUT_DIR}/default/share.txt (节点管理 → 6 也可查看)"
+        print_node_delivery default
     else
         print_info "客户端分享链接请在 节点管理 → 导出 中获取"
     fi
@@ -11279,7 +11294,11 @@ hy2_machine_node_create() {
         return "$rc"
     fi
     firewall_node_check "$name" "$PORT" "${NI_HOP:-}"
-    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"listen\":$(hy2_json_str "$NI_LISTEN"),\"listen_host\":$(hy2_json_str "$NI_LISTEN_HOST"),\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_mode\":$(hy2_json_str "$NI_ECH_MODE"),\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"ech_config_list\":$(hy2_json_str "$NI_ECH_CONFIG"),\"ech_dns_verified\":$NI_ECH_DNS_VERIFIED,\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"firewall\":$FW_CHECK_JSON,\"client_yaml\":$(hy2_json_str "$NI_CLIENT")}"
+    # 完成即交付: JSON 直接带分享链接与客户端配置正文, 路径只作附注字段
+    local _share_url="" _client_cfg=""
+    [[ -f "${NODES_OUT_DIR}/${name}/share.txt" ]] && _share_url=$(cat "${NODES_OUT_DIR}/${name}/share.txt")
+    [[ -f "$NI_CLIENT" ]] && _client_cfg=$(cat "$NI_CLIENT")
+    hy2_machine_emit "{\"ok\":true,\"created\":true,\"started\":false,\"name\":$(hy2_json_str "$name"),\"file\":$(hy2_json_str "$NI_FILE"),\"cert\":$(hy2_json_str "$NI_CERT"),\"key\":$(hy2_json_str "$NI_KEY"),\"sni\":$(hy2_json_str "$NI_SNI"),\"port\":$PORT,\"listen\":$(hy2_json_str "$NI_LISTEN"),\"listen_host\":$(hy2_json_str "$NI_LISTEN_HOST"),\"hop\":$(hy2_json_str "$NI_HOP"),\"obfs\":$([[ -n "$obfs" ]] && echo true || echo false),\"ech\":$NI_ECH,\"ech_mode\":$(hy2_json_str "$NI_ECH_MODE"),\"ech_public_name\":$(hy2_json_str "$NI_ECH_PUB"),\"ech_config_list\":$(hy2_json_str "$NI_ECH_CONFIG"),\"ech_dns_verified\":$NI_ECH_DNS_VERIFIED,\"congestion\":$(hy2_json_str "$NI_CONGESTION"),\"bbr_profile\":$(hy2_json_str "$NI_BBR_PROFILE"),\"cert_mode\":$(hy2_json_str "$NI_CERT_MODE"),\"cert_source\":$(hy2_json_str "$NI_CERT_SOURCE"),\"cert_note\":$(hy2_json_str "$NI_CERT_NOTE"),\"cert_warn\":$(hy2_json_str "$NI_CERT_WARN"),\"bandwidth\":$(hy2_json_str "$NI_BW"),\"unit\":$(hy2_json_str "$NI_UNIT"),\"unit_template\":$NI_UNIT_TEMPLATE,\"validated\":true,\"firewall\":$FW_CHECK_JSON,\"client_yaml\":$(hy2_json_str "$NI_CLIENT"),\"share_url\":$(hy2_json_str "$_share_url"),\"client_config\":$(hy2_json_str "$_client_cfg")}"
     return 0
 }
 
@@ -13653,8 +13672,16 @@ cmds = {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
         "options": [], "readonly": True, "root_required": False,
         "restarts_service": False,
-        "note": "warp-core 安装/注册/标记/域名/落地/feeder/watchdog 状态；没装时"
+        "note": "warp-core 安装/注册/标记/域名/落地/feeder/watchdog 状态，含 egress"
+                " 当前 WARP 出口 IP（trace 实测 warp=on）/原出口 IP/上次 IP/上次换 IP；没装时"
                 " warnings 明确提示未安装、建节点正常走原出口，不假成功。",
+    },
+    "warp.rotate": {
+        "supported": True, "since": 21, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "note": "换 WARP 出口 IP：记旧 IP→warp-core rotate→重建 feeder→trace 复测，"
+                "回执 before_ip/after_ip/changed 与 egress 新旧对比；"
+                "未安装/未注册明确 WARP_NOT_INSTALLED 不假成功。",
     },
     "warp.ensure": {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
@@ -20752,6 +20779,12 @@ _hy2cli_server() {
     nodes)  _hy2cli_cmd_server_nodes ;;
     doctor) _hy2cli_cmd_server_doctor "$@" ;;
     certs)  _hy2cli_cmd_server_certs ;;
+    warp)   # server warp status|rotate|... 与顶层 warp 同一实现 (src/warp.py)
+      if [[ "$JSON" == "1" ]]; then
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@" --json
+      else
+        python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src/warp.py" "$@"
+      fi ;;
     cert)
       local cop="${1:-}"; [[ $# -gt 0 ]] && shift || true
       case "$cop" in
@@ -24111,7 +24144,7 @@ _hy2_cli_main() {
       echo "      hy2-panel-b.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
       echo "      hy2-panel-b.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
       echo "      hy2-panel-b.sh share {ensure|create|list|revoke} [--all|--name N|--content-file F] [--format uri|mihomo|sing-box|hysteria] [--ttl 秒] [--max-uses N] [--token T] [--json]" >&2
-      echo "      hy2-panel-b.sh warp {status|ensure|mark <node> on/off|landing <node> <host:port>|off|domain add/remove/list|fail-open on/off|landing-failover on/off|auto-install on/off|cleanup|uninstall-check|watchdog|menu} [--json]" >&2
+      echo "      hy2-panel-b.sh warp {status|rotate|ensure|mark <node> on/off|landing <node> <host:port>|off|domain add/remove/list|fail-open on/off|landing-failover on/off|auto-install on/off|cleanup|uninstall-check|watchdog|menu} [--json]" >&2
       echo "      hy2-panel-b.sh server upgrade [--to latest|版本] [--allow-downgrade] [--reinstall] [--dry-run] [--from-file F]   # 内核升级: 备份→校验→预检→替换→重启→验证→失败自动回退" >&2
       if [[ "$CMD" == "-h" || "$CMD" == "--help" ]]; then
         if [[ "$JSON" == "1" ]]; then

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""WARP 管理页: 人话状态 / 当前+上次+原出口 IP / rotate 新旧对比。"""
+import io, json, os, sys, tempfile, unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+import warp
+
+
+class WarpPanelTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.env = warp.Env({"HY2_WARP_INSTALL_ROOT": str(root / "hy2"),
+                             "HY2_ETC": str(root / "etc"),
+                             "HY2_WARP_FEEDER_MODE": "off"})
+        self.env.install.mkdir(parents=True)
+        self.env.etc.mkdir(parents=True)
+        (self.env.etc / "hnode1.yaml").write_text("listen: :443\n")
+        data = warp.default_state()
+        data["marked_nodes"] = ["hnode1"]
+        warp.save_state(self.env, data)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _probe(self, warp_ip):
+        def fake(env, proxy_port=None):
+            if proxy_port:
+                return {"ip": warp_ip, "warp": "on", "loc": "JP",
+                        "colo": "NRT", "error": None, "checked_at": "t"}
+            return {"ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        return fake
+
+    def test_status_egress_and_human_menu(self):
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe",
+                               side_effect=self._probe("198.51.100.7")):
+            st = warp.status_data(self.env)
+        eg = st["egress"]
+        self.assertEqual(eg["warp_ip"], "198.51.100.7")
+        self.assertEqual(eg["warp_on"], "on")
+        self.assertEqual(eg["direct_ip"], "203.0.113.9")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            warp.print_warp_status(st)
+        out = buf.getvalue()
+        self.assertIn("当前 WARP 出口 IP: 198.51.100.7", out)
+        self.assertIn("上次 WARP 出口 IP:", out)
+        self.assertIn("原出口 IP（直连）: 203.0.113.9", out)
+        self.assertIn("走 WARP 的节点: hnode1", out)
+        self.assertNotIn("True", out)
+        self.assertNotIn("False", out)
+        self.assertNotIn("fail-open=", out)
+
+    def test_rotate_before_after_persisted(self):
+        ips = iter(["198.51.100.7", "198.51.100.99"])
+        # egress_data 调两次: rotate 前/后; 每次 warp+direct 两探针
+        seq = []
+        def fake(env, proxy_port=None):
+            if proxy_port:
+                ip = seq[0] if seq else "198.51.100.7"
+                return {"ip": ip, "warp": "on", "loc": "JP", "colo": "NRT",
+                        "error": None, "checked_at": "t"}
+            return {"ip": "203.0.113.9", "warp": "off", "loc": "JP",
+                    "colo": "NRT", "error": None, "checked_at": "t"}
+        seq.append("198.51.100.7")
+        def fake_rotate(env, args, timeout=60):
+            seq[0] = "198.51.100.99"
+            return {"rotated": True}
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": True, "registered": True, "binary": "x",
+                "version": "0.5.1", "home": "/tmp"}), \
+             mock.patch.object(warp, "feeder_status",
+                               return_value={"running": True}), \
+             mock.patch.object(warp, "_trace_probe", side_effect=fake), \
+             mock.patch.object(warp, "_warp_json", side_effect=fake_rotate), \
+             mock.patch.object(warp, "apply_state",
+                               return_value={"applied": True}):
+            msg, d = warp.rotate_warp(self.env)
+        self.assertEqual(d["before_ip"], "198.51.100.7")
+        self.assertEqual(d["after_ip"], "198.51.100.99")
+        self.assertTrue(d["changed"])
+        self.assertIn("198.51.100.7 -> 198.51.100.99", msg)
+        hist = warp.load_state(self.env)["ip_history"]
+        self.assertEqual(hist["previous_warp_ip"], "198.51.100.7")
+        self.assertEqual(hist["current_warp_ip"], "198.51.100.99")
+        self.assertTrue(hist["last_rotate"]["changed"])
+
+    def test_rotate_not_installed_honest(self):
+        with mock.patch.object(warp, "detect", return_value={
+                "installed": False, "registered": False, "binary": None,
+                "version": None, "home": "/tmp"}):
+            with self.assertRaises(warp.WarpError) as cm:
+                warp.rotate_warp(self.env)
+        self.assertEqual(cm.exception.code, "WARP_NOT_INSTALLED")
+
+    def test_cli_rotate_parser(self):
+        args = warp.build_parser().parse_args(["rotate", "--json"])
+        self.assertEqual(args.action, "rotate")
+
+
+if __name__ == "__main__":
+    unittest.main()
