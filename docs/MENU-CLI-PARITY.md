@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.4.8: 终端面板 UI 打磨（参照 sing-box-core）：主菜单清屏+catmi 横幅+状态块（面板/内核版本/节点数），服务端菜单清屏横幅+状态行，暂停统一「按回车键返回...」，Y/N 全明示回车结果，节点列表表头、交付页分区对齐。只改显示层。
 - 2.4.7: 提示文案统一明示回车结果（端口回车=随机、跳跃/混淆/ECH/bandwidth 回车=N）；清装验收主路径全过，分享服务 401 根因在 Share-Service 1.5.5 修。
 - 2.4.6: 修旧 sbcli 无 feeder 子命令整单失败（陈平 RN 实测）：先探 sbcli feeder 能力，不支持走 sing-box 二进制直启/自动拉取新版；所有 Y/N 提示明示回车默认值（回车=Y/N）；创建节点建完直接启动不再问。
 - 2.4.5: 修 IPv6 导出整批拒绝（陈平实测）：Mihomo server 裸 IPv6 引号（[] 只属 URI）、gecko obfs 全格式导出不再丢失（xray 明说不支持）、分享 public_base 真解析 proxies server 不再拼 http://-:9443、新节点密码与已有节点查重重摇。回归 tests/test_ipv6_mihomo_export.sh。

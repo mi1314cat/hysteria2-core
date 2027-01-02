@@ -161,14 +161,14 @@ bw_menu() {
         4) bw_apply_to_current; return ;;
         *) print_error "无效的选项"; return ;;
     esac
-    read -p "同时写入服务端限速 (当前 ${CLIENT_AS_SERVER_LIMIT}, y/N): " sl || sl=""
+    read -p "同时写入服务端限速? (当前 ${CLIENT_AS_SERVER_LIMIT}, y/N, 回车=保持当前): " sl || sl=""
     case "$(echo "${sl:-}" | xargs | tr 'A-Z' 'a-z')" in
         y|yes) CLIENT_AS_SERVER_LIMIT=true ;;
         n|no) CLIENT_AS_SERVER_LIMIT=false ;;
         *) : ;;
     esac
     if [[ "$CLIENT_AS_SERVER_LIMIT" == "true" ]]; then
-        read -p "服务端忽略客户端带宽提示 (当前 ${SRV_IGNORE_CBW_ON:-false}, y/N): " icbw || icbw=""
+        read -p "服务端忽略客户端带宽提示? (当前 ${SRV_IGNORE_CBW_ON:-false}, y/N, 回车=保持当前): " icbw || icbw=""
         case "$(echo "${icbw:-}" | xargs | tr 'A-Z' 'a-z')" in
             y|yes) SRV_IGNORE_CBW_ON=true ;;
             n|no) SRV_IGNORE_CBW_ON=false ;;
@@ -2018,7 +2018,7 @@ ask_cli_traffic() {
         3) CLI_CONGESTION="reno" ;;
     esac
     local yn
-    printf "  设置客户端 bandwidth (up/down)? (默认: 不显式设置, 由服务端协商; y/N): " >&2
+    printf "  设置客户端 bandwidth (up/down)? (y/N, 回车=N 不显式设置, 由服务端协商): " >&2
     read -r yn || return 0
     case "$(clean_input2 "$yn")" in y|Y)
         printf "  上传 (客户端 up, 默认 %s Mbps, 回车保留): " "$CLIENT_BW_UP" >&2
@@ -3345,7 +3345,7 @@ share_service_menu() {
             5) share_menu_help ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." || return
+        echo && read -p "按回车键返回..." || return
         echo
     done
 }
@@ -3357,8 +3357,11 @@ print_node_delivery() {
     local n="$1" d="${NODES_OUT_DIR}/$1" _mode="${2:-reuse}"
     echo ""
     echo "==================== 节点 $n 客户端交付 (直接复制给客户端) ===================="
+    printf '  %-12s %s\n' "节点" "$n"
+    printf '  %-12s %s\n' "文件目录" "${d}/"
+    echo "----------------------------------------------------------------------"
     if [[ -f "${d}/share.txt" ]]; then
-        echo "分享链接:"
+        echo "【分享链接】"
         cat "${d}/share.txt"
     else
         print_warning "分享链接尚未生成 (先执行导出)"
@@ -3366,19 +3369,20 @@ print_node_delivery() {
     print_share_service_delivery "$n" "$_mode" "${NODE_PUBLIC_IP:-}"
     if [[ -f "${d}/mihomo.yaml" ]]; then
         echo ""
-        echo "Mihomo(M内核)客户端: 「添加节点」整段粘贴下面这段 (或选文件导入):"
+        echo "【Mihomo(M内核)客户端】「添加节点」整段粘贴下面这段 (或选文件导入):"
         cat "${d}/mihomo.yaml"
     fi
     if [[ -f "${d}/client.yaml" ]]; then
         echo ""
-        echo "客户端配置 (client.yaml):"
+        echo "【客户端配置】client.yaml:"
         cat "${d}/client.yaml"
     fi
     echo ""
-    echo "  文件保存在: ${d}/mihomo.yaml (Mihomo 添加节点)"
-    echo "              ${d}/client.yaml"
-    echo "              ${d}/share.txt"
-    echo "              ${d}/share-service.json (分享服务链接记录)"
+    echo "----------------------------------------------------------------------"
+    printf '  文件保存在: %s\n' "${d}/mihomo.yaml (Mihomo 添加节点)"
+    printf '  %-12s %s\n' "" "${d}/client.yaml"
+    printf '  %-12s %s\n' "" "${d}/share.txt"
+    printf '  %-12s %s\n' "" "${d}/share-service.json (分享服务链接记录)"
 }
 
 node_export_all() {
@@ -4468,8 +4472,10 @@ node_list() {
     scan_nodes
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "未发现节点 (请先在 多节点管理→2 新增节点)"; return; }
     local n uf st i=1 num
-    echo "节点列表"
-    echo "----------------------"
+    echo -e "${GREEN}节点列表${PLAIN} (共 ${#NODE_NAMES[@]} 个)"
+    echo "----------------------------------------------------------------------"
+    printf '  %-4s %-14s %-27s %-10s %-12s %s\n' "编号" "节点" "监听" "状态" "出口" "混淆 / 伪装"
+    echo "----------------------------------------------------------------------"
     for n in "${NODE_NAMES[@]}"; do
         uf=$(node_file "$n")
         st=$(node_unit_state "$n")
@@ -4827,7 +4833,7 @@ node_menu() {
             12) share_service_menu ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -6804,7 +6810,7 @@ client_ctl_menu() {
             5) client_do_proxy_probe ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -8227,7 +8233,7 @@ relay_menu() {
             9) relay_server_menu ;;
             *) echo -e "${RED}无效的选项 ${rc}${PLAIN}" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -8389,7 +8395,7 @@ print(d.get("range") or "")' 2>/dev/null)
                 fi ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -8739,7 +8745,7 @@ realms_menu() {
             4) realms_help ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -8976,7 +8982,7 @@ except Exception:
 #   - 空回车 = recommended（与 PCC / 契约默认一致）；q = 取消；
 #   - 显式 </dev/null：install-preset.sh 本身不读 stdin，这里再兜一层，避免面板终端被下游脚本读走；
 #   - 不加 --json：人类菜单要读日志，JSON 只给 PCC / CI；
-#   - 不在这里 pause：server_menu 每轮末尾已有「按回车键继续...」。
+#   - 不在这里 pause：server_menu 每轮末尾已有「按回车键返回...」。
 preset_install_menu() {
     local ips="$INSTALL_DIR/install-preset.sh"
     if [[ ! -f "$ips" ]]; then
@@ -9021,8 +9027,10 @@ server_menu() {
     # warn，绝不挡菜单。不进 main 的 client 分支，机器入口(原生CLI)也不走这里。
     hy2_sync_dist_files || true
     while true; do
-        echo -e "
-  ${GREEN}服务端${PLAIN} (这台机器开放的 HY2 入口)
+        clear
+        hy2_banner "服务端 · SERVER"
+        echo -e "----------------------
+  ${GREEN}服务端${PLAIN} (这台机器开放的 HY2 入口)   状态: $(hy2_server_state_text)
   ----------------------
   ${GREEN}1.${PLAIN} 多节点管理  (列表 / 新增 / 启停 / 删除 / 导出 / 修改)
   ${GREEN}2.${PLAIN} 服务端日志
@@ -9056,7 +9064,7 @@ server_menu() {
             12) share_service_menu ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -9134,7 +9142,7 @@ diag_menu() {
                 systemctl --failed --no-legend 2>/dev/null | wc -l | xargs -I{} echo "  失败的 systemd 服务数: {}" ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -9200,7 +9208,7 @@ shunt_menu() {
             7) shunt_add_user_rule "$nf" ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -11454,7 +11462,7 @@ client_dashboard() {
             9) relay_menu ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -11481,7 +11489,7 @@ cli_node_menu() {
             5) client_node_delete ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -11556,7 +11564,7 @@ cli_node_settings() {
             3) cli_hop_interval_edit ;;
             *) print_error "无效的选项" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -11650,7 +11658,7 @@ client_menu() {
                 ;;
             *) echo -e "${RED}无效的选项 ${cc}${PLAIN}" ;;
         esac
-        echo && read -p "按回车键继续..." && echo
+        echo && read -p "按回车键返回..." && echo
     done
 }
 
@@ -12159,28 +12167,63 @@ server_logs() {
 }
 
 # 主菜单
+# ---- 面板显示 (参照 sing-box-core 终端面板: 横幅/状态块/统一提示) ----
+hy2_banner() {  # $1=副标题 (可空)
+    cat <<'CATART'
+                       |\__/,|   (\
+                     _.|o o  |_   ) )
+   -------------(((---(((-------------------
+                   catmi.hysteria2
+   -----------------------------------------
+CATART
+    [[ -n "${1:-}" ]] && echo -e "${GREEN}HY2-Panel — Hysteria2 管理脚本${PLAIN}   ${GREEN}[ $1 ]${PLAIN}"
+}
+
+hy2_panel_version_text() {
+    local d f
+    d=$(hy2_self_dir 2>/dev/null)
+    for f in "${HY2_ROOT:+$HY2_ROOT/VERSION}" "${d:+$d/VERSION}" \
+             /root/catmi/hy2/VERSION /opt/hysteria/VERSION /etc/hysteria/VERSION; do
+        [[ -n "${f:-}" && -f "$f" ]] && { head -1 "$f" | tr -d ' \r'; return 0; }
+    done
+    echo "未知"
+}
+
+hy2_kernel_version_text() {
+    local bin v
+    bin=$(command -v hysteria 2>/dev/null || true)
+    [[ -z "$bin" && -x /usr/local/bin/hysteria ]] && bin=/usr/local/bin/hysteria
+    [[ -z "$bin" ]] && { echo "未安装"; return 0; }
+    v=$("$bin" version 2>/dev/null | grep -a "^Version" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    echo "${v:-未知}"
+}
+
 show_menu() {
     # 获取服务状态（多实例聚合：任一 @ 实例 active 就是运行中，见 hy2_server_state_text）
     hysteria_server_status_text=$(hy2_server_state_text)
     hysteria_server_status="$HY2_SERVER_STATE"
-    local cct="● 未运行"
+    local cct="${RED}● 未运行${PLAIN}"
     systemctl is-active --quiet hysteria-client.service 2>/dev/null && cct="${GREEN}● 运行中${PLAIN}"
+    scan_nodes 2>/dev/null
 
-    # 显示菜单
-    echo -e "
-  ${GREEN}Hysteria 2 管理面板${PLAIN}
-  ============================
-  ${GREEN}1.${PLAIN} 服务端        (多节点 / 分流 / 日志)
-  ${GREEN}2.${PLAIN} 客户端        (节点 / 当前节点设置 / 中继)
-  ${GREEN}3.${PLAIN} 状态与诊断
-  ${GREEN}4.${PLAIN} 系统与内核    (内核更新 / 整机初始化)
-  ${GREEN}0.${PLAIN} 退出
-  ----------------------
-  服务端状态: ${hysteria_server_status_text}
-  本机客户端状态: ${cct}
-  ----------------------
-  (快捷兼容: s=总状态c=客户端面板 b=带宽默认值)"
-    read -p "请输入选项 [1-4 / 0]: " choice || { clear;echo;echo "输入流被中断, 已安全退出"; exit 130; }
+    # 显示菜单 (SB 风格: 清屏 + 横幅 + 编号菜单 + 底部状态块)
+    clear
+    hy2_banner "服务端 / 客户端"
+    echo -e "----------------------
+${GREEN}1.${PLAIN} 服务端        (多节点 / 分流 / 日志)
+${GREEN}2.${PLAIN} 客户端        (节点 / 当前节点设置 / 中继)
+${GREEN}3.${PLAIN} 状态与诊断
+${GREEN}4.${PLAIN} 系统与内核    (内核更新 / 整机初始化)
+${GREEN}0.${PLAIN} 退出
+----------------------
+服务端状态:     ${hysteria_server_status_text}
+本机客户端状态: ${cct}
+面板版本:       ${GREEN}$(hy2_panel_version_text)${PLAIN}
+内核版本:       ${GREEN}$(hy2_kernel_version_text)${PLAIN}
+节点数:         ${GREEN}${#NODE_NAMES[@]}${PLAIN}
+----------------------
+(快捷兼容: s=总状态 c=客户端面板 b=带宽默认值)"
+    read -p "请输入选项 [0-4]: " choice || { clear;echo;echo "输入流被中断, 已安全退出"; exit 130; }
     case "$choice" in
         0) clear;exit 0 ;;
         1) server_menu ;;
@@ -12193,7 +12236,7 @@ show_menu() {
         *) echo -e "${RED}无效的选项 ${choice}${PLAIN}" ;;
     esac
 
-    echo && read -p "按回车键继续..." && echo
+    echo && read -p "按回车键返回主菜单..." && echo
 }
 
 # =====================================================================
