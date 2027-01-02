@@ -205,3 +205,25 @@ class RnFix240Test(FeederXrayTest):
         finally:
             warp._feeder_start = orig
         self.assertEqual(order, ["start", "end", "start", "end"])
+
+class CcFix241Test(unittest.TestCase):
+    def test_install_urls_correct_repos(self):
+        self.assertIn("mi1314cat/xray-panel/", warp.FEEDER_INSTALL_URLS["xray"])
+        self.assertIn("mi1314cat/sb-panel/", warp.FEEDER_INSTALL_URLS["sing-box"])
+    def test_xray_routing_ipondemand(self):
+        d = warp.default_state(); d["marked_nodes"] = ["n"]; d["feeder_kernel"] = "xray"
+        cfg, _ = warp.build_feeder_config_xray(d, provider)
+        self.assertEqual(cfg["routing"]["domainStrategy"], "IPOnDemand")
+    def test_unmarked_plain_node_direct_v4(self):
+        d = warp.default_state(); d["marked_nodes"] = ["other"]
+        text = 'listen: ":8443"\nauth:\n  type: password\n  password: x\n'
+        out = warp.apply_to_node_text(text, "nodeB", d)
+        self.assertIn("warp_direct_v4(all)", out)
+        self.assertIn("mode: 4", out)
+        # cleanup 恢复原样
+        self.assertEqual(warp.strip_owned(out), text)
+    def test_unmarked_custom_acl_not_overridden(self):
+        d = warp.default_state(); d["marked_nodes"] = ["other"]
+        text = 'listen: ":8443"\nacl:\n  inline:\n    - direct(all)\n'
+        out = warp.apply_to_node_text(text, "nodeB", d)
+        self.assertNotIn("warp_direct_v4", out)

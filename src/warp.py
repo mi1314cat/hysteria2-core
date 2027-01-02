@@ -37,11 +37,12 @@ META = {"schema": 1, "project": "hysteria2"}
 INSTALL_URL = "https://raw.githubusercontent.com/mi1314cat/warp-core/main/install.sh"
 # 转化器二进制不进 HY2 仓/包: 缺失时从对应内核项目 GitHub 一键拉取安装后调用
 FEEDER_INSTALL_URLS = {
-    "sing-box": "https://raw.githubusercontent.com/mi1314cat/sing-box-core/main/install.sh",
-    "xray": "https://raw.githubusercontent.com/mi1314cat/xray-core/main/install.sh",
+    "sing-box": "https://raw.githubusercontent.com/mi1314cat/sb-panel/main/install.sh",
+    "xray": "https://raw.githubusercontent.com/mi1314cat/xray-panel/main/install.sh",
 }
 FEEDER_TAG = "warp_feeder"      # HY2 ACL 出站名只认 [A-Za-z0-9_]，不能带 -
 LANDING_TAG = "warp_landing"
+DIRECT_V4_TAG = "warp_direct_v4"  # 未标记直连 IPv4 护栏出站
 OWNED_BEGIN = "warp-core owned begin (hy2 warp; cleanup removes)"
 OWNED_BEGIN_LEGACY = "warp-core owned begin (" + chr(107) + "ctl warp; cleanup removes)"  # T-048 前旧标记兼容识别
 OWNED_END = "warp-core owned end"
@@ -585,7 +586,7 @@ def _strip_reserved_outbounds(lines):
     while i < len(body):
         m = re.match(r"^[ \t]*-[ \t]+name:[ \t]*[\"']?([\w]+)[\"']?[ \t]*$",
                      body[i].rstrip("\n"))
-        if m and m.group(1) in (FEEDER_TAG, LANDING_TAG):
+        if m and m.group(1) in (FEEDER_TAG, LANDING_TAG, DIRECT_V4_TAG):
             i += 1
             while i < len(body) and not re.match(r"^[ \t]*-[ \t]+", body[i]) \
                     and (body[i].startswith((" ", "\t")) or not body[i].strip()):
@@ -681,10 +682,18 @@ def apply_to_node_text(text, node, data):
     entries = owned_outbounds_for(node, data, has_ob, has_acl)
     if rules and not entries and not has_ob:
         entries = []
-    # 域名-only 且无原 outbounds/acl：补 direct(all) 兜底，未命中不进 feeder
-    if rules and not has_ob and not has_acl and node not in data["marked_nodes"] \
+    # 未标记直连 IPv4 护栏：WARP 启用时 plain 节点（无原 acl/outbounds）
+    # 未命中域名规则的流量走 mode:4 direct 出站，只出 IPv4、不暴露服务器
+    # IPv6；双栈域名解析 A 记录正常走，不误杀。有用户自定义 acl/outbounds
+    # 时不覆盖其路由（护栏不生效，需用户自配）。
+    if is_active(data) and not has_ob and not has_acl \
+            and node not in data["marked_nodes"] \
             and node not in data["landing_nodes"]:
-        rules = rules + ["direct(all)"]
+        rules = rules + [f"{DIRECT_V4_TAG}(all)"]
+        entries = entries + [[f"  - name: {DIRECT_V4_TAG}",
+                               "    type: direct",
+                               "    direct:",
+                               "      mode: 4"]]
     if not rules and not entries:
         return stripped
     lines = list(lines0)
@@ -737,7 +746,7 @@ def apply_to_node_text(text, node, data):
 
 def has_owned(text):
     return OWNED_BEGIN in text or OWNED_BEGIN_LEGACY in text or re.search(
-        rf"-[ \t]+name:[ \t]*[\"']?({FEEDER_TAG}|{LANDING_TAG})[\"']?[ \t]*$",
+        rf"-[ \t]+name:[ \t]*[\"']?({FEEDER_TAG}|{LANDING_TAG}|{DIRECT_V4_TAG})[\"']?[ \t]*$",
         text, re.M) is not None
 
 
@@ -952,7 +961,7 @@ def build_feeder_config_xray(data, provider):
                       {"tag": "direct", "protocol": "freedom",
                        "settings": {"domainStrategy": "UseIPv4"}},
                       {"tag": "block", "protocol": "blackhole"}],
-        "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+        "routing": {"domainStrategy": "IPOnDemand", "rules": [
             {"type": "field", "ip": ["::/0"], "outboundTag": "block"},
             {"type": "field", "inboundTag": ["warp-probe"],
              "outboundTag": "warp"},
@@ -1451,7 +1460,7 @@ def apply_state(env, data, provider=None, no_restart=False):
                 feeder_st = _feeder_start(env, data)
                 feeder_report["fallback"] = (
                     f"⚠ Xray feeder 起不来（{getattr(ex, 'message', ex)}），"
-                    "已回退 sing-box 兜底（缺失时从 sing-box-core GitHub 拉取）")
+                    "已回退 sing-box 兜底（缺失时从 sb-panel GitHub 拉取）")
                 feeder_st = {**feeder_st, "fallback": feeder_report["fallback"]}
         else:
             _watchdog_stop(env)
