@@ -395,13 +395,17 @@ generate_port() {
 select_masq_domain() {
     # 0 返回 1; EOF 返回 2 (取消); 非法重问, 不随机替用户选 (T-046)
     while true; do
-        echo "请选择伪装域名: "
+        echo -e "${GREEN}选择伪装域名${PLAIN} (客户端 SNI / 伪装目标)"
+        echo "----------------------------------------------------------------------"
+        printf '  %-4s %-28s %s\n' "编号" "伪装域名" "说明"
+        echo "----------------------------------------------------------------------"
         local i
         for i in "${!MASQ_DOMAINS[@]}"; do
-            echo "$((i + 1)). ${MASQ_DOMAINS[$i]}"
+            printf '  %s%02d)%s %-28s %s\n' "$GREEN" "$((i + 1))" "$PLAIN" "${MASQ_DOMAINS[$i]}" "内置候选"
         done
-        echo "$((${#MASQ_DOMAINS[@]} + 1)). 自定义域名"
-        echo "0. 返回"
+        printf '  %s%02d)%s %-28s %s\n' "$GREEN" "$((${#MASQ_DOMAINS[@]} + 1))" "$PLAIN" "自定义域名" "手动输入"
+        echo "----------------------------------------------------------------------"
+        echo "  0) 返回 (直接回车=随机选一个内置域名)"
         local domain_choice
         if ! read -p "请输入选项 [1-$((${#MASQ_DOMAINS[@]} + 1))], 直接回车随机, 0=返回: " domain_choice; then
             print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
@@ -1301,12 +1305,16 @@ ask_cert() {
         CERT_DOMAIN="$MASQ_DOMAIN"; CERT_TRUSTED=false
     }
     while true; do
-        echo "  证书方案：" >&2
-        echo "  1) 自签证书 (默认, ECDSA+SAN, 无需域名)" >&2
-        echo "  2) 扫描本机已有证书 (ACME/nginx/CF Origin CA, CA可信)" >&2
-        echo "  3) 手动输入证书路径" >&2
+        echo -e "  ${GREEN}证书方案${PLAIN}" >&2
+        echo "  ----------------------------------------------------------------------" >&2
+        printf '  %-4s %-16s %s\n' "编号" "方案" "说明" >&2
+        echo "  ----------------------------------------------------------------------" >&2
+        echo "  ${GREEN}01)${PLAIN} 自签证书        默认, ECDSA+SAN, 无需域名 (客户端跳过验证+pin)" >&2
+        echo "  ${GREEN}02)${PLAIN} 本机已有证书    扫描 ACME/nginx/CF Origin CA, CA 可信" >&2
+        echo "  ${GREEN}03)${PLAIN} 手动输入路径    自己填 crt/key 路径" >&2
+        echo "  ----------------------------------------------------------------------" >&2
         echo "  0) 返回" >&2
-        printf "  选择 (默认1, 0=返回): " >&2
+        printf "  选择证书方案 [1-3, 回车=1, 0=返回]: " >&2
         if ! read -r choice; then
             print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2
         fi
@@ -1320,7 +1328,10 @@ ask_cert() {
                     print_warning "未扫描到可用证书, 退回自签"
                     _ask_cert_selfsigned; return 0
                 fi
-                echo "  检测到已有证书:" >&2
+                echo -e "  ${GREEN}检测到已有证书${PLAIN}" >&2
+                echo "  ----------------------------------------------------------------------" >&2
+                printf '  %-4s %-28s %-12s %-14s %s\n' "编号" "域名" "状态" "来源" "到期 / 剩余" >&2
+                echo "  ----------------------------------------------------------------------" >&2
                 local i=1 default_choice="" usable=()
                 for pair in "${FOUND_CERTS[@]}"; do
                     local _cls _end _days k
@@ -1328,7 +1339,7 @@ ask_cert() {
                     if [[ -z "${_cls:-}" ]]; then
                         cert_classify "$f" auto; _cls="$CERT_CLASS"; _end="$CERT_ENDDATE"; _days="$CERT_DAYS_LEFT"
                     fi
-                    echo "    $i) $(extract_cert_domain "$f") [$(cert_class_label "$_cls")] 来源: $lbl 到期: ${_end:-未知} 剩 ${_days:-?} 天" >&2
+                    printf '  %s%02d)%s %-28s %-12s %-14s %s / 剩 %s 天\n' "$GREEN" "$i" "$PLAIN" "$(extract_cert_domain "$f")" "[$(cert_class_label "$_cls")]" "$lbl" "${_end:-未知}" "${_days:-?}" >&2
                     echo "       路径: $f" >&2
                     if [[ ( "$_cls" == "ok" || "$_cls" == "expiring" ) && -n "$k" && -f "$k" ]]; then
                         [[ "$_cls" == "expiring" ]] && echo "       ⚠ 临期 <24h, 可选但请尽快续期" >&2
@@ -1893,14 +1904,18 @@ ask_ech() {
 
     # ECH 外层伪装域名 (public-name): 与伪装域名解耦, 可独立选择
     echo "" >&2
-    echo "  ECH 外层伪装域名 (public-name, 需为未墙的热门大域名):" >&2
-    echo "  1) 当前伪装域名: $MASQ_DOMAIN (默认)" >&2
-    echo "  2) cloudflare.com" >&2
-    echo "  3) www.google.com" >&2
-    echo "  4) www.apple.com" >&2
-    echo "  5) www.microsoft.com" >&2
-    echo "  6) www.amazon.com" >&2
-    printf "  选择或直接输入域名 (默认1): " >&2
+    echo -e "  ${GREEN}ECH 外层伪装域名${PLAIN} (public-name, 需为未墙的热门大域名)" >&2
+    echo "  ----------------------------------------------------------------------" >&2
+    printf '  %-4s %-28s %s\n' "编号" "域名" "说明" >&2
+    echo "  ----------------------------------------------------------------------" >&2
+    printf '  %s01)%s %-28s %s\n' "$GREEN" "$PLAIN" "$MASQ_DOMAIN" "当前伪装域名 (默认)" >&2
+    printf '  %s02)%s %-28s %s\n' "$GREEN" "$PLAIN" "cloudflare.com" "内置候选" >&2
+    printf '  %s03)%s %-28s %s\n' "$GREEN" "$PLAIN" "www.google.com" "内置候选" >&2
+    printf '  %s04)%s %-28s %s\n' "$GREEN" "$PLAIN" "www.apple.com" "内置候选" >&2
+    printf '  %s05)%s %-28s %s\n' "$GREEN" "$PLAIN" "www.microsoft.com" "内置候选" >&2
+    printf '  %s06)%s %-28s %s\n' "$GREEN" "$PLAIN" "www.amazon.com" "内置候选" >&2
+    echo "  ----------------------------------------------------------------------" >&2
+    printf "  选择 [1-6, 回车=1] 或直接输入域名: " >&2
     if ! read -r pn; then print_error "输入流已结束 (EOF), 已取消" >&2; return 2; fi
     pn=$(clean_input2 "$pn")
     case "$pn" in
@@ -3826,10 +3841,14 @@ ask_node_egress() {  # $1=当前出口标签 → EGRESS_CHOICE/EGRESS_LANDING_AD
     addrs=("${_nz[@]}")
     while true; do
         echo ""
-        echo "出口选择 (当前: ${cur}) —— 这个节点的流量从哪出去?"
-        echo "  1) 服务器直连 (原出口 IP)"
-        echo "  2) WARP 出口"
-        ((${#addrs[@]})) && echo "  3) 落地链出口 (已有落地: ${addrs[*]})"
+        echo -e "${GREEN}出口选择${PLAIN} (当前: ${cur}) —— 这个节点的流量从哪出去?"
+        echo "----------------------------------------------------------------------"
+        printf '  %-4s %-16s %s\n' "编号" "出口" "说明"
+        echo "----------------------------------------------------------------------"
+        echo "  ${GREEN}01)${PLAIN} 服务器直连      原出口 IP"
+        echo "  ${GREEN}02)${PLAIN} WARP 出口       经 warp-core 出去 (没装会自动装)"
+        ((${#addrs[@]})) && echo "  ${GREEN}03)${PLAIN} 落地链出口      已有落地: ${addrs[*]}"
+        echo "----------------------------------------------------------------------"
         echo "  0) 返回"
         local max=2; ((${#addrs[@]})) && max=3
         local def=1
@@ -3843,7 +3862,11 @@ ask_node_egress() {  # $1=当前出口标签 → EGRESS_CHOICE/EGRESS_LANDING_AD
                     EGRESS_LANDING_ADDR="${addrs[0]}"
                 else
                     local i
-                    for i in "${!addrs[@]}"; do echo "  $((i+1))) ${addrs[$i]}"; done
+                    echo "----------------------------------------------------------------------"
+                    printf '  %-4s %s\n' "编号" "落地地址"
+                    echo "----------------------------------------------------------------------"
+                    for i in "${!addrs[@]}"; do printf '  %s%02d)%s %s\n' "$GREEN" "$((i+1))" "$PLAIN" "${addrs[$i]}"; done
+                    echo "----------------------------------------------------------------------"
                     ask_choice "选择落地地址" "${#addrs[@]}" 1; local _rc=$?
                     [[ $_rc -eq 2 ]] && return 1
                     [[ $_rc -ne 0 ]] && continue
@@ -4468,43 +4491,53 @@ node_unit_state() {  # $1=节点名 → active|failed|inactive|...
     printf '%s' "${st%%$'\n'*}"
 }
 
+# 节点表格渲染 (列表/选择/批量确认共用一套排版, catmi 面板风格)
+# 用法: node_table_render [节点名...]  无参=全部 NODE_NAMES; 编号按 NODE_NAMES 位置
+node_table_render() {
+    local -a names=("$@")
+    ((${#names[@]})) || names=("${NODE_NAMES[@]}")
+    echo "----------------------------------------------------------------------"
+    printf '  %-4s %-16s %-24s %-12s %-10s %s\n' "编号" "节点" "监听" "状态" "出口" "混淆 / 伪装"
+    echo "----------------------------------------------------------------------"
+    local n uf st ob i idx pad
+    for n in "${names[@]}"; do
+        uf=$(node_file "$n")
+        st=$(node_unit_state "$n")
+        idx=0
+        for i in "${!NODE_NAMES[@]}"; do [[ "${NODE_NAMES[$i]}" == "$n" ]] && { idx=$((i+1)); break; }; done
+        (( idx )) || idx=1
+        ob="无"
+        if [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]]; then
+            ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$ob" ]] || ob="salamander"
+        fi
+        # 状态标签带颜色码, 按纯文本宽手动补齐到 12
+        case "${st%%$'\n'*}" in
+            active) pad="    " ;; failed) pad="  " ;; activating) pad="    " ;; *) pad="      " ;;
+        esac
+        printf '  %s%02d)%s %-16s %s%-24s%s %s%s %-10s %s / %s\n' \
+            "$GREEN" "$idx" "$PLAIN" "$n" "$BLUE" "$(node_get "$uf" listen 2>/dev/null)" "$PLAIN" \
+            "$(node_state_label "$st")" "$pad" "$(hy2_egress_label_actual "$n")" "$ob" "$(node_get "$uf" masq 2>/dev/null)"
+    done
+    echo "----------------------------------------------------------------------"
+    echo "  共 ${#names[@]} 个节点"
+}
+
 node_list() {
     scan_nodes
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "未发现节点 (请先在 多节点管理→2 新增节点)"; return; }
-    local n uf st i=1 num
-    echo -e "${GREEN}节点列表${PLAIN} (共 ${#NODE_NAMES[@]} 个)"
-    echo "----------------------------------------------------------------------"
-    printf '  %-4s %-14s %-27s %-10s %-12s %s\n' "编号" "节点" "监听" "状态" "出口" "混淆 / 伪装"
-    echo "----------------------------------------------------------------------"
-    for n in "${NODE_NAMES[@]}"; do
-        uf=$(node_file "$n")
-        st=$(node_unit_state "$n")
-        num=$(printf "%02d" "$i")
-        local ob="无"
-        [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]] && ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" && -z "$ob" ]] && ob="salamander"
-        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-27s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(printf '%-8s' "$(hy2_egress_label_actual "$n")") 混淆: $(printf '%-10s' "$ob") 伪装: $(node_get "$uf" masq 2>/dev/null)"
-        ((i++))
-    done
+    echo -e "${GREEN}节点列表${PLAIN}"
+    node_table_render
 }
 
 node_pick() {
     scan_nodes
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点" >&2; return 1; }
-    local n c num
-    echo "节点列表" >&2
-    echo "----------------------" >&2
-    local i=1 uf st ob
-    for n in "${NODE_NAMES[@]}"; do
-        uf=$(node_file "$n")
-        st=$(node_unit_state "$n")
-        num=$(printf "%02d" "$i")
-        ob="无"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]] && ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" && -z "$ob" ]] && ob="salamander"
-        echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-14s' "$n") ${BLUE}$(printf '%-24s' "$(node_get "$uf" listen 2>/dev/null)")${PLAIN} $(node_state_label "$st")  出口: $(hy2_egress_label_actual "$n")  混淆: $ob" >&2
-        ((i++))
-    done
+    local c
+    echo -e "${GREEN}选择节点${PLAIN}" >&2
+    node_table_render >&2
     echo "  0) 返回" >&2
     while true; do
-        printf "选择节点 (1-%d, 0=返回): " "${#NODE_NAMES[@]}" >&2
+        printf "选择节点 [1-%d, 0=返回]: " "${#NODE_NAMES[@]}" >&2
         if ! read -r c; then
             print_error "输入流被中断, 已安全退出" >&2; return 1
         fi
@@ -4519,7 +4552,6 @@ node_pick() {
         print_error "无效的选项: '$c' (输入 1-${#NODE_NAMES[@]} 选节点, 0 返回)" >&2
     done
 }
-
 
 # 查看某节点的客户端配置 + 分享链接 (单独节点视图)
 node_show_client() {
@@ -4589,6 +4621,128 @@ node_delete_core() {
     return 0
 }
 
+
+# 多选编号解析: "1,3,5-7" / 空格分隔 → 去重排序的编号 (stdout 一行一个)
+# $1=输入 $2=总数; 非法返回 1 并 stderr 说明; 0/q 返回 2 (取消)
+parse_node_selection() {
+    local input="$1" total="$2" tok a b i
+    input=$(clean_input2 "$input")
+    [[ "$input" == "0" || "$input" == "q" || "$input" == "Q" ]] && return 2
+    [[ -n "$input" ]] || { print_error "没输入编号 (如 1,3,5-7, 0=返回)" >&2; return 1; }
+    local -a out=()
+    local IFS=', '
+    for tok in $input; do
+        [[ -n "$tok" ]] || continue
+        if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"
+            if (( a<1 || b>total || a>b )); then
+                print_error "范围非法: '$tok' (编号 1-${total}, 起<=止)" >&2; return 1
+            fi
+            for ((i=a; i<=b; i++)); do out+=("$i"); done
+        elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+            if (( tok<1 || tok>total )); then
+                print_error "编号越界: '$tok' (编号 1-${total})" >&2; return 1
+            fi
+            out+=("$tok")
+        else
+            print_error "看不懂: '$tok' (用编号/逗号/范围, 如 1,3,5-7)" >&2; return 1
+        fi
+    done
+    ((${#out[@]})) || { print_error "没选中任何节点" >&2; return 1; }
+    printf '%s\n' "${out[@]}" | sort -nu
+}
+
+# 批量选节点: 表格 + 多选输入 → BATCH_NODE_NAMES; 0 返回 2, EOF 返回 1
+BATCH_NODE_NAMES=()
+node_pick_multi() {  # $1=标题
+    scan_nodes
+    ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点" >&2; return 1; }
+    echo -e "${GREEN}${1:-批量选择节点}${PLAIN}" >&2
+    node_table_render >&2
+    echo "  0) 返回" >&2
+    local input sel rc
+    while true; do
+        printf "输入编号多选 (如 1,3,5-7; 0=返回): " >&2
+        if ! read -r input; then
+            print_error "输入流被中断, 已安全退出" >&2; return 1
+        fi
+        sel=$(parse_node_selection "$input" "${#NODE_NAMES[@]}"); rc=$?
+        [[ $rc -eq 2 ]] && { print_info "已取消, 返回上一层" >&2; return 2; }
+        [[ $rc -ne 0 ]] && continue
+        BATCH_NODE_NAMES=()
+        local i
+        while IFS= read -r i; do BATCH_NODE_NAMES+=("${NODE_NAMES[$((i-1))]}"); done <<< "$sel"
+        return 0
+    done
+}
+
+# 批量删除节点: 表格确认 + 逐个走 node_delete_core (与单删同一实现:
+# 停服务/删配置/备份/摘 WARP 出口标记; 分享记录随导出目录删除联动)
+node_batch_delete() {
+    node_pick_multi "批量删除节点" || return
+    local -a targets=() n
+    for n in "${BATCH_NODE_NAMES[@]}"; do
+        if [[ "$n" == "default" ]]; then
+            print_warning "默认节点 default 不在批量删除范围, 已跳过 (请用主菜单卸载)"
+        else
+            targets+=("$n")
+        fi
+    done
+    ((${#targets[@]})) || { print_info "没有可删的节点, 已取消"; return; }
+    echo -e "${YELLOW}待删除节点 (${#targets[@]} 个):${PLAIN}"
+    node_table_render "${targets[@]}"
+    ask_yn "确认批量删除以上 ${#targets[@]} 个节点? (删前自动备份配置)" false || { print_info "已取消, 未删除任何节点"; return; }
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消, 未删除任何节点"; return; }
+    local ok=0 fail=0
+    for n in "${targets[@]}"; do
+        node_delete_core "$n"
+        case $? in
+            0)
+                if [[ "$HY2_DEL_EXISTED" == "true" ]]; then
+                    print_ok "节点 $n 已删除 (备份: ${HY2_DEL_BACKUP:-无})"; ok=$((ok+1))
+                else
+                    print_warning "节点 $n 不存在 (可能已被删除), 跳过"
+                fi ;;
+            1) print_error "节点 $n 备份失败, 已中止该节点删除"; fail=$((fail+1)) ;;
+            *) print_error "节点 $n 删除失败"; fail=$((fail+1)) ;;
+        esac
+    done
+    print_info "批量删除完成: 成功 $ok 个, 失败 $fail 个"
+}
+
+# 批量启停: 选动作 + 多选 + 确认, 逐个走 node_ctl_core
+node_batch_ctl() {
+    echo -e "${GREEN}批量启停节点${PLAIN}"
+    echo "----------------------------------------------------------------------"
+    printf '  %-4s %-10s %s\n' "编号" "动作" "说明"
+    echo "----------------------------------------------------------------------"
+    echo "  ${GREEN}01)${PLAIN} 启动      逐个启动并确认 active"
+    echo "  ${GREEN}02)${PLAIN} 停止      逐个停止并确认 inactive"
+    echo "  ${GREEN}03)${PLAIN} 重启      逐个重启并确认 active"
+    echo "  0) 返回"
+    ask_choice "选择动作" 3 1 || return
+    local act=start label=启动
+    [[ "$ASK_CHOICE" == "2" ]] && { act=stop; label=停止; }
+    [[ "$ASK_CHOICE" == "3" ]] && { act=restart; label=重启; }
+    node_pick_multi "批量${label}节点" || return
+    echo -e "${YELLOW}待${label}节点 (${#BATCH_NODE_NAMES[@]} 个):${PLAIN}"
+    node_table_render "${BATCH_NODE_NAMES[@]}"
+    ask_yn "确认批量${label}以上 ${#BATCH_NODE_NAMES[@]} 个节点?" false || { print_info "已取消"; return; }
+    [[ "$ASK_YN" == "true" ]] || { print_info "已取消"; return; }
+    local n ok=0 fail=0
+    for n in "${BATCH_NODE_NAMES[@]}"; do
+        if [[ "$act" != "stop" ]] && ! validate_node_cfg "$(node_file "$n")" >/dev/null 2>&1; then
+            print_error "✗ 节点 $n 配置未通过预检, 跳过${label}"; fail=$((fail+1)); continue
+        fi
+        node_ctl_core "$act" "$n"
+        if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
+            print_ok "节点 $n ${label}成功"; ok=$((ok+1))
+        else
+            print_error "✗ 节点 $n ${label}失败: ${NODE_CTL_ERR:-未知}"; fail=$((fail+1))
+        fi
+    done
+    print_info "批量${label}完成: 成功 $ok 个, 失败 $fail 个"
+}
 
 traffic_stats_menu() {
     # 原生CLI server stats 是全节点开关 (不接受 --name), 面板别再让用户盲选节点
@@ -4762,9 +4916,11 @@ node_menu() {
   10. 多用户管理 (auth.userpass)
   11. 节点日志 (选节点看最近 40 行)
   12. 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
+  13. 批量删除节点 (多选编号, 表格确认)
+  14. 批量启停节点 (多选编号)
   0. 返回
   ----------------------"
-        read -p "请输入选项 [0-12]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
+        read -p "请输入选项 [0-14]: " nc || { echo "输入流已结束(EOF), 退出"; exit 130; }
         case "$nc" in
             0) return ;;
             1) node_list ;;
@@ -4831,6 +4987,8 @@ node_menu() {
             10) node_auth_manage ;;
             11) node_logs_menu ;;
             12) share_service_menu ;;
+            13) node_batch_delete ;;
+            14) node_batch_ctl ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键返回..." && echo
