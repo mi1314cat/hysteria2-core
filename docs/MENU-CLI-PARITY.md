@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.4.0: feeder 转化器可选 Xray（HY2_WARP_FEEDER_KERNEL=xray|singbox，默认 sing-box 本版，SB 保留一版回退）；Xray 配置生成（socks UDP/probe/WG/UseIPv4/::/0 block）、同机已有 Xray 二进制复用探测、端口占用自动顺延、fail-open 自带 watchdog 重启切换、xray run -test 门禁、菜单14列表选内核、CLI warp feeder-kernel/feeder-switch。验证矩阵补多内核同机/UDP/IPv6 护栏/fail-open/rotate/迁移回退（RN+CC 双队验过再翻默认）。
 - 2.3.17: 删 feeder direct 出站错字段 network_strategy（sing-box 1.14 check 失败、feeder 起不来 P0）；直连 IPv4 靠 domain_resolver ipv4_only + 全局 ip_version=6 reject；加真 sing-box check 门禁测试（有二进制才跑、无则跳过明说）。
 - 2.3.16: export-all 默认 reveal=false（password_masked 永远掩码、未 reveal 无明文分享链接，--reveal 才给明文）；feeder sing-box 探测补 sing-box-client 与 core/sing-box；fail-open 直连强制 IPv4（domain_resolver ipv4_only + 全局 ip_version=6 reject；network_strategy 错字段已于 2.3.17 删除）。
 - 2.3.15 (FED-20270101-HY2-001): WARP status 回执加 `selector{now,direct}`，标记/域名

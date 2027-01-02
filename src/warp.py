@@ -16,12 +16,15 @@ closed 时 feeder 直连 warp endpoint，无直连回退。落地故障切 WARP
 状态 <install>/warp.json（0600）；独立账号 WARP_CORE_HOME=<install>/warp-core-home。
 """
 import argparse
+import contextlib
+import fcntl
 import builtins
 import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import shutil
 import subprocess
 import sys
@@ -32,6 +35,11 @@ from pathlib import Path
 
 META = {"schema": 1, "project": "hysteria2"}
 INSTALL_URL = "https://raw.githubusercontent.com/mi1314cat/warp-core/main/install.sh"
+# 转化器二进制不进 HY2 仓/包: 缺失时从对应内核项目 GitHub 一键拉取安装后调用
+FEEDER_INSTALL_URLS = {
+    "sing-box": "https://raw.githubusercontent.com/mi1314cat/sing-box-core/main/install.sh",
+    "xray": "https://raw.githubusercontent.com/mi1314cat/xray-core/main/install.sh",
+}
 FEEDER_TAG = "warp_feeder"      # HY2 ACL 出站名只认 [A-Za-z0-9_]，不能带 -
 LANDING_TAG = "warp_landing"
 OWNED_BEGIN = "warp-core owned begin (hy2 warp; cleanup removes)"
@@ -77,6 +85,14 @@ class Env:
     @property
     def feeder_config(self):
         return self.install / "warp-feeder.json"
+
+    @property
+    def feeder_config_xray(self):
+        return self.install / "warp-feeder-xray.json"
+
+    def feeder_config_for(self, kernel):
+        return (self.feeder_config_xray if kernel == "xray"
+                else self.feeder_config)
 
     @property
     def watchdog_pid(self):
@@ -133,12 +149,25 @@ def list_nodes(env):
 
 
 # ------------------------------------------------------------------ 状态
+def normalize_feeder_kernel(raw):
+    v = str(raw or "").strip().lower()
+    if v in ("sing-box", "singbox", "sb"):
+        return "sing-box"
+    if v == "xray":
+        return "xray"
+    raise WarpError("INVALID_ARGUMENT",
+                    f"HY2_WARP_FEEDER_KERNEL 不合法: {raw!r}"
+                    "（要 xray|singbox）", EXIT_USAGE)
+
+
 def default_state():
     return {"version": 1, "marked_nodes": [], "pending_nodes": [], "domains": [],
             "fail_open": True, "landing_failover": True,
             "auto_install": True, "landing_nodes": {},
             "feeder_port": 19093, "probe_port": 19094, "clash_port": 19095,
-            "clash_secret": "", "ip_history": {}, "recovery": {}}
+            "clash_secret": "", "ip_history": {}, "recovery": {},
+            "feeder_kernel": "sing-box", "feeder_mode_outbound": "warp",
+            "ports_env_base": {}}
 
 
 def normalize_domain(raw):
@@ -257,6 +286,13 @@ def normalize_state(data, env=None):
                                 if x not in out["landing_nodes"]
                                 and x not in out["marked_nodes"]]
         out["clash_secret"] = str(data.get("clash_secret") or "")
+        out["feeder_kernel"] = normalize_feeder_kernel(
+            data.get("feeder_kernel") or "sing-box")
+        mode_out = str(data.get("feeder_mode_outbound") or "warp")
+        if mode_out not in ("warp", "direct"):
+            raise WarpError("INTERNAL",
+                            "warp.json feeder_mode_outbound 损坏，拒绝继续")
+        out["feeder_mode_outbound"] = mode_out
         hist = data.get("ip_history") or {}
         out["ip_history"] = hist if isinstance(hist, dict) else {}
         rec = data.get("recovery") or {}
@@ -269,16 +305,33 @@ def normalize_state(data, env=None):
             if not 1 <= v <= 65535:
                 raise WarpError("INTERNAL", f"warp.json {k} 不合法: {v}")
             out[k] = v
+        peb = data.get("ports_env_base") or {}
+        if isinstance(peb, dict):
+            out["ports_env_base"] = {k: int(v) for k, v in peb.items()
+                                     if k in ("feeder_port", "probe_port",
+                                              "clash_port")
+                                     and str(v).isdigit()}
     if env is not None:
+        if env.e.get("HY2_WARP_FEEDER_KERNEL"):
+            out["feeder_kernel"] = normalize_feeder_kernel(
+                env.e["HY2_WARP_FEEDER_KERNEL"])
         for k, var in (("feeder_port", "HY2_WARP_FEEDER_PORT"),
                        ("probe_port", "HY2_WARP_PROBE_PORT"),
                        ("clash_port", "HY2_WARP_CLASH_PORT")):
             if env.e.get(var):
                 try:
-                    out[k] = int(env.e[var])
+                    ev = int(env.e[var])
                 except ValueError:
                     raise WarpError("INVALID_ARGUMENT",
                                     f"{var} 不合法: {env.e[var]!r}", EXIT_USAGE)
+                # 顺延结果优先: env 仍是当初顺延的基准值时, 不覆盖已落盘顺延口;
+                # env 改成新值才重新生效并清基准。
+                if out.get("ports_env_base", {}).get(k) == ev \
+                        and out[k] != ev:
+                    pass
+                else:
+                    out[k] = ev
+                    out.setdefault("ports_env_base", {}).pop(k, None)
     return out
 
 
@@ -452,6 +505,9 @@ def _provider(env, kind, **kw):
                                 "--fail-mode", kw["fail_mode"],
                                 "--ip-preference", "ipv4", "--tag", "warp",
                                 "--no-landing-failover"])
+    if kind == "xray_outbound":
+        return _warp_json(env, ["gen", "outbound", "--kernel", "xray",
+                                "--tag", "warp", "--ip-preference", "ipv4"])
     if kind == "hy2_outbound":
         return _warp_json(env, ["gen", "outbound", "--kernel", "hy2",
                                 "--tag", FEEDER_TAG,
@@ -846,6 +902,173 @@ def singbox_binary(env):
     return None
 
 
+def _validate_hy2_fragments(data, provider, fail_mode):
+    notes, requires = [], []
+    rep = (data["marked_nodes"] or list(data["landing_nodes"])
+           or ["warp-domain"])[0]
+    egress = ("landing" if rep in data["landing_nodes"]
+              and rep not in data["marked_nodes"]
+              else "warp" if rep in data["marked_nodes"] else "direct")
+    hy2_frag, n, r = _fragment(provider(
+        "hy2_route", node=rep, egress=egress, fail_mode=fail_mode,
+        landing_first=rep in data["landing_nodes"],
+        domains=data["domains"]))
+    notes += n; requires += r
+    acl_lines = ((hy2_frag.get("acl") or {}).get("inline") or [])
+    if data["domains"] and not any("(suffix:" in x for x in acl_lines):
+        raise WarpError("INTERNAL", "warp-core hy2 route 片段缺域名 suffix 规则")
+    hy2_ob, n, r = _fragment(provider("hy2_outbound",
+                                      feeder_port=data["feeder_port"]))
+    notes += n; requires += r
+    if FEEDER_TAG not in [o.get("name") for o in hy2_ob.get("outbounds") or []]:
+        raise WarpError("INTERNAL", "warp-core hy2 outbound 片段异常")
+    return notes, requires
+
+
+def build_feeder_config_xray(data, provider):
+    """Xray feeder: socks(UDP,保域名)+probe -> WG warp / freedom direct。
+    无 Clash selector: feeder_mode_outbound 持久化, 切换重写路由+重启。"""
+    fail_mode = "open" if data["fail_open"] else "closed"
+    mode_out = data.get("feeder_mode_outbound") or "warp"
+    target = mode_out if data["fail_open"] else "warp"
+    ob_frag, notes, requires = _fragment(provider("xray_outbound"))
+    if not isinstance(ob_frag, dict) or ob_frag.get("protocol") != "wireguard":
+        raise WarpError("INTERNAL", "warp-core xray outbound 片段缺 wireguard")
+    warp_ob = json.loads(json.dumps(ob_frag)); warp_ob["tag"] = "warp"
+    n, r = _validate_hy2_fragments(data, provider, fail_mode)
+    notes += n; requires += r
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "dns": {"servers": ["localhost"], "queryStrategy": "UseIPv4"},
+        "inbounds": [
+            {"tag": "warp-feeder", "listen": "127.0.0.1",
+             "port": data["feeder_port"], "protocol": "socks",
+             "settings": {"auth": "noauth", "udp": True}},
+            {"tag": "warp-probe", "listen": "127.0.0.1",
+             "port": data["probe_port"], "protocol": "socks",
+             "settings": {"auth": "noauth", "udp": True}},
+        ],
+        "outbounds": [warp_ob,
+                      {"tag": "direct", "protocol": "freedom",
+                       "settings": {"domainStrategy": "UseIPv4"}},
+                      {"tag": "block", "protocol": "blackhole"}],
+        "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+            {"type": "field", "ip": ["::/0"], "outboundTag": "block"},
+            {"type": "field", "inboundTag": ["warp-probe"],
+             "outboundTag": "warp"},
+            {"type": "field", "inboundTag": ["warp-feeder"],
+             "outboundTag": target},
+        ]},
+    }
+    return cfg, {"target": target, "fail_mode": fail_mode,
+                 "feeder_kernel": "xray",
+                 "notes": list(dict.fromkeys(notes)),
+                 "requires": list(dict.fromkeys(requires))}
+
+
+def build_feeder_config_for(data, provider):
+    if data.get("feeder_kernel") == "xray":
+        return build_feeder_config_xray(data, provider)
+    cfg, report = build_feeder_config(data, provider)
+    report["feeder_kernel"] = "sing-box"
+    return cfg, report
+
+
+def xray_candidates(env):
+    """多内核同机复用已有 Xray: catmi 各内核目录/core 子目录/常见位。
+    伪根只看伪根内, 不泄漏宿主路径。"""
+    def expand(base):
+        out = [base / "xray" / "xray", base / "xray" / "core" / "xray",
+               base / "xray" / "kernel" / "xray",
+               base / "core" / "xray", base / "kernel" / "xray",
+               base / "xray"]
+        try:
+            out += sorted(base.glob("*/xray"))
+            out += sorted(base.glob("*/core/xray"))
+            out += sorted(base.glob("*/kernel/xray"))
+        except OSError:
+            pass
+        return out
+    cands = []
+    cands += expand(env.install.parent)
+    if env.root:
+        cands += expand(Path(env.root) / "root/catmi")
+    else:
+        cands += expand(Path("/root/catmi"))
+        cands += [Path("/usr/local/bin/xray"), Path("/usr/bin/xray"),
+                  Path("/opt/xray/xray"), Path("/opt/catmi/xray/xray"),
+                  Path.home() / ".local/bin/xray"]
+    seen, out = set(), []
+    for c in cands:
+        if str(c) not in seen:
+            seen.add(str(c)); out.append(c)
+    return out
+
+
+def xray_binary(env):
+    v = (env.e.get("HY2_WARP_XRAY_BIN") or "").strip()
+    if v:
+        return v if Path(v).is_file() and os.access(v, os.X_OK) else None
+    found = shutil.which("xray")
+    if found and not env.root:
+        return found
+    for cand in xray_candidates(env):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def feeder_binary(env, kernel):
+    return xray_binary(env) if kernel == "xray" else singbox_binary(env)
+
+
+def sbcli_binary(env):
+    v = (env.e.get("HY2_SBCLI_BIN") or "").strip()
+    if v:
+        return v if Path(v).is_file() and os.access(v, os.X_OK) else None
+    if not env.root:
+        found = shutil.which("sbcli")
+        if found:
+            return found
+    for cand in singbox_candidates(env):
+        cli = cand.parent / "sbcli"
+        if cli.is_file() and os.access(cli, os.X_OK):
+            return str(cli)
+    return None
+
+
+def ensure_feeder_binary(env, kernel, data):
+    """探测已有 -> 缺失从对应内核项目 GitHub 一键非交互安装 -> 再探测。
+    HY2 不 vendoring/不打包转化器二进制。隔离/非生产不自动拉取。"""
+    binary = feeder_binary(env, kernel)
+    if binary:
+        return binary, "reuse"
+    if kernel == "sing-box" and sbcli_binary(env):
+        return sbcli_binary(env), "sbcli"
+    auto = env.e.get("HY2_FEEDER_AUTO_FETCH")
+    if auto == "0" or not effective_auto_install(env, data):
+        return None, None
+    if not env.production and auto != "1":
+        return None, None
+    var = ("HY2_FEEDER_XRAY_INSTALL_URL" if kernel == "xray"
+           else "HY2_FEEDER_SINGBOX_INSTALL_URL")
+    url = env.e.get(var) or FEEDER_INSTALL_URLS[kernel]
+    local = (env.e.get("HY2_FEEDER_INSTALLER") or "").strip()
+    cmd = (["bash", local, "server"] if local else
+           ["bash", "-c", 'set -o pipefail; curl -fsSL "$1" | bash -s -- server',
+            "bash", url])
+    r = _run(env, cmd, 300)
+    if r.returncode != 0:
+        raise WarpError("MISSING_DEPENDENCY",
+                        f"{kernel} feeder 自动拉取安装失败（{url}）: "
+                        f"{(r.stderr or r.stdout).strip()[-300:]}",
+                        EXIT_MISSING)
+    binary = feeder_binary(env, kernel)
+    if not binary and kernel == "sing-box":
+        binary = sbcli_binary(env)
+    return binary, "github-fetch" if binary else None
+
+
 def _pid_running(pid_file, needle):
     try:
         pid = int(pid_file.read_text().strip())
@@ -891,12 +1114,16 @@ def feeder_status(env, data):
     else:
         pid = _pid_running(env.feeder_pid, "warp-feeder")
         running = pid is not None
-    return {"config": str(env.feeder_config),
-            "config_present": env.feeder_config.is_file(),
+    kernel = data.get("feeder_kernel") or "sing-box"
+    cfg = env.feeder_config_for(kernel)
+    binary = feeder_binary(env, kernel)
+    return {"config": str(cfg), "config_present": cfg.is_file(),
+            "kernel": kernel, "binary": binary,
+            "binary_source": "reuse" if binary else None,
             "port": data["feeder_port"], "probe_port": data["probe_port"],
             "clash_port": data["clash_port"], "mode": mode,
             "running": running, "pid": pid,
-            "singbox": singbox_binary(env)}
+            "singbox": singbox_binary(env), "xray": xray_binary(env)}
 
 
 def _feeder_stop(env):
@@ -906,35 +1133,53 @@ def _feeder_stop(env):
 
 
 def _feeder_start(env, data):
-    """启动/重启 feeder；返回状态。生产缺 sing-box 明确报错不假成功。"""
+    """启动/重启 feeder；生产缺二进制明确报错不假成功。"""
     mode = feeder_mode(env)
     if mode == "off":
         return {**feeder_status(env, data), "skipped": "HY2_WARP_FEEDER_MODE=off"}
-    binary = singbox_binary(env)
+    kernel = data.get("feeder_kernel") or "sing-box"
+    cfg = env.feeder_config_for(kernel)
+    binary, _src = ensure_feeder_binary(env, kernel, data)
+    if kernel == "sing-box" and sbcli_binary(env):
+        cli = sbcli_binary(env)
+        for sub in ("check", "ensure", "run"):
+            r = subprocess.run([cli, "feeder", sub, "--config", str(cfg),
+                                "--json"], capture_output=True,
+                               stdin=subprocess.DEVNULL, text=True, timeout=60)
+            if r.returncode != 0:
+                raise WarpError("INTERNAL",
+                                f"sbcli feeder {sub} 失败: "
+                                f"{(r.stderr or r.stdout).strip()[-300:]}")
+        return {**feeder_status(env, data), "running": True,
+                "via": "sbcli feeder"}
     if not binary:
         if env.production:
-            searched = "、".join(str(c) for c in singbox_candidates(env)[:8])
+            cands = (xray_candidates(env) if kernel == "xray"
+                     else singbox_candidates(env))
+            searched = "、".join(str(c) for c in cands[:8])
+            var = "HY2_WARP_XRAY_BIN" if kernel == "xray" else "HY2_WARP_SINGBOX_BIN"
             raise WarpError(
                 "MISSING_DEPENDENCY",
-                "feeder 需要 sing-box 二进制（HY2 靠本地 sing-box feeder 出 WARP），"
-                f"未找到（已探测 PATH 与 {searched} 等）；"
-                "请先装 catmi sing-box 内核（/root/catmi/sing-box/sing-box），"
-                "或设 HY2_WARP_SINGBOX_BIN=<sing-box 路径> 后重试",
+                f"feeder 需要 {kernel} 二进制，未找到（已探测 PATH 与 {searched} 等）；"
+                f"同机已有 {kernel} 内核会自动复用，或设 {var}=<路径> 后重试",
                 EXIT_MISSING)
         return {**feeder_status(env, data),
-                "skipped": "sing-box 未找到（非生产环境跳过启动）"}
-    check = subprocess.run([binary, "check", "-c", str(env.feeder_config)],
-                           capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30)
+                "skipped": f"{kernel} 未找到（非生产环境跳过启动）"}
+    check_cmd = ([binary, "run", "-test", "-c", str(cfg)] if kernel == "xray"
+                 else [binary, "check", "-c", str(cfg)])
+    check = subprocess.run(check_cmd, capture_output=True,
+                           stdin=subprocess.DEVNULL, text=True, timeout=30)
     if check.returncode != 0:
-        raise WarpError("INTERNAL", "feeder 配置 sing-box check 失败: "
+        gate = "xray run -test" if kernel == "xray" else "sing-box check"
+        raise WarpError("INTERNAL", f"feeder 配置 {gate} 失败: "
                         f"{(check.stderr or check.stdout).strip()[-300:]}")
     if mode == "systemd":
         unit = Path("/etc/systemd/system/hy2-warp-feeder.service")
         unit.write_text(
-            "[Unit]\nDescription=HY2 WARP feeder (sing-box, warp-core)\n"
+            f"[Unit]\nDescription=HY2 WARP feeder ({kernel}, warp-core)\n"
             "After=network-online.target\n\n[Service]\n"
-            f"ExecStart={binary} run -c {env.feeder_config}\n"
-            "Restart=on-failure\nRestartSec=3\n\n"
+            f"ExecStart={binary} run -c {cfg}\n"
+            "Restart=on-failure\nRestartSec=3\nMemoryMax=256M\n\n"
             "[Install]\nWantedBy=multi-user.target\n", encoding="utf-8")
         _systemctl(env, "daemon-reload")
         _systemctl(env, "enable", "hy2-warp-feeder.service")
@@ -949,7 +1194,7 @@ def _feeder_start(env, data):
     _kill_pid(env.feeder_pid, "warp-feeder")
     env.install.mkdir(parents=True, exist_ok=True)
     log_fh = open(env.feeder_log, "a", encoding="utf-8")
-    proc = subprocess.Popen([binary, "run", "-c", str(env.feeder_config)],
+    proc = subprocess.Popen([binary, "run", "-c", str(cfg)],
                             stdout=log_fh, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     env.feeder_pid.write_text(str(proc.pid), encoding="utf-8")
@@ -993,9 +1238,29 @@ def _watchdog_sync(env, data, active):
         _watchdog_stop(env)
         return watchdog_status(env)
     if watchdog_status(env)["running"]:
-        return watchdog_status(env)
+        # 内核切换后旧 watchdog 类型不对 (Clash vs 自带) 必须换掉
+        want_self = data.get("feeder_kernel") == "xray"
+        pid = _pid_running(env.watchdog_pid, "watchdog")
+        is_self = bool(pid and _pid_running(env.watchdog_pid,
+                                            "feeder-watchdog"))
+        if pid and is_self == want_self:
+            return watchdog_status(env)
+        if not pid and feeder_mode(env) == "systemd":
+            try:
+                unit_txt = Path("/etc/systemd/system/"
+                                "hy2-warp-watchdog.service").read_text()
+            except OSError:
+                unit_txt = ""
+            if ("feeder-watchdog" in unit_txt) == want_self:
+                return watchdog_status(env)
+        _watchdog_stop(env)
     if feeder_mode(env) == "off":
         return {**watchdog_status(env), "skipped": "HY2_WARP_FEEDER_MODE=off"}
+    if data.get("feeder_kernel") == "xray":
+        # Xray 无 Clash API: HY2 自带 watchdog 探 probe trace, 重启切换
+        cmd = [sys.executable, str(Path(__file__).resolve()),
+               "feeder-watchdog"]
+        return _watchdog_launch(env, data, cmd)
     binary = warp_binary(env)
     if not binary:
         raise WarpError("WARP_NOT_INSTALLED",
@@ -1009,6 +1274,10 @@ def _watchdog_sync(env, data, active):
            "--recover-threshold", "2",
            "--state-file", str(env.watchdog_state),
            "--log-file", str(env.watchdog_log)]
+    return _watchdog_launch(env, data, cmd)
+
+
+def _watchdog_launch(env, data, cmd):
     if feeder_mode(env) == "systemd":
         env_file = env.install / "warp-watchdog.env"
         _write_0600(env_file, "WARP_WATCHDOG_API_SECRET="
@@ -1019,7 +1288,9 @@ def _watchdog_sync(env, data, active):
             "After=hy2-warp-feeder.service\n\n[Service]\n"
             f"EnvironmentFile={env_file}\n"
             f"Environment=WARP_CORE_HOME={env.warp_home}\n"
-            f"ExecStart={' '.join(cmd)}\n"
+            f"Environment=HY2_WARP_INSTALL_ROOT={env.install}\n"
+            f"Environment=HY2_ETC={env.etc}\n"
+            f"ExecStart={' '.join(str(c) for c in cmd)}\n"
             "Restart=on-failure\nRestartSec=3\n\n"
             "[Install]\nWantedBy=multi-user.target\n", encoding="utf-8")
         _systemctl(env, "daemon-reload")
@@ -1031,7 +1302,9 @@ def _watchdog_sync(env, data, active):
     proc = subprocess.Popen(
         [str(c) for c in cmd], stdout=log_fh, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL, start_new_session=True,
-        env={**os.environ, "WARP_CORE_HOME": str(env.warp_home),
+        env={**os.environ,
+             **{k: v for k, v in env.e.items() if isinstance(v, str)},
+             "WARP_CORE_HOME": str(env.warp_home),
              "WARP_WATCHDOG_API_SECRET": data.get("clash_secret") or ""})
     env.watchdog_pid.write_text(str(proc.pid), encoding="utf-8")
     os.chmod(env.watchdog_pid, 0o600)
@@ -1073,6 +1346,40 @@ def _restart_nodes(env, names, no_restart):
     return restarted, skipped
 
 
+def _port_free(port):
+    try:
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+
+
+def _allocate_feeder_ports(env, data):
+    """多内核同机端口隔离: 本 feeder 没在跑而端口被占, 顺延找空闲口。"""
+    if feeder_mode(env) == "off" or feeder_status(env, data)["running"]:
+        return data
+    keys = ["feeder_port", "probe_port"]
+    if data.get("feeder_kernel") != "xray":
+        keys.append("clash_port")
+    if all(_port_free(data[k]) for k in keys):
+        return data
+    base = data["feeder_port"]
+    for off in range(1, 200):
+        cand = {k: data[k] + off for k in keys}
+        if max(cand.values()) > 65535:
+            break
+        if all(_port_free(v) for v in cand.values()):
+            peb = dict(data.get("ports_env_base") or {})
+            for k in keys:
+                peb[k] = data[k]
+            data["ports_env_base"] = peb
+            data.update(cand)
+            return data
+    raise WarpError("INTERNAL",
+                    f"feeder 端口 {base} 起 200 个内无空闲组合，拒绝撞端口启动")
+
+
 def apply_state(env, data, provider=None, no_restart=False):
     """按 data 重建 feeder + 全部节点拥有段；失败回滚文件与状态由调用方负责。
 
@@ -1086,8 +1393,14 @@ def apply_state(env, data, provider=None, no_restart=False):
                              if k in nodes}
     data["pending_nodes"] = [m for m in data["pending_nodes"] if m in nodes]
     active = is_active(data)
+    if active:
+        data = _allocate_feeder_ports(env, data)
     if active and not data.get("clash_secret"):
         data["clash_secret"] = secrets.token_urlsafe(24)
+    # 先落盘再起 feeder/watchdog: 自带 watchdog 启动即 load_state 判活,
+    # 顺延端口也要先持久化, 否则 watchdog 读旧状态自退被误报、
+    # feeder-switch 连旧 clash 端口。失败回滚由调用方恢复旧状态。
+    save_state(env, data)
     # 先在内存里算全部新文本，任一节点 acl 不可写则整体不落盘
     new_texts, old_texts = {}, {}
     for name in nodes:
@@ -1098,21 +1411,23 @@ def apply_state(env, data, provider=None, no_restart=False):
         if new != old:
             new_texts[name] = new
     feeder_report, feeder_st = {}, None
-    old_feeder = (env.feeder_config.read_bytes()
-                  if env.feeder_config.is_file() else None)
+    old_configs = {k: (env.feeder_config_for(k).read_bytes()
+                       if env.feeder_config_for(k).is_file() else None)
+                   for k in ("sing-box", "xray")}
+    cfg_path = env.feeder_config_for(data.get("feeder_kernel") or "sing-box")
     try:
         if active:
             info = detect(env)
             if info["installed"] and info["registered"]:
                 prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
-                cfg, feeder_report = build_feeder_config(data, prov)
-                _write_0600(env.feeder_config,
+                cfg, feeder_report = build_feeder_config_for(data, prov)
+                _write_0600(cfg_path,
                             json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
             elif provider is not None:
-                cfg, feeder_report = build_feeder_config(data, provider)
-                _write_0600(env.feeder_config,
+                cfg, feeder_report = build_feeder_config_for(data, provider)
+                _write_0600(cfg_path,
                             json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-            elif env.feeder_config.is_file():
+            elif cfg_path.is_file():
                 feeder_report = {"warning": "warp-core 未安装/未注册，沿用现有 "
                                   "feeder 配置；先 hy2-cli warp ensure 或 cleanup"}
             else:
@@ -1121,11 +1436,28 @@ def apply_state(env, data, provider=None, no_restart=False):
                     "warp-core 未安装且无 feeder 配置，拒绝生成悬空 WARP 引用；"
                     "先 hy2-cli warp ensure，或 hy2-cli warp cleanup 回直连",
                     EXIT_MISSING)
-            feeder_st = _feeder_start(env, data)
+            try:
+                feeder_st = _feeder_start(env, data)
+            except Exception as ex:
+                if data.get("feeder_kernel") != "xray":
+                    raise
+                # X 有问题用 SB 兜底: 切 sing-box 重建并明说, 不静默
+                prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
+                data["feeder_kernel"] = "sing-box"
+                data["feeder_mode_outbound"] = "warp"
+                cfg, feeder_report = build_feeder_config_for(data, prov)
+                _write_0600(env.feeder_config,
+                            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                feeder_st = _feeder_start(env, data)
+                feeder_report["fallback"] = (
+                    f"⚠ Xray feeder 起不来（{getattr(ex, 'message', ex)}），"
+                    "已回退 sing-box 兜底（缺失时从 sing-box-core GitHub 拉取）")
+                feeder_st = {**feeder_st, "fallback": feeder_report["fallback"]}
         else:
             _watchdog_stop(env)
             _feeder_stop(env)
             env.feeder_config.unlink(missing_ok=True)
+            env.feeder_config_xray.unlink(missing_ok=True)
         for name, text in new_texts.items():
             f = node_file(env, name)
             tmp = f.with_name(f.name + ".warp-tmp")
@@ -1143,10 +1475,12 @@ def apply_state(env, data, provider=None, no_restart=False):
                 node_file(env, name).write_text(old_texts[name], encoding="utf-8")
             except OSError:
                 pass
-        if old_feeder is None:
-            env.feeder_config.unlink(missing_ok=True)
-        else:
-            _write_0600(env.feeder_config, old_feeder.decode("utf-8", "replace"))
+        for k, old in old_configs.items():
+            path = env.feeder_config_for(k)
+            if old is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_0600(path, old.decode("utf-8", "replace"))
         raise
     save_state(env, data)
     return {"applied": active, "nodes_touched": sorted(new_texts),
@@ -1420,17 +1754,122 @@ def rotate_warp(env, no_restart=False):
                  "egress": after, "rotate": result, "apply": report}
 
 # ------------------------------------------------------------------ 自动恢复
+@contextlib.contextmanager
+def _feeder_switch_lock(env):
+    """feeder-switch 与 watchdog 切换互斥, 防撞车改配置/重启。"""
+    env.install.mkdir(parents=True, exist_ok=True)
+    fh = open(env.install / "warp-feeder-switch.lock", "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+def feeder_switch(env, value, provider=None):
+    with _feeder_switch_lock(env):
+        return _feeder_switch_locked(env, value, provider)
+
+
+def _feeder_switch_locked(env, value, provider=None):
+    """Xray feeder 重启切换 warp|direct（无 Clash selector）。失败回滚。"""
+    if value not in ("warp", "direct"):
+        raise WarpError("INVALID_ARGUMENT",
+                        f"feeder-switch 需要 warp|direct，收到 {value!r}",
+                        EXIT_USAGE)
+    data = load_state(env)
+    if data.get("feeder_kernel") != "xray":
+        return _selector_switch(env, data,
+                                "warp" if value == "warp"
+                                else "warp-direct-v4")
+    if not data["fail_open"] and value == "direct":
+        raise WarpError("CONFLICT", "fail-open 已关，不切直连回退",
+                        EXIT_CONFLICT)
+    old_mode = data.get("feeder_mode_outbound") or "warp"
+    if old_mode == value and feeder_status(env, data)["running"]:
+        return {"switched": False, "mode": value, "kernel": "xray"}
+    old_cfg = (env.feeder_config_xray.read_bytes()
+               if env.feeder_config_xray.is_file() else None)
+    data["feeder_mode_outbound"] = value
+    try:
+        prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
+        cfg, _rep = build_feeder_config_xray(data, prov)
+        _write_0600(env.feeder_config_xray,
+                    json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        st = _feeder_start(env, data)
+    except Exception:
+        data["feeder_mode_outbound"] = old_mode
+        if old_cfg is None:
+            env.feeder_config_xray.unlink(missing_ok=True)
+        else:
+            _write_0600(env.feeder_config_xray,
+                        old_cfg.decode("utf-8", "replace"))
+            try:
+                _feeder_start(env, data)
+            except Exception:
+                pass
+        save_state(env, data)
+        raise
+    save_state(env, data)
+    _log_warp_event(env, f"feeder-switch:{value}",
+                    f"Xray feeder 出口已切换到 {value}（重启切换）")
+    return {"switched": True, "mode": value, "kernel": "xray",
+            "feeder": st}
+
+
+def feeder_watchdog_loop(env):
+    """Xray fail-open 自带 watchdog: 探 probe trace, 阈值2 重启切换。"""
+    fails = oks = idle = 0
+    while True:
+        data = load_state(env)
+        if not is_active(data) or not data["fail_open"] \
+                or data.get("feeder_kernel") != "xray":
+            idle += 1
+            if idle >= 3:  # 状态落盘/切换瞬态不自退, 连续3轮才退出
+                return EXIT_OK
+            time.sleep(5); continue
+        idle = 0
+        tr = _trace_probe_socks(env, data["probe_port"])
+        mode = data.get("feeder_mode_outbound") or "warp"
+        if tr.get("warp") == "on":
+            oks += 1; fails = 0
+            if mode == "direct" and oks >= 2:
+                feeder_switch(env, "warp"); oks = 0
+        else:
+            fails += 1; oks = 0
+            if mode == "warp" and fails >= 2:
+                feeder_switch(env, "direct"); fails = 0
+        state = {"current": mode, "healthy": tr.get("warp") == "on",
+                 "kernel": "xray"}
+        try:
+            _write_0600(env.watchdog_state,
+                        json.dumps(state, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        time.sleep(5)
+
+
 def _selector_switch(env, data, value="warp"):
-    """经 Clash API 把 feeder selector 切回 warp（watchdog 切直连后
-    若它自己切不回，实际出口会一直 off，隧道通了也没用）。"""
+    """sing-box 经 Clash API 切 selector; xray 走重启切换。"""
+    if data.get("feeder_kernel") == "xray":
+        feeder_switch(env, "warp" if value == "warp" else "direct")
+        return True
     req = urllib.request.Request(
         f"http://127.0.0.1:{data['clash_port']}/proxies/warp-fallback",
         data=json.dumps({"name": value}).encode(), method="PUT",
         headers={"Content-Type": "application/json"})
     if data.get("clash_secret"):
         req.add_header("Authorization", f"Bearer {data['clash_secret']}")
-    with urllib.request.urlopen(req, timeout=5) as r:
-        r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except Exception as ex:
+        raise WarpError(
+            "INTERNAL",
+            f"feeder selector 切换失败（clash 端口 {data['clash_port']} "
+            f"连不上: {type(ex).__name__}），转发进程可能未运行或端口已顺延，"
+            "先看 warp status 实际端口") from None
     return True
 
 
@@ -1553,7 +1992,11 @@ def selector_status(env, data, feeder=None):
     查不到如实回 now=None+error, 不拿标记意图冒充实际出口 (FED-001/1)。"""
     if not data["fail_open"]:
         return {"now": "warp", "direct": False, "error": None,
-                "note": "fail-open 关, feeder 直连 warp endpoint 无直连回退"}
+                "note": "fail-open 关, feeder 直连 warp 无直连回退"}
+    if data.get("feeder_kernel") == "xray":
+        now = data.get("feeder_mode_outbound") or "warp"
+        return {"now": now, "direct": now == "direct", "error": None,
+                "kernel": "xray", "note": "重启切换（无 Clash selector）"}
     if feeder is not None and not feeder.get("running"):
         return {"now": None, "direct": False,
                 "error": "转发进程未运行, selector 未查"}
@@ -1668,6 +2111,8 @@ def status_data(env):
             "stale_marked_nodes": stale, "domains": data["domains"],
             "landing_nodes": _masked_landing(data),
             "fail_open": data["fail_open"],
+            "feeder_kernel": data.get("feeder_kernel") or "sing-box",
+            "feeder_mode_outbound": data.get("feeder_mode_outbound"),
             "landing_failover": data["landing_failover"],
             "landing_failover_supported": False,
             "auto_install": effective_auto_install(env, data),
@@ -1701,6 +2146,22 @@ def cmd_warp(env, args):
     if action == "status":
         d = status_data(env)
         return EXIT_OK, "OK", "；".join(d["warnings"]) or "ok", d
+    if action == "feeder-kernel":
+        kernel = normalize_feeder_kernel(args.value)
+        def mutate(data):
+            data["feeder_kernel"] = kernel
+            if kernel == "xray":
+                data["feeder_mode_outbound"] = "warp"
+            return {"feeder_kernel": kernel}
+        active = is_active(load_state(env))
+        d = _apply_mutation(env, mutate, ensure_needed=active,
+                            no_restart=no_restart)
+        return EXIT_OK, "OK", f"feeder 内核已切到 {kernel}（迁移失败自动回退）", d
+    if action == "feeder-switch":
+        d = feeder_switch(env, args.value)
+        return EXIT_OK, "OK", f"feeder 出口已切到 {args.value}", d
+    if action == "feeder-watchdog":
+        return feeder_watchdog_loop(env), "OK", "watchdog exited", {}
     if action == "rotate":
         msg, d = rotate_warp(env, no_restart=no_restart)
         return EXIT_OK, "OK", msg, d
@@ -2018,6 +2479,9 @@ def print_warp_status(st):
     if lr:
         print(f"  上次换 IP: {_ip_word(lr.get('before_ip'), '?')} -> "
               f"{_ip_word(lr.get('after_ip'), '?')} ({lr.get('at') or ''})")
+    print(f"  转发内核: {_c(BLUE, st.get('feeder_kernel') or 'sing-box')}"
+          + (f" ({st['feeder'].get('binary')})"
+             if (st.get('feeder') or {}).get('binary') else ""))
     print(f"  走 WARP 的节点: "
           f"{_c(GREEN, ', '.join(st['marked_nodes'])) if st['marked_nodes'] else '无'}")
     if st.get("pending_nodes"):
@@ -2108,10 +2572,11 @@ def warp_menu(env):
         print(f"  {GREEN}11.{PLAIN} 卸载检查")
         print(f"  {GREEN}12.{PLAIN} 清理全部引用  (全部恢复直连)")
         print(f"  {GREEN}13.{PLAIN} 修复 WARP 出口  (实际没走 WARP 时自动重连/换入口)")
+        print(f"  {GREEN}14.{PLAIN} 切换转发内核  (当前 {st.get('feeder_kernel') or 'sing-box'})")
         print(f"  {GREEN}0.{PLAIN} 返回")
         print("  ----------------------")
         try:
-            choice = _menu_input("请输入选项 [0-13]: ").strip()
+            choice = _menu_input("请输入选项 [0-14]: ").strip()
         except EOFError:
             print()
             return EXIT_OK
@@ -2181,6 +2646,15 @@ def warp_menu(env):
                 run("uninstall-check")
             elif choice == "13":
                 run("recover")
+            elif choice == "14":
+                cur = st.get("feeder_kernel") or "sing-box"
+                pick = _pick_from_list(
+                    "选择转发内核 (迁移失败自动回退)",
+                    [("xray", "X 内核" + ("  当前" if cur == "xray" else "")),
+                     ("singbox", "sing-box" + ("  当前" if cur != "xray" else ""))],
+                    "无可选内核")
+                if pick:
+                    run("feeder-kernel", "", pick)
             elif choice == "12":
                 if _menu_input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
                     run("cleanup")
@@ -2213,6 +2687,11 @@ def build_parser():
     sp = sub.add_parser("domain")
     sp.add_argument("value", choices=["add", "remove", "list"])
     sp.add_argument("target", nargs="?", default="")
+    sp = sub.add_parser("feeder-kernel")
+    sp.add_argument("value", choices=["xray", "singbox", "sing-box"])
+    sp = sub.add_parser("feeder-switch")
+    sp.add_argument("value", choices=["warp", "direct"])
+    sub.add_parser("feeder-watchdog")
     for name in ("fail-open", "landing-failover", "auto-install"):
         sp = sub.add_parser(name)
         sp.add_argument("value", choices=["on", "off"])
@@ -2247,6 +2726,9 @@ def main(argv=None, env=None):
         rc, code, message, data = cmd_warp(env, args)
     except WarpError as ex:
         rc, code, message, data = ex.rc, ex.code, ex.message, ex.data
+    except Exception as ex:  # 不抛 traceback, 走 JSON 信封
+        rc, code, message, data = EXIT_FAIL, "INTERNAL", \
+            f"内部错误: {type(ex).__name__}: {ex}", None
     except SystemExit as ex:  # argparse 参数错
         if json_out:
             print(json.dumps({"ok": False, "code": "INVALID_ARGUMENT",

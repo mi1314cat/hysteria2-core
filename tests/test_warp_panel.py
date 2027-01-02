@@ -156,7 +156,7 @@ class WarpPanelTest(unittest.TestCase):
         for n in range(1, 14):
             self.assertIn(f"\033[32m{n}.\033[0m", out)
         self.assertIn("\033[32m0.\033[0m 返回", out)
-        self.assertEqual(inp.call_args[0][0], "请输入选项 [0-13]: ")
+        self.assertEqual(inp.call_args[0][0], "请输入选项 [0-14]: ")
         self.assertNotIn("1 刷新", out)
 
     def _menu_status(self, **kw):

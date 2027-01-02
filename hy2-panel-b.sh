@@ -221,7 +221,7 @@ show_banner() {
 EOF
     echo -e "${GREEN}System: ${PLAIN}${SYSTEM_NAME}"
     echo -e "${GREEN}Architecture: ${PLAIN}${CORE_ARCH}"
-    echo -e "${GREEN}Version: ${PLAIN}2.3.17 (multi-node + client + status + bw-v2)"
+    echo -e "${GREEN}Version: ${PLAIN}2.4.0 (multi-node + client + status + bw-v2)"
     echo -e "----------------------------------------"
 }
 
@@ -14943,6 +14943,22 @@ cmds = {
         "options": ["status|start|stop"], "root_required": True,
         "note": "fail-open 切换器（warp-core watchdog 真查 trace 经 Clash API 切 "
                 "selector）；未启用或 fail-open 关时 start 明确冲突报错。",
+    },
+    "warp.feeder-kernel": {
+        "supported": True, "since": 24, "isolated": False, "isolation": iso,
+        "options": ["xray|singbox"], "root_required": True,
+        "restarts_service": True,
+        "note": "feeder 转化器内核切换（默认 sing-box，HY2_WARP_FEEDER_KERNEL"
+                "=xray|singbox 可选 Xray；同机已有 Xray 二进制复用不重复装，"
+                "端口占用自动顺延，迁移失败自动回退旧内核；Xray 无 Clash "
+                "selector，fail-open 靠自带 watchdog 重启切换）。",
+    },
+    "warp.feeder-switch": {
+        "supported": True, "since": 24, "isolated": False, "isolation": iso,
+        "options": ["warp|direct"], "root_required": True,
+        "restarts_service": True,
+        "note": "feeder 出口切换：sing-box 经 Clash selector，Xray 重写路由"
+                "+重启 feeder（约1秒断流）；fail-open 关时拒绝切 direct。",
     },
     "warp.menu": {
         "supported": True, "since": 21, "isolated": False, "isolation": iso,
