@@ -12,6 +12,23 @@ def provider(kind, **kw):
                            "allowedIPs": ["0.0.0.0/0"]}],
                 "mtu": 1280, "reserved": [0,0,0], "noKernelTun": True}},
                 "notes": [], "requires": []}
+    if kind == "sb_outbound":
+        return {"fragment": {"endpoints": [
+            {"type": "wireguard", "tag": "warp", "address": ["172.16.0.2/32"],
+             "peers": [{"allowed_ips": ["0.0.0.0/0"]}]}]},
+            "notes": [], "requires": []}
+    if kind == "sb_route":
+        obs = ([{"type": "selector", "tag": "warp-fallback",
+                 "outbounds": ["warp", "warp-direct-v4"], "default": "warp"},
+                {"type": "direct", "tag": "warp-direct-v4"}]
+               if kw.get("fail_mode") == "open" else [])
+        return {"fragment": {"outbounds": obs, "route": {"rules": []}},
+                "notes": [], "requires": []}
+    if kind == "sb_dns":
+        return {"fragment": {"dns": {"servers": [
+            {"type": "https", "tag": "warp-dns", "server": "1.1.1.1",
+             "detour": "warp"}, {"type": "local", "tag": "local"}]}},
+            "notes": [], "requires": []}
     if kind == "hy2_outbound":
         return {"fragment": {"outbounds": [{"name": "warp_feeder", "type": "socks5",
                 "socks5": {"addr": f"127.0.0.1:{kw['feeder_port']}"}}]},
@@ -267,3 +284,90 @@ class CcFix243Test(unittest.TestCase):
         self.assertEqual(obs["warp"]["targetStrategy"], "ForceIPv4")
         self.assertNotIn("UseIPv4", json.dumps(
             [obs["direct"], obs["warp"]]))
+
+class RnFallbackReceiptTest(FeederXrayTest):
+    """RN 2.4.3 双机直验④: xray 缺失 skipped 时回执 actual 谎报 xray、
+    status 报 kernel=xray running=true, 实际旧 sing-box 还在跑。"""
+    def _env(self, **kw):
+        e = {"HY2_WARP_INSTALL_ROOT": str(self.install),
+             "HY2_ETC": str(self.etc), "HY2_WARP_FEEDER_MODE": "process",
+             "HY2_WARP_NO_RESTART": "1", "PATH": "/usr/bin:/bin"}
+        e.update(kw); return warp.Env(e)
+
+    def test_status_reports_actual_kernel_not_configured(self):
+        import subprocess, sys, time
+        env = self._env()
+        env.install.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)",
+             "sing-box", "run", "-c", str(env.feeder_config)])
+        try:
+            env.feeder_pid.write_text(str(proc.pid))
+            st = warp.feeder_status(env, self.data())  # 配置 xray
+            self.assertTrue(st["running"])
+            self.assertEqual(st["kernel"], "sing-box")
+            self.assertEqual(st["actual_kernel"], "sing-box")
+            self.assertEqual(st["configured_kernel"], "xray")
+            self.assertTrue(st["kernel_mismatch"])
+            # status_data 顶层旧字段与 actual 一致, 配置单独字段
+            warp.save_state(env, self.data())
+            top = warp.status_data(env)
+            self.assertEqual(top["feeder_kernel"], "sing-box")
+            self.assertEqual(top["feeder_kernel_actual"], "sing-box")
+            self.assertEqual(top["feeder_kernel_configured"], "xray")
+        finally:
+            proc.terminate(); proc.wait(timeout=5)
+
+    def test_apply_xray_missing_falls_back_receipt_actual_singbox(self):
+        # 假 sing-box: check 直接过, run 保持 argv 睡眠 (cmdline 可判内核)
+        sbdir = self.install.parent / "sing-box"; sbdir.mkdir(parents=True)
+        sbbin = sbdir / "sing-box"
+        sbbin.write_text("#!/usr/bin/env python3\nimport sys, time\n"
+                         "sys.exit(0) if len(sys.argv) > 1 and "
+                         "sys.argv[1] == 'check' else time.sleep(30)\n")
+        sbbin.chmod(0o755)
+        env = self._env(HY2_WARP_XRAY_BIN="/nonexistent/xray")
+        orig = warp._watchdog_sync
+        warp._watchdog_sync = lambda e, d, a: {"running": False}
+        try:
+            r = warp.apply_state(env, self.data(), provider=provider)
+        finally:
+            warp._watchdog_sync = orig
+            pid = warp._pid_running(env.feeder_pid, "warp-feeder")
+            if pid:
+                import os, signal; os.kill(pid, signal.SIGTERM)
+        self.assertEqual(r["feeder_kernel_requested"], "xray")
+        self.assertEqual(r["feeder_kernel_actual"], "sing-box")
+        # 顶层旧字段必须与 actual 一致, 不许残留 requested=xray 误读
+        self.assertEqual(r["feeder_kernel"], "sing-box")
+        self.assertEqual(r["feeder_report"]["feeder_kernel"], "sing-box")
+        self.assertEqual(r["feeder_report"]["feeder_kernel_actual"],
+                         "sing-box")
+        self.assertIn("fallback", r["feeder_report"])
+        self.assertTrue(r["feeder"]["running"])
+        self.assertEqual(r["feeder"]["kernel"], "sing-box")
+        self.assertEqual(warp.load_state(env)["feeder_kernel"], "sing-box")
+
+    def test_apply_skipped_not_effective_actual_none(self):
+        # mode=off 未生效: actual 必须 None + warning, 不谎报 xray
+        orig = warp._watchdog_sync
+        warp._watchdog_sync = lambda e, d, a: {"running": False}
+        try:
+            r = warp.apply_state(self.env, self.data(), provider=provider)
+        finally:
+            warp._watchdog_sync = orig
+        self.assertEqual(r["feeder_kernel_requested"], "xray")
+        self.assertIsNone(r["feeder_kernel_actual"])
+        self.assertIsNone(r["feeder_kernel"])  # 顶层旧字段同步为 None
+        self.assertIsNone(r["feeder_report"]["feeder_kernel"])
+        self.assertIn("未生效", r["feeder_report"]["warning"])
+
+    def test_sbcli_conf_py_discovered(self):
+        # 拉取安装不生成 sbcli wrapper, 只有 conf/sbcli.py (RN ③发现)
+        conf = self.install.parent / "sing-box" / "conf"
+        conf.mkdir(parents=True)
+        (self.install.parent / "sing-box" / "sing-box").write_text("x")
+        py = conf / "sbcli.py"; py.write_text("# sbcli\n")
+        self.assertEqual(warp.sbcli_binary(self.env), str(py))
+        import sys
+        self.assertEqual(warp._sbcli_cmd(str(py)), [sys.executable, str(py)])

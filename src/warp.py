@@ -1053,18 +1053,33 @@ def feeder_binary(env, kernel):
 
 
 def sbcli_binary(env):
+    """sbcli 可发现入口: 可执行 wrapper 或 sb-panel 的 conf/sbcli.py。
+
+    拉取安装不生成二进制旁的 sbcli wrapper (RN 2.4.3 实测), 只认
+    wrapper 会找不到; conf/sbcli.py 用当前 python 解释器调用。"""
     v = (env.e.get("HY2_SBCLI_BIN") or "").strip()
     if v:
-        return v if Path(v).is_file() and os.access(v, os.X_OK) else None
+        p = Path(v)
+        if p.is_file() and (os.access(v, os.X_OK) or v.endswith(".py")):
+            return v
+        return None
     if not env.root:
         found = shutil.which("sbcli")
         if found:
             return found
     for cand in singbox_candidates(env):
-        cli = cand.parent / "sbcli"
-        if cli.is_file() and os.access(cli, os.X_OK):
-            return str(cli)
+        for base in (cand.parent, cand.parent.parent):
+            cli = base / "sbcli"
+            if cli.is_file() and os.access(cli, os.X_OK):
+                return str(cli)
+            for py in (base / "conf" / "sbcli.py", base / "sbcli.py"):
+                if py.is_file():
+                    return str(py)
     return None
+
+
+def _sbcli_cmd(cli):
+    return [sys.executable, cli] if str(cli).endswith(".py") else [cli]
 
 
 def ensure_feeder_binary(env, kernel, data):
@@ -1136,23 +1151,83 @@ def feeder_mode(env):
     return "systemd" if env.production else "process"
 
 
+def _kernel_from_text(text):
+    """从进程 cmdline / unit ExecStart 判真实运行内核, 判不出回 None。"""
+    if "warp-feeder-xray.json" in text:
+        return "xray"
+    if "warp-feeder.json" in text:
+        return "sing-box"
+    for tok in text.replace("=", " ").split():
+        base = Path(tok.strip("\"'")).name
+        if base == "xray":
+            return "xray"
+        if base in ("sing-box", "sing-box-client"):
+            return "sing-box"
+    return None
+
+
+def _running_feeder(env):
+    """真实运行态 (running, pid, actual_kernel): 看进程/unit 本身,
+    不看配置里写的 feeder_kernel (切内核失败时两者会不一致)。"""
+    def from_pid():
+        pid = _pid_running(env.feeder_pid, "warp-feeder")
+        if not pid:
+            return None
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() \
+                .replace(b"\0", b" ").decode(errors="replace")
+        except Exception:
+            cmdline = ""
+        return True, pid, _kernel_from_text(cmdline)
+
+    def from_units():
+        if not shutil.which("systemctl"):
+            return None
+        # hy2-warp-feeder: HY2 直启; sb-feeder-hy2: sbcli feeder run 建的
+        for unit in ("hy2-warp-feeder.service", "sb-feeder-hy2.service"):
+            try:
+                if _systemctl(env, "is-active", "--quiet",
+                              unit).returncode != 0:
+                    continue
+            except Exception:
+                continue
+            actual = None
+            for base in ("/etc/systemd/system", "/run/systemd/system"):
+                try:
+                    actual = _kernel_from_text(
+                        (Path(base) / unit).read_text(errors="replace"))
+                except OSError:
+                    pass
+                if actual:
+                    break
+            if not actual and unit.startswith("sb-feeder"):
+                actual = "sing-box"
+            return True, None, actual
+        return None
+
+    order = (from_units, from_pid) if feeder_mode(env) == "systemd" \
+        else (from_pid, from_units)
+    for probe in order:
+        got = probe()
+        if got:
+            return got
+    return False, None, None
+
+
 def feeder_status(env, data):
     mode = feeder_mode(env)
-    running, pid = False, None
-    if mode == "systemd" and shutil.which("systemctl"):
-        try:
-            running = _systemctl(env, "is-active", "--quiet",
-                                 "hy2-warp-feeder.service").returncode == 0
-        except Exception:
-            running = False
-    else:
-        pid = _pid_running(env.feeder_pid, "warp-feeder")
-        running = pid is not None
-    kernel = data.get("feeder_kernel") or "sing-box"
+    configured = data.get("feeder_kernel") or "sing-box"
+    running, pid, actual = _running_feeder(env)
+    # kernel 报真实运行内核; 没在跑时回配置值并以 actual_kernel=None 明示
+    kernel = actual if running and actual else configured
     cfg = env.feeder_config_for(kernel)
     binary = feeder_binary(env, kernel)
     return {"config": str(cfg), "config_present": cfg.is_file(),
-            "kernel": kernel, "binary": binary,
+            "kernel": kernel, "configured_kernel": configured,
+            "actual_kernel": actual if running else None,
+            "kernel_mismatch": bool(running and actual
+                                    and actual != configured),
+            "binary": binary,
             "binary_source": "reuse" if binary else None,
             "port": data["feeder_port"], "probe_port": data["probe_port"],
             "clash_port": data["clash_port"], "mode": mode,
@@ -1161,8 +1236,18 @@ def feeder_status(env, data):
 
 
 def _feeder_stop(env):
-    if feeder_mode(env) == "systemd" and shutil.which("systemctl"):
-        _systemctl(env, "stop", "hy2-warp-feeder.service")
+    if shutil.which("systemctl"):
+        if feeder_mode(env) == "systemd":
+            _systemctl(env, "stop", "hy2-warp-feeder.service")
+        # sbcli feeder run 建的 unit 只停指向本 feeder 配置的, 防误停别人
+        try:
+            unit_txt = Path("/etc/systemd/system/"
+                            "sb-feeder-hy2.service").read_text(
+                                errors="replace")
+        except OSError:
+            unit_txt = ""
+        if str(env.feeder_config) in unit_txt:
+            _systemctl(env, "stop", "sb-feeder-hy2.service")
     _kill_pid(env.feeder_pid, "warp-feeder")
 
 
@@ -1179,7 +1264,7 @@ def _feeder_start(env, data):
         for sub, extra in (("check", ["--config", str(cfg)]),
                            ("ensure", []),
                            ("run", ["--config", str(cfg), "--name", "hy2"])):
-            r = subprocess.run([cli, "feeder", sub, *extra,
+            r = subprocess.run([*_sbcli_cmd(cli), "feeder", sub, *extra,
                                 "--json"], capture_output=True,
                                stdin=subprocess.DEVNULL, text=True, timeout=60)
             if r.returncode != 0:
@@ -1187,7 +1272,8 @@ def _feeder_start(env, data):
                                 f"sbcli feeder {sub} 失败: "
                                 f"{(r.stderr or r.stdout).strip()[-300:]}")
         return {**feeder_status(env, data), "running": True,
-                "via": "sbcli feeder"}
+                "kernel": "sing-box", "actual_kernel": "sing-box",
+                "kernel_mismatch": False, "via": "sbcli feeder"}
     if not binary:
         if env.production:
             cands = (xray_candidates(env) if kernel == "xray"
@@ -1473,23 +1559,38 @@ def apply_state(env, data, provider=None, no_restart=False):
                     "warp-core 未安装且无 feeder 配置，拒绝生成悬空 WARP 引用；"
                     "先 hy2-cli warp ensure，或 hy2-cli warp cleanup 回直连",
                     EXIT_MISSING)
+            def _fallback_singbox(reason):
+                # X 有问题用 SB 兜底: 切 sing-box 重建并明说, 不静默
+                prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
+                data["feeder_kernel"] = "sing-box"
+                data["feeder_mode_outbound"] = "warp"
+                cfg, report = build_feeder_config_for(data, prov)
+                _write_0600(env.feeder_config,
+                            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                st = _feeder_start(env, data)
+                report["fallback"] = (
+                    f"⚠ Xray feeder 起不来（{reason}），"
+                    "已回退 sing-box 兜底（缺失时从 sb-panel GitHub 拉取）")
+                return st, report
+
             try:
                 feeder_st = _feeder_start(env, data)
             except Exception as ex:
                 if data.get("feeder_kernel") != "xray":
                     raise
-                # X 有问题用 SB 兜底: 切 sing-box 重建并明说, 不静默
-                prov = provider or (lambda kind, **kw: _provider(env, kind, **kw))
-                data["feeder_kernel"] = "sing-box"
-                data["feeder_mode_outbound"] = "warp"
-                cfg, feeder_report = build_feeder_config_for(data, prov)
-                _write_0600(env.feeder_config,
-                            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-                feeder_st = _feeder_start(env, data)
-                feeder_report["fallback"] = (
-                    f"⚠ Xray feeder 起不来（{getattr(ex, 'message', ex)}），"
-                    "已回退 sing-box 兜底（缺失时从 sb-panel GitHub 拉取）")
+                feeder_st, feeder_report = _fallback_singbox(
+                    getattr(ex, "message", ex))
                 feeder_st = {**feeder_st, "fallback": feeder_report["fallback"]}
+            else:
+                # 非生产缺二进制走 skipped 不抛错 (RN 2.4.3 实测): 旧进程
+                # 还在跑却回执 actual=xray 是谎报, 必须同样回退 sing-box
+                if (data.get("feeder_kernel") == "xray"
+                        and feeder_st.get("skipped")
+                        and "未找到" in feeder_st["skipped"]):
+                    feeder_st, feeder_report = _fallback_singbox(
+                        feeder_st["skipped"])
+                    feeder_st = {**feeder_st,
+                                 "fallback": feeder_report["fallback"]}
         else:
             _watchdog_stop(env)
             _feeder_stop(env)
@@ -1520,13 +1621,30 @@ def apply_state(env, data, provider=None, no_restart=False):
                 _write_0600(path, old.decode("utf-8", "replace"))
         raise
     save_state(env, data)
-    feeder_kernel_actual = data.get("feeder_kernel") or "sing-box"
+    # actual 只认真实运行态, 不抄配置: skipped 未生效时为仍在跑的旧
+    # 内核或 None, 绝不谎报已切到 requested (RN 2.4.3 回退误报)
+    if feeder_st and feeder_st.get("running"):
+        feeder_kernel_actual = (feeder_st.get("actual_kernel")
+                                or feeder_st.get("kernel"))
+    elif feeder_st and feeder_st.get("skipped"):
+        feeder_kernel_actual = feeder_st.get("actual_kernel")
+        feeder_report = {**feeder_report,
+                         "warning": feeder_report.get("warning") or (
+                             f"feeder 未生效: {feeder_st['skipped']}; "
+                             f"实际运行内核 {feeder_kernel_actual or '无'}")}
+    elif active:
+        feeder_kernel_actual = data.get("feeder_kernel") or "sing-box"
+    else:
+        feeder_kernel_actual = None
     feeder_report = {**feeder_report,
                      "feeder_kernel_requested": feeder_kernel_requested,
                      "feeder_kernel_actual": feeder_kernel_actual,
                      "feeder_kernel": feeder_kernel_actual}
     return {"applied": active, "nodes_touched": sorted(new_texts),
             "restarted": restarted, "restart_skipped": skipped,
+            # 顶层旧字段与 actual 一致 (回退时 sing-box/未生效 None),
+            # 覆盖 mutator 带回的 requested, 只读旧字段不误读
+            "feeder_kernel": feeder_kernel_actual,
             "feeder_kernel_requested": feeder_kernel_requested,
             "feeder_kernel_actual": feeder_kernel_actual,
             "feeder": feeder_st or feeder_status(env, data),
@@ -2149,13 +2267,21 @@ def status_data(env):
     elif want_warp and egress.get("actual_warp") == "on" \
             and not selector.get("direct"):
         _log_warp_event(env, "on", "WARP 实际出口正常 (warp=on)")
+    if feeder.get("kernel_mismatch"):
+        warnings.append(
+            f"⚠ feeder 配置内核 {feeder['configured_kernel']} 未生效，"
+            f"实际运行 {feeder['actual_kernel']}（切换失败/二进制缺失？）")
     return {**info, "enabled": bool(marked or data["domains"]
                                     or data["landing_nodes"]),
             "nodes": nodes, "marked_nodes": marked, "pending_nodes": pending,
             "stale_marked_nodes": stale, "domains": data["domains"],
             "landing_nodes": _masked_landing(data),
             "fail_open": data["fail_open"],
-            "feeder_kernel": data.get("feeder_kernel") or "sing-box",
+            # 顶层旧字段与 actual 一致 (没跑为 None), 配置单独给
+            "feeder_kernel": feeder.get("actual_kernel"),
+            "feeder_kernel_configured": feeder.get("configured_kernel") or (
+                data.get("feeder_kernel") or "sing-box"),
+            "feeder_kernel_actual": feeder.get("actual_kernel"),
             "feeder_mode_outbound": data.get("feeder_mode_outbound"),
             "landing_failover": data["landing_failover"],
             "landing_failover_supported": False,
@@ -2523,7 +2649,7 @@ def print_warp_status(st):
     if lr:
         print(f"  上次换 IP: {_ip_word(lr.get('before_ip'), '?')} -> "
               f"{_ip_word(lr.get('after_ip'), '?')} ({lr.get('at') or ''})")
-    print(f"  转发内核: {_c(BLUE, st.get('feeder_kernel') or 'sing-box')}"
+    print(f"  转发内核: {_c(BLUE, st.get('feeder_kernel') or st.get('feeder_kernel_configured') or 'sing-box')}"
           + (f" ({st['feeder'].get('binary')})"
              if (st.get('feeder') or {}).get('binary') else ""))
     print(f"  走 WARP 的节点: "
@@ -2616,7 +2742,7 @@ def warp_menu(env):
         print(f"  {GREEN}11.{PLAIN} 卸载检查")
         print(f"  {GREEN}12.{PLAIN} 清理全部引用  (全部恢复直连)")
         print(f"  {GREEN}13.{PLAIN} 修复 WARP 出口  (实际没走 WARP 时自动重连/换入口)")
-        print(f"  {GREEN}14.{PLAIN} 切换转发内核  (当前 {st.get('feeder_kernel') or 'sing-box'})")
+        print(f"  {GREEN}14.{PLAIN} 切换转发内核  (当前 {st.get('feeder_kernel') or st.get('feeder_kernel_configured') or 'sing-box'})")
         print(f"  {GREEN}0.{PLAIN} 返回")
         print("  ----------------------")
         try:
@@ -2691,7 +2817,7 @@ def warp_menu(env):
             elif choice == "13":
                 run("recover")
             elif choice == "14":
-                cur = st.get("feeder_kernel") or "sing-box"
+                cur = st.get("feeder_kernel") or st.get("feeder_kernel_configured") or "sing-box"
                 pick = _pick_from_list(
                     "选择转发内核 (迁移失败自动回退)",
                     [("xray", "X 内核" + ("  当前" if cur == "xray" else "")),

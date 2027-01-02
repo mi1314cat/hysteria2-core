@@ -130,7 +130,7 @@ assert() {  # desc condition...
 }
 unchanged() { [[ "$(hash "$1")" == "$2" ]]; }
 
-[[ "$(cat "$REPO/VERSION")" == "2.4.3" ]] && ok "VERSION 2.4.3" || bad "VERSION 未 bump 到 2.4.3"
+[[ "$(cat "$REPO/VERSION")" == "2.4.4" ]] && ok "VERSION 2.4.4" || bad "VERSION 未 bump 到 2.4.4"
 
 # ================= 1. relay_add EOF/乱输/取消不死循环不落盘 =================
 rm -f "$TMP/relay.conf"
