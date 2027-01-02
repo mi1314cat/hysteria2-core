@@ -163,6 +163,6 @@ pcc delete-missing-idempotent 0 server node delete --name nope
 
 # ---- 菜单直调 panel_cli_run ----
 out=$(bash -c 'source "$1"; panel_cli_run server logs --name alpha --lines 5' _ "$PANEL" 2>&1)
-[[ "$out" == *"[OK]"* ]] && ok "panel_cli_run 直调" || bad "panel_cli_run: $out"
+[[ "$out" == *"[成功]"* ]] && ok "panel_cli_run 直调" || bad "panel_cli_run: $out"
 
 echo "----------------------------------------"; echo "PASS=$PASS FAIL=$FAIL"; (( FAIL==0 ))

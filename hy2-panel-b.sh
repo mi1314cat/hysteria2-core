@@ -1,11 +1,16 @@
 #!/bin/bash
 
-# 颜色变量定义
-RED="\033[31m"
-GREEN="\033[32m"
-YELLOW="\033[33m"
-BLUE="\033[36m"
-PLAIN="\033[0m"
+# 颜色变量定义 (真 ESC 字节: printf %s 与 echo -e 都正确, 字面 \033 会裸露)
+RED=$'\033[31m'
+GREEN=$'\033[32m'
+YELLOW=$'\033[33m'
+BLUE=$'\033[36m'
+CYAN=$'\033[36m'
+PLAIN=$'\033[0m'
+# 机器入口 (--json): 颜色不进 JSON/日志, 全部置空 (stdout 本就单行 JSON, stderr 日志也不带色)
+for _hy2_a in "$@"; do
+  if [[ "$_hy2_a" == "--json" ]]; then RED=""; GREEN=""; YELLOW=""; BLUE=""; CYAN=""; PLAIN=""; break; fi
+done
 
 # 检查是否为root用户
 if [[ $EUID -ne 0 ]]; then
@@ -35,7 +40,7 @@ hy2_proxy_sanitize() {
         val="${!var:-}"
         [[ -n "$val" ]] || continue
         if ! hy2_proxy_alive "$val"; then
-            echo -e "\033[33m[Warn]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
+            echo -e "\033[33m[警告]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
             unset "$var"
         fi
     done
@@ -221,7 +226,7 @@ bw_menu() {
     echo "当前默认值"
     echo "  上传 : ${CLIENT_BW_UP} Mbps"
     echo "  下载 : ${CLIENT_BW_DOWN} Mbps"
-    echo "  同时写入服务端限速 : ${CLIENT_AS_SERVER_LIMIT}"
+    echo "  同时写入服务端限速 : $(hy2_onoff "${CLIENT_AS_SERVER_LIMIT:-false}")"
     echo ""
     echo "说明 : 用于以后新增/导入节点的默认带宽; 已有节点不受影响。"
     echo "       上方数字=这台设备向服务器申报的最大带宽, 宁小勿大。"
@@ -250,14 +255,14 @@ bw_menu() {
         4) bw_apply_to_current; return ;;
         *) print_error "无效的选项"; return ;;
     esac
-    read -p "同时写入服务端限速? (当前 ${CLIENT_AS_SERVER_LIMIT}, y/N, 回车=保持当前): " sl || sl=""
+    read -p "同时写入服务端限速? (当前 $(hy2_onoff "${CLIENT_AS_SERVER_LIMIT:-false}"), y/N, 回车=保持当前): " sl || sl=""
     case "$(echo "${sl:-}" | xargs | tr 'A-Z' 'a-z')" in
         y|yes) CLIENT_AS_SERVER_LIMIT=true ;;
         n|no) CLIENT_AS_SERVER_LIMIT=false ;;
         *) : ;;
     esac
     if [[ "$CLIENT_AS_SERVER_LIMIT" == "true" ]]; then
-        read -p "服务端忽略客户端带宽提示? (当前 ${SRV_IGNORE_CBW_ON:-false}, y/N, 回车=保持当前): " icbw || icbw=""
+        read -p "服务端忽略客户端带宽提示? (当前 $(hy2_onoff "${SRV_IGNORE_CBW_ON:-false}"), y/N, 回车=保持当前): " icbw || icbw=""
         case "$(echo "${icbw:-}" | xargs | tr 'A-Z' 'a-z')" in
             y|yes) SRV_IGNORE_CBW_ON=true ;;
             n|no) SRV_IGNORE_CBW_ON=false ;;
@@ -316,24 +321,47 @@ EOF
 
 # 打印带颜色的消息
 print_info() {
-    echo -e "${GREEN}[Info]${PLAIN} $1"
+    echo -e "${GREEN}[提示]${PLAIN} $1"
 }
 
 print_error() {
-    echo -e "${RED}[Error]${PLAIN} $1"
+    echo -e "${RED}[错误]${PLAIN} $1"
 }
 
 print_ok() {
-    echo -e "${GREEN}[OK]${PLAIN} $1"
+    echo -e "${GREEN}[成功]${PLAIN} $1"
 }
 
 print_warning() {
-    echo -e "${YELLOW}[Warning]${PLAIN} $1"
+    echo -e "${YELLOW}[警告]${PLAIN} $1"
 }
 
 print_title() {
-    echo -e "\n${CYAN:-}==== $1 ====${PLAIN}"
+    echo -e "\n${CYAN}==== $1 ====${PLAIN}"
 }
+
+# 只剥首尾成对引号 (YAML 标量): 值内部引号不动, 防密码/路径被 tr -d 误删
+hy2_unquote() {
+    local v="$1"
+    if (( ${#v} >= 2 )); then
+        case "$v" in
+            \"*\") v="${v:1:${#v}-2}" ;;
+            \'*\') v="${v:1:${#v}-2}" ;;
+        esac
+    fi
+    printf '%s' "$v"
+}
+
+# 按显示宽度补齐 (中文/全角=2 列): printf %-Ns 按字节数补, 中文列必错位
+hy2_pad() {  # $1=文本 $2=目标显示宽度
+    python3 -c '
+import sys, unicodedata
+t, w = sys.argv[1], int(sys.argv[2])
+dw = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in t)
+sys.stdout.write(t + " " * max(0, w - dw))' "$1" "$2" 2>/dev/null || printf '%s' "$1"
+}
+
+hy2_onoff() { [[ "$1" == "true" ]] && printf '开' || printf '关'; }
 
 # safe_read "提示" "默认值" -> stdout 只输出最终值, 提示走 stderr (供 $() 捕获)
 # 历史 bug: 此函数被多处调用却从未定义, 高级设置/Realms/新增节点高级项全拿到空值,
@@ -1432,7 +1460,7 @@ ask_cert() {
                 fi
                 echo -e "  ${GREEN}检测到已有证书${PLAIN}" >&2
                 echo "  ----------------------------------------------------------------------" >&2
-                printf '  %-4s %-28s %-12s %-14s %s\n' "编号" "域名" "状态" "来源" "到期 / 剩余" >&2
+                printf '  %s %s %s %s %s\n' "$(hy2_pad "编号" 4)" "$(hy2_pad "域名" 28)" "$(hy2_pad "状态" 12)" "$(hy2_pad "来源" 14)" "到期 / 剩余" >&2
                 echo "  ----------------------------------------------------------------------" >&2
                 local i=1 default_choice="" usable=()
                 for pair in "${FOUND_CERTS[@]}"; do
@@ -1441,7 +1469,7 @@ ask_cert() {
                     if [[ -z "${_cls:-}" ]]; then
                         cert_classify "$f" auto; _cls="$CERT_CLASS"; _end="$CERT_ENDDATE"; _days="$CERT_DAYS_LEFT"
                     fi
-                    printf '  %s%02d)%s %-28s %-12s %-14s %s / 剩 %s 天\n' "$GREEN" "$i" "$PLAIN" "$(extract_cert_domain "$f")" "[$(cert_class_label "$_cls")]" "$lbl" "${_end:-未知}" "${_days:-?}" >&2
+                    printf '  %s%02d)%s %s %s %s %s / 剩 %s 天\n' "$GREEN" "$i" "$PLAIN" "$(hy2_pad "$(extract_cert_domain "$f")" 28)" "$(hy2_pad "[$(cert_class_label "$_cls")]" 12)" "$(hy2_pad "$lbl" 14)" "${_end:-未知}" "${_days:-?}" >&2
                     echo "       路径: $f" >&2
                     if [[ ( "$_cls" == "ok" || "$_cls" == "expiring" ) && -n "$k" && -f "$k" ]]; then
                         [[ "$_cls" == "expiring" ]] && echo "       ⚠ 临期 <24h, 可选但请尽快续期" >&2
@@ -2842,20 +2870,23 @@ node_file() {
 
 # 从节点 yaml 提取元素 (本脚本生成的固定结构可安全 awk)
 node_get() {
-    local f="$1" key="$2"
+    # 统一出口: 所有字段剥首尾成对 YAML 引号 (bw_down/obfs_type/ech_key 等全覆盖)
+    local f="$1" key="$2" v=""
     case "$key" in
-        listen)   awk '/^listen:/{print $2; exit}' "$f";;
-        cert)     awk '/^  cert:/{print $2; exit}' "$f";;
-        auth)     sed -n 's/^  password: //p' "$f" | head -1;;
-        masq)     awk '/url: https:\/\//{print $2; exit}' "$f" | cut -d/ -f3;;
-        obfs_pw)  awk '/^obfs:/{f=1;next} f&&/^  (salamander|gecko):/{g=1;next} g&&/^    password:/{print $2; exit} /^quic:|^ech:|^masquerade:/{f=0;g=0}' "$f";;
-        obfs_type) awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit} f&&/^[a-z]/{exit}' "$f";;
-        ech_key)  awk '/^ech:/{f=1;next} f&&/^  keyPath:/{print $2; exit}' "$f";;
-        bw_up)    awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2, $3; exit} f&&/^[a-z]/&&!/bandwidth/{exit}' "$f" | tr -d '"' ;;
-        bw_down)  awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2, $3; exit}' "$f" ;;
-        bw_ign)   awk '/^bandwidth:/{f=1} f&&/^  ignoreClientBandwidth:/{print $3; exit}' "$f" ;;
-        listen_clean) node_get "$f" listen | tr -d ':" ';;
+        listen)   v=$(awk '/^listen:/{print $2; exit}' "$f");;
+        cert)     v=$(awk '/^  cert:/{print $2; exit}' "$f");;
+        auth)     v=$(sed -n 's/^  password: //p' "$f" | head -1);;
+        masq)     v=$(awk '/url: "?https:\/\//{print $2; exit}' "$f"); v=$(hy2_unquote "$v"); v="${v#https://}"; v="${v%%/*}";;
+        obfs_pw)  v=$(awk '/^obfs:/{f=1;next} f&&/^  (salamander|gecko):/{g=1;next} g&&/^    password:/{print $2; exit} /^quic:|^ech:|^masquerade:/{f=0;g=0}' "$f");;
+        obfs_type) v=$(awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit} f&&/^[a-z]/{exit}' "$f");;
+        ech_key)  v=$(awk '/^ech:/{f=1;next} f&&/^  keyPath:/{print $2; exit}' "$f");;
+        bw_up)    v=$(awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2, $3; exit} f&&/^[a-z]/&&!/bandwidth/{exit}' "$f");;
+        bw_down)  v=$(awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2, $3; exit}' "$f");;
+        bw_ign)   v=$(awk '/^bandwidth:/{f=1} f&&/^  ignoreClientBandwidth:/{print $3; exit}' "$f");;
+        listen_clean) v=$(node_get "$f" listen); v="${v//:/}"; v="${v// /}";;
     esac
+    hy2_unquote "$v"
+    echo
 }
 
 # 公网 IP 校验 (T-046): 严格解析 + 必须是 global 地址, 私网/ULA/链路本地/
@@ -3529,10 +3560,10 @@ print_node_delivery() {
     local n="$1" d="${NODES_OUT_DIR}/$1" _mode="${2:-reuse}"
     echo ""
     echo "==================== 节点 $n 客户端交付 (直接复制给客户端) ===================="
-    printf '  %-12s %s\n' "节点" "$n"
+    printf '  %s %s\n' "$(hy2_pad "节点" 12)" "$n"
     local _ch; _ch=$(node_saved_client_host "$n")
-    [[ -n "$_ch" ]] && printf '  %-12s %s\n' "客户端地址" "$_ch"
-    printf '  %-12s %s\n' "文件目录" "${d}/"
+    [[ -n "$_ch" ]] && printf '  %s %s\n' "$(hy2_pad "客户端地址" 12)" "$_ch"
+    printf '  %s %s\n' "$(hy2_pad "文件目录" 12)" "${d}/"
     echo "----------------------------------------------------------------------"
     if [[ -f "${d}/share.txt" ]]; then
         echo "【分享链接】"
@@ -3554,9 +3585,9 @@ print_node_delivery() {
     echo ""
     echo "----------------------------------------------------------------------"
     printf '  文件保存在: %s\n' "${d}/mihomo.yaml (Mihomo 添加节点)"
-    printf '  %-12s %s\n' "" "${d}/client.yaml"
-    printf '  %-12s %s\n' "" "${d}/share.txt"
-    printf '  %-12s %s\n' "" "${d}/share-service.json (分享服务链接记录)"
+    printf '  %s %s\n' "$(hy2_pad "" 12)" "${d}/client.yaml"
+    printf '  %s %s\n' "$(hy2_pad "" 12)" "${d}/share.txt"
+    printf '  %s %s\n' "$(hy2_pad "" 12)" "${d}/share-service.json (分享服务链接记录)"
 }
 
 node_export_all() {
@@ -4652,12 +4683,19 @@ node_add_noninteractive() {
 }
 
 # 节点状态标签: failed 必须标「启动失败」, 不许和正常停止混为一谈 (T-043)
-node_state_label() {  # $1=systemctl is-active 输出
+node_state_label() {  # $1=systemctl is-active 输出 (纯文本, 颜色由调用方外包便于列宽补齐)
     case "${1%%$'\n'*}" in
-        active) printf '%s● 运行中%s' "$GREEN" "$PLAIN" ;;
-        failed) printf '%s✗ 启动失败%s' "$RED" "$PLAIN" ;;
-        activating) printf '%s◐ 启动中%s' "$YELLOW" "$PLAIN" ;;
-        *) printf '%s○ 停止%s' "$RED" "$PLAIN" ;;
+        active) printf '● 运行中' ;;
+        failed) printf '✗ 启动失败' ;;
+        activating) printf '◐ 启动中' ;;
+        *) printf '○ 停止' ;;
+    esac
+}
+node_state_color() {
+    case "${1%%$'\n'*}" in
+        active) printf '%s' "$GREEN" ;;
+        activating) printf '%s' "$YELLOW" ;;
+        *) printf '%s' "$RED" ;;
     esac
 }
 node_unit_state() {  # $1=节点名 → active|failed|inactive|...
@@ -4672,9 +4710,9 @@ node_table_render() {
     local -a names=("$@")
     ((${#names[@]})) || names=("${NODE_NAMES[@]}")
     echo "----------------------------------------------------------------------"
-    printf '  %-4s %-16s %-24s %-12s %-10s %s\n' "编号" "节点" "监听" "状态" "出口" "混淆 / 伪装"
+    printf '  %s %s %s %s %s %s\n' "$(hy2_pad "编号" 4)" "$(hy2_pad "节点" 16)" "$(hy2_pad "监听" 24)" "$(hy2_pad "状态" 12)" "$(hy2_pad "出口" 10)" "混淆 / 伪装"
     echo "----------------------------------------------------------------------"
-    local n uf st ob i idx pad
+    local n uf st ob i idx
     for n in "${names[@]}"; do
         uf=$(node_file "$n")
         st=$(node_unit_state "$n")
@@ -4685,13 +4723,9 @@ node_table_render() {
         if [[ -n "$(node_get "$uf" obfs_pw 2>/dev/null)" ]]; then
             ob="$(node_get "$uf" obfs_type 2>/dev/null)"; [[ -n "$ob" ]] || ob="salamander"
         fi
-        # 状态标签带颜色码, 按纯文本宽手动补齐到 12
-        case "${st%%$'\n'*}" in
-            active) pad="    " ;; failed) pad="  " ;; activating) pad="    " ;; *) pad="      " ;;
-        esac
-        printf '  %s%02d)%s %-16s %s%-24s%s %s%s %-10s %s / %s\n' \
-            "$GREEN" "$idx" "$PLAIN" "$n" "$BLUE" "$(node_get "$uf" listen 2>/dev/null)" "$PLAIN" \
-            "$(node_state_label "$st")" "$pad" "$(hy2_egress_label_actual "$n")" "$ob" "$(node_get "$uf" masq 2>/dev/null)"
+        printf '  %s%02d)%s %s %s%s%s %s %s %s / %s\n' \
+            "$GREEN" "$idx" "$PLAIN" "$(hy2_pad "$n" 16)" "$BLUE" "$(hy2_pad "$(node_get "$uf" listen 2>/dev/null)" 24)" "$PLAIN" \
+            "$(node_state_color "$st")$(hy2_pad "$(node_state_label "$st")" 12)${PLAIN}" "$(hy2_pad "$(hy2_egress_label_actual "$n")" 10)" "$ob" "$(node_get "$uf" masq 2>/dev/null)"
     done
     echo "----------------------------------------------------------------------"
     echo "  共 ${#names[@]} 个节点"
@@ -4891,9 +4925,9 @@ node_batch_ctl() {
     echo "----------------------------------------------------------------------"
     printf '  %-4s %-10s %s\n' "编号" "动作" "说明"
     echo "----------------------------------------------------------------------"
-    echo "  ${GREEN}01)${PLAIN} 启动      逐个启动并确认 active"
-    echo "  ${GREEN}02)${PLAIN} 停止      逐个停止并确认 inactive"
-    echo "  ${GREEN}03)${PLAIN} 重启      逐个重启并确认 active"
+    echo "  ${GREEN}01)${PLAIN} 启动      逐个启动并确认运行中"
+    echo "  ${GREEN}02)${PLAIN} 停止      逐个停止并确认已停止"
+    echo "  ${GREEN}03)${PLAIN} 重启      逐个重启并确认运行中"
     echo "  0) 返回"
     ask_choice "选择动作" 3 1 || return
     local act=start label=启动
@@ -4976,7 +5010,7 @@ except Exception: print("")' 2>/dev/null)
         if ask_yn "立即重启节点 $n 使改动生效?" true && [[ "$ASK_YN" == "true" ]]; then
             node_ctl_core restart "$n"
             if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
-                print_ok "已重启 $n 并确认 active，改动已生效"
+                print_ok "已重启 $n 并确认运行中，改动已生效"
             else
                 print_error "✗ 改动已写入配置，但重启失败、尚未生效: ${NODE_CTL_ERR:-未知}; 修好后去 多节点管理→3 重启"
                 return 1
@@ -6166,19 +6200,26 @@ client_node_pick() {
     for f in "${CL[@]}"; do
         num=$(printf "%02d" "$i")
         local srv
-        srv=$(awk '/^server:/{print $2; exit}' "${CLIENT_NODE_DIR}/${f}.yaml")
+        srv=$(hy2_unquote "$(awk '/^server:/{print $2; exit}' "${CLIENT_NODE_DIR}/${f}.yaml")")
         echo -e "  ${GREEN}${num})${PLAIN} $(printf '%-16s' "$f") ${BLUE}${srv}${PLAIN}" >&2
         ((i++))
     done
-    printf "选择节点 (1-%d): " "${#CL[@]}" >&2
-    if ! read -r c; then
-        print_error "输入流被中断, 已安全退出" >&2; return 1
-    fi
-    if [[ "$c" =~ ^[0-9]+$ ]] && (( c>=1 && c<=${#CL[@]} )); then
-        echo "${CL[$((c-1))]}"
-        return 0
-    fi
-    print_error "无效的选项" >&2; return 1
+    echo "  0) 返回" >&2
+    while true; do
+        printf "选择节点 [1-%d, 0=返回]: " "${#CL[@]}" >&2
+        if ! read -r c; then
+            print_error "输入流被中断, 已安全退出" >&2; return 1
+        fi
+        c=$(clean_input2 "$c")
+        if [[ "$c" == "0" || "$c" == "q" || "$c" == "Q" ]]; then
+            print_info "已取消, 返回上一层" >&2; return 2
+        fi
+        if [[ "$c" =~ ^[0-9]+$ ]] && (( c>=1 && c<=${#CL[@]} )); then
+            echo "${CL[$((c-1))]}"
+            return 0
+        fi
+        print_error "无效的选项: '$c' (输入 1-${#CL[@]} 选节点, 0 返回)" >&2
+    done
 }
 
 # systemd unit
@@ -6296,22 +6337,21 @@ client_node_list() {
         name="${f##*/}"; name="${name%.yaml}"
         num=$(printf "%02d" "$i")
         local srv bwup bwdn obfs sni
-        srv=$(awk '/^server:/{print $2; exit}' "$f" | tr -d '"')
-        bwup=$(awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2; exit}' "$f")
-        bwdn=$(awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2; exit}' "$f")
-        obfs=$(awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit}' "$f")
-        sni=$(awk '/^tls:/{f=1;next} f&&/^  sni:/{print $2; exit}' "$f")
-        local obs="无"
-        [[ "$obfs" == "salamander" ]] && obs="Salamander"
+        srv=$(hy2_unquote "$(awk '/^server:/{print $2; exit}' "$f")")
+        bwup=$(hy2_unquote "$(awk '/^bandwidth:/{f=1;next} f&&/^  up:/{print $2, $3; exit}' "$f")"); bwup="${bwup%% *}"
+        bwdn=$(hy2_unquote "$(awk '/^bandwidth:/{f=1;next} f&&/^  down:/{print $2, $3; exit}' "$f")"); bwdn="${bwdn%% *}"
+        obfs=$(hy2_unquote "$(awk '/^obfs:/{f=1;next} f&&/^  type:/{print $2; exit}' "$f")")
+        sni=$(hy2_unquote "$(awk '/^tls:/{f=1;next} f&&/^  sni:/{print $2; exit}' "$f")")
+        local obs="${obfs:-无}"
         local mark="  "
         [[ "$name" == "$(client_current_name)" ]] && mark="${GREEN}★${PLAIN} "
-        printf "  ${GREEN}%s${PLAIN}) %s%-16s ${BLUE}%-26s${PLAIN} 上/下: ${YELLOW}%-9s${PLAIN} 混淆: ${CYAN}%-9s${PLAIN} 伪装: %s\n" \
-            "$num" "$mark" "$name" "${srv:-?}" "${bwup:-自动}/${bwdn:-自动}" "$obs" "${sni:-?}"
+        printf "  ${GREEN}%s${PLAIN}) %s%s ${BLUE}%s${PLAIN} 上/下: ${YELLOW}%s${PLAIN} 混淆: ${CYAN}%s${PLAIN} 伪装: %s\n" \
+            "$num" "$mark" "$(hy2_pad "$name" 16)" "$(hy2_pad "${srv:-?}" 26)" "$(hy2_pad "${bwup:-自动}/${bwdn:-自动}" 9)" "$(hy2_pad "$obs" 9)" "${sni:-?}"
         has=1; ((i++))
     done
     if [[ -f "${CLIENT_DIR}/current.yaml" ]]; then
         local cur cname
-        cur=$(awk '/^server:/{print $2; exit}' "${CLIENT_DIR}/current.yaml" | tr -d '"')
+        cur=$(hy2_unquote "$(awk '/^server:/{print $2; exit}' "${CLIENT_DIR}/current.yaml")")
         cname=$(client_current_name)
         echo "  当前节点: ${cname:-未匹配到节点文件} (服务器 ${cur:-?})"
         echo "  $(client_egress_line)"
@@ -6325,40 +6365,40 @@ client_health() {
     echo "${GREEN}----------- 客户端健康检查 (真实出站) -----------${PLAIN}"
     local ok=0 fail=0 item cur="${CLIENT_DIR}/current.yaml"
     # 1 进程
-    if systemctl is-active --quiet hysteria-client.service; then ok=$((ok+1)); echo "PASS  客户端进程 hysteria-client.service 运行中"; else fail=$((fail+1)); echo "FAIL  客户端进程未运行"; fi
+    if systemctl is-active --quiet hysteria-client.service; then ok=$((ok+1)); echo "✓  客户端进程 hysteria-client.service 运行中"; else fail=$((fail+1)); echo "✗  客户端进程未运行"; fi
     # 2 本地端口 listening: 精确匹配 ss 第4列 (端口子串会假阳, e.g. 1080 匹配 10808)
-    local ports=$(awk '/^socks5:|^http:/{f=1} f&&/^  listen:/{print $2}' "${cur}" 2>/dev/null | sort -u)
+    local ports=$(awk '/^socks5:|^http:/{f=1} f&&/^  listen:/{print $2}' "${cur}" 2>/dev/null | while read -r _pp; do hy2_unquote "$_pp"; echo; done | sort -u)
     local p hostp
     for p in $ports; do
         # 精确等值比较: grep -Fx (避免 1080 匹配 10808 的子串假 PASS)
-        if ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qx "^${p}$"; then ok=$((ok+1)); echo "PASS  本地代理监听 $p"; else fail=$((fail+1)); echo "FAIL  本地代理未监听 $p"; fi
+        if ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qx "^${p}$"; then ok=$((ok+1)); echo "✓  本地代理监听 $p"; else fail=$((fail+1)); echo "✗  本地代理未监听 $p"; fi
     done
     # 3 真实出站: 隧道断但本机可直连时, 端口探活会假 PASS → 以"隧道出口 IP 一致性"为准
     local sp hp
-    sp=$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "${cur}" 2>/dev/null)
-    hp=$(awk '/^http:/{f=1}  f&&/^  listen:/{print $2; exit}' "${cur}" 2>/dev/null)
+    sp=$(hy2_unquote "$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "${cur}" 2>/dev/null)")
+    hp=$(hy2_unquote "$(awk '/^http:/{f=1}  f&&/^  listen:/{print $2; exit}' "${cur}" 2>/dev/null)")
     [[ -n "$sp" ]] || sp="${CLIENT_LAN_IP}:26542"
     [[ -n "$hp" ]] || hp="${CLIENT_LAN_IP}:26543"
     local s5="socks5h://${sp}" eip1 eip2 direct
     eip1=$(curl -4 -sx "$s5" --max-time 12 https://api.ipify.org 2>/dev/null)
-    if [[ -n "$eip1" && "$eip1" != 127.* ]]; then ok=$((ok+1)); echo "PASS  SOCKS5 → HTTPS 出站 (出口 IPv4: $eip1)"; else fail=$((fail+1)); echo "FAIL  SOCKS5 → HTTPS 出站失败"; fi
+    if [[ -n "$eip1" && "$eip1" != 127.* ]]; then ok=$((ok+1)); echo "✓  SOCKS5 → HTTPS 出站 (出口 IPv4: $eip1)"; else fail=$((fail+1)); echo "✗  SOCKS5 → HTTPS 出站失败"; fi
     eip2=$(curl -4 -sx "http://${hp}" --max-time 12 https://api.ipify.org 2>/dev/null)
-    if [[ -n "$eip2" && "$eip2" == "$eip1" ]]; then ok=$((ok+1)); echo "PASS  HTTP CONNECT 出站 (出口与 SOCKS5 一致: $eip2)"; else fail=$((fail+1)); echo "FAIL  HTTP CONNECT 出站失败或出口不一致 ($eip2 vs $eip1)"; fi
+    if [[ -n "$eip2" && "$eip2" == "$eip1" ]]; then ok=$((ok+1)); echo "✓  HTTP CONNECT 出站 (出口与 SOCKS5 一致: $eip2)"; else fail=$((fail+1)); echo "✗  HTTP CONNECT 出站失败或出口不一致 ($eip2 vs $eip1)"; fi
     direct=$(curl -4 -s --max-time 8 http://api.ipify.org 2>/dev/null)
     if [[ -z "$eip1" ]]; then
         : # 出站失败已在上一行计数
     elif [[ -z "$direct" ]]; then
-        ok=$((ok+1)); echo "SKIP+PASS  本机无直连参照, 以出口连通判定"
+        ok=$((ok+1)); echo "✓(跳过参照)  本机无直连参照, 以出口连通判定"
     elif [[ "$eip1" != "$direct" ]]; then
-        ok=$((ok+1)); echo "PASS  出口不等于本机直连出口 (验证流量确实走隧道)"
+        ok=$((ok+1)); echo "✓  出口不等于本机直连出口 (验证流量确实走隧道)"
     else
-        fail=$((fail+1)); echo "FAIL  隧道出口与本机直连出口相同, 疑似未走隧道"
+        fail=$((fail+1)); echo "✗  隧道出口与本机直连出口相同, 疑似未走隧道"
     fi
     # 4 IPv6 出站
     # AAAA-only 域名 (api6.ipify.org) 强制远端走 IPv6; curl -6 会错误作用于本地到(v4字面量)代理的连接 → 必假失败
     local v6; v6=$(curl -sx "$s5" --max-time 12 https://api6.ipify.org 2>/dev/null)
     local v4x; v4x=$(curl -4 -sx "$s5" --max-time 12 https://api.ipify.org 2>/dev/null)
-    if [[ -n "$v6" && "$v6" == *:* ]]; then ok=$((ok+1)); echo "PASS  隧道 IPv6 出站 ($v6)"; else fail=$((fail+1)); echo "FAIL/无  隧道 IPv6 出站不可用 (INFO: ${v6:-无返回})"; fi
+    if [[ -n "$v6" && "$v6" == *:* ]]; then ok=$((ok+1)); echo "✓  隧道 IPv6 出站 ($v6)"; else fail=$((fail+1)); echo "✗/无  隧道 IPv6 出站不可用 (详情: ${v6:-无返回})"; fi
     # 5 UDP 出站 (SOCKS5 UDP ASSOCIATE → DNS 1.1.1.1)
     local udpc
     udpc=$(python3 - "$sp" <<'PYEOF' 2>/dev/null
@@ -6383,7 +6423,7 @@ except SystemExit: pass
 except Exception: pass
 PYEOF
 )
-    if [[ "$udpc" == "UDP-DNS OK "* ]]; then ok=$((ok+1)); echo "PASS  SOCKS5 UDP 出站 ($udpc)"; else fail=$((fail+1)); echo "FAIL  SOCKS5 UDP 出站失败 (DNS 探测超时)"; fi
+    if [[ "$udpc" == "UDP-DNS OK "* ]]; then ok=$((ok+1)); echo "✓  SOCKS5 UDP 出站 ($udpc)"; else fail=$((fail+1)); echo "✗  SOCKS5 UDP 出站失败 (DNS 探测超时)"; fi
     echo "失败数: $fail, 通过数: $ok"
     echo "出口 IP 快照: IPv4=$eip1 IPv6=$v6  (时间: $(date +"%F %T"))"
 }
@@ -6392,8 +6432,8 @@ PYEOF
 client_ports_edit() {
     [[ -f "$CLIENT_DIR/current.yaml" ]] || { print_error "尚未设置当前节点 (菜单 4)"; return 1; }
     local cur_s5 cur_hp
-    cur_s5=$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml")
-    cur_hp=$(awk '/^http:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml")
+    cur_s5=$(hy2_unquote "$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml")")
+    cur_hp=$(hy2_unquote "$(awk '/^http:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml")")
     print_info "当前: socks5=${cur_s5:-未设置}  http=${cur_hp:-未设置}"
     # T-047: 默认仅本机回环; 不再拿 hostname -I 第一个地址 (可能是 docker0
     # 网桥 172.17.0.1) 当默认 host。局域网监听由用户显式填 LAN IP/0.0.0.0。
@@ -8600,7 +8640,7 @@ except Exception:
 ok = d.get("ok")
 code = d.get("code") or ""
 msg = d.get("message") or ""
-print(("  [OK] " if ok else "  [FAIL %s] " % code) + (msg or ("ok" if ok else "失败")))
+print(("  [成功] " if ok else "  [失败 %s] " % code) + (msg if msg and msg != "ok" else ("成功" if ok else "失败")))
 data = d.get("data")
 if isinstance(data, dict):
     def line(label, val):
@@ -11700,11 +11740,11 @@ shunt_apply() {
     # $1=yaml $2=节点名(默认当前分流节点) $3=回滚备份(写前那份; 空=取该节点最新备份)
     local nf="$1" sn="${2:-$SHUNT_NODE}" bak="${3:-}"
     if shunt_apply_core "$nf" "$sn" "$bak"; then
-        print_ok "✓ 已重启并确认 active, 分流生效 (节点 $sn, 单元 ${SHUNT_UNIT}; 预检 ${SHUNT_PREFLIGHT})"
+        print_ok "✓ 已重启并确认运行中, 分流生效 (节点 $sn, 单元 ${SHUNT_UNIT}; 预检 ${SHUNT_PREFLIGHT})"
     else
         case "${SHUNT_APPLY_STATE:-}" in
             ROLLED_BACK)
-                print_warning "⚠ 新配置未起来, 已自动回滚到写前备份并确认 active (节点 $sn)"
+                print_warning "⚠ 新配置未起来, 已自动回滚到写前备份并确认运行中 (节点 $sn)"
                 print_info "  备份: ${SHUNT_ROLLBACK_BAK:-无}"
                 [[ -n "${SHUNT_KERNEL_ERROR:-}" ]] && print_info "  内核原文: ${SHUNT_KERNEL_ERROR}"
                 ;;
@@ -12216,7 +12256,7 @@ except Exception: print("password")' 2>/dev/null)
                 fi
                 return 1
             fi
-            print_ok "$out，已重启默认节点并确认 active"
+            print_ok "$out，已重启默认节点并确认运行中"
         else
             print_ok "$out，配置校验通过"
             print_warning "默认节点当前未运行，未擅自启动; 启动后 (多节点管理→3) 才生效"
@@ -12423,9 +12463,9 @@ show_status_overview() {
             local uf; uf=$(node_file "$n")
             local lsn ob ex
             lsn=$(node_get "$uf" listen | tr -d '"')
-            [[ -n "$(node_get "$uf" obfs_pw)" ]] && ob="Salamander" || ob="无"
+            ob="$(node_get "$uf" obfs_type)"; [[ -n "$ob" ]] || ob="无"
             grep -q '^ech:' "$uf" 2>/dev/null && ex="${GREEN}ECH开${PLAIN}" || ex="ECH关"
-            echo -e "   $st $(printf '%-12s' "$n") 端口 $(printf '%-12s' "$lsn") 伪装: $(printf '%-16s' "$(node_get "$uf" masq 2>/dev/null)") 混淆: $(printf '%-3s' "$ob") $ex"
+            echo -e "   $st $(hy2_pad "$n" 12) 端口 $(hy2_pad "$lsn" 12) 伪装: $(hy2_pad "$(node_get "$uf" masq 2>/dev/null)" 16) 混淆: $(hy2_pad "$ob" 10) $ex"
         done
     fi
     echo
@@ -12441,10 +12481,10 @@ show_status_overview() {
         done
     fi
     # 客户端 → 服务端入口映射 (读 current.yaml 的 server)
-    local csr sym=""; csr=$(awk '/^server:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)
+    local csr sym=""; csr=$(hy2_unquote "$(awk '/^server:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)")
     local sp hm
-    sp=$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)
-    hp=$(awk '/^http:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)
+    sp=$(hy2_unquote "$(awk '/^socks5:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)")
+    hp=$(hy2_unquote "$(awk '/^http:/{f=1} f&&/^  listen:/{print $2; exit}' "$CLIENT_DIR/current.yaml" 2>/dev/null)")
     echo -e "  当前节点 : $cn"
     if [[ -n "$csr" ]]; then
         sym=""
@@ -14137,7 +14177,7 @@ node_advanced_edit() {  # [$1=节点名] 改某节点高级配置 (Y/N 或数字
 
     if node_advanced_apply "$n" "$mt" "$md" "$ms" "$ot" "$obfspw" "$gmin" "$gmax" "$mim" "$mi" "$qidle" "$qp" 1; then
         print_ok "高级设置已写入并校验通过"
-        print_ok "已重启 $n 并确认 active"
+        print_ok "已重启 $n 并确认运行中"
     else
         print_error "✗ ${ADV_ERR:-高级设置失败}"
         [[ "${ADV_ROLLED_BACK:-}" == "true" ]] && print_node_start_failure "$n" "$(node_unit "$n")"
@@ -26308,9 +26348,9 @@ out = re.sub(r"\x1b\[[0-9;]*m", "", out)
 checks = []
 for ln in out.splitlines():
     ln = ln.strip()
-    m = re.match(r"(PASS|FAIL(?:/无)?|SKIP\+PASS)\s+(.*)", ln)
+    m = re.match(r"(✓(?:\(跳过参照\))?|✗(?:/无)?|PASS|FAIL(?:/无)?|SKIP\+PASS)\s+(.*)", ln)
     if m:
-        checks.append({"status": "pass" if m.group(1) in ("PASS", "SKIP+PASS") else "fail",
+        checks.append({"status": "pass" if m.group(1).startswith(("✓", "PASS", "SKIP")) else "fail",
                        "detail": m.group(2)})
     elif mode == "probe" and ":" in ln and ("HTTP" in ln or "FAIL" in ln):
         checks.append({"status": "fail" if "FAIL" in ln or "HTTP 000" in ln else "pass",

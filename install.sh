@@ -31,7 +31,7 @@ hy2_proxy_sanitize() {
         val="${!var:-}"
         [[ -n "$val" ]] || continue
         if ! hy2_proxy_alive "$val"; then
-            echo -e "\033[33m[Warn]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
+            echo -e "\033[33m[警告]\033[0m 代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连" >&2
             unset "$var"
         fi
     done
@@ -62,10 +62,10 @@ fi
 HY2_REPO="${HY2_REPO:-mi1314cat/hysteria2-core}"
 HY2_BRANCH="${HY2_BRANCH:-main}"
 
-RED="\033[31m"; GREEN="\033[32m"; YELLOW="\033[33m"; CYAN="\033[36m"; PLAIN="\033[0m"
-print_info() { echo -e "${GREEN}[Info]${PLAIN} $1"; }
-print_warn() { echo -e "${YELLOW}[Warn]${PLAIN} $1"; }
-print_error() { echo -e "${RED}[Error]${PLAIN} $1"; }
+RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; CYAN=$'\033[36m'; PLAIN=$'\033[0m'
+print_info() { echo -e "${GREEN}[提示]${PLAIN} $1"; }
+print_warn() { echo -e "${YELLOW}[警告]${PLAIN} $1"; }
+print_error() { echo -e "${RED}[错误]${PLAIN} $1"; }
 
 # 角色记忆 (与面板 hy2_role_* 同一文件/语义): $HY2_INSTALL_ROOT/role.txt
 # 更新重装覆盖清单不含 role.txt, 记录保留。无记录按资产推断, 都无才问一次。
@@ -168,7 +168,7 @@ hy2_quarantine_placeholder_default() {
     return 0
 }
 
-[[ $EUID -ne 0 ]] && { print_error "must be root"; exit 1; }
+[[ $EUID -ne 0 ]] && { print_error "必须用 root 运行"; exit 1; }
 command -v curl >/dev/null || { print_error "缺少 curl"; exit 1; }
 command -v tar >/dev/null || { print_error "缺少 tar"; exit 1; }
 
@@ -178,8 +178,8 @@ for a in "$@"; do
     case "$a" in
         server|client) ROLE="$a" ;;
         --skip-kernel) SKIP_KERNEL=1 ;;
-        --help|-h) echo "usage: bash install.sh [server|client] [--skip-kernel]"; exit 0 ;;
-        *) print_error "未知参数: $a (usage: bash install.sh [server|client] [--skip-kernel])"; exit 2 ;;
+        --help|-h) echo "用法: bash install.sh [server|client] [--skip-kernel]"; exit 0 ;;
+        *) print_error "未知参数: $a (用法: bash install.sh [server|client] [--skip-kernel])"; exit 2 ;;
     esac
 done
 
@@ -191,7 +191,7 @@ _src_dir="$(cd "$(dirname "$_self_real")" 2>/dev/null && pwd || echo "")"
 if [[ -n "$_src_dir" && -f "$_src_dir/hy2-panel-b.sh" \
       && -f "$_src_dir/src/server/server.sh" && -f "$_src_dir/src/client/client.sh" ]]; then
     HY2_PANEL_ROOT="$_src_dir"
-    print_info "panel source: local $HY2_PANEL_ROOT"
+    print_info "面板来源: 本地 $HY2_PANEL_ROOT"
 else
     _tmp="$(mktemp -d)"
     trap 'rm -rf "$_tmp"' EXIT
@@ -202,13 +202,13 @@ else
         "https://codeload.github.com/${HY2_REPO}/tar.gz/refs/heads/${HY2_BRANCH}" \
         "https://ghproxy.net/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz" \
         "https://gh-proxy.com/https://github.com/${HY2_REPO}/archive/refs/heads/${HY2_BRANCH}.tar.gz"; do
-        print_info "downloading panel: $_url"
+        print_info "正在下载面板: $_url"
         if { curl -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar" \
              || curl --noproxy '*' -fsSL --connect-timeout 10 --max-time 120 "$_url" -o "$_tar"; } \
            && tar -tzf "$_tar" >/dev/null 2>&1; then
             _ok=1; break
         fi
-        print_warn "download failed, trying next source"
+        print_warn "下载失败, 换下一个来源"
     done
     [[ "$_ok" -eq 1 ]] || { print_error "面板整包下载失败 (GitHub 与镜像都不通)"; exit 1; }
     mkdir -p "$_tmp/x"
@@ -218,10 +218,10 @@ else
     for _f in hy2-panel-b.sh src/server/server.sh src/client/client.sh; do
         [[ -f "$HY2_PANEL_ROOT/$_f" ]] || { print_error "下载的整包缺文件: $_f"; exit 1; }
     done
-    print_info "panel source: github ${HY2_REPO}@${HY2_BRANCH}"
+    print_info "面板来源: GitHub ${HY2_REPO}@${HY2_BRANCH}"
 fi
 
-print_info "install root: $HY2_INSTALL_ROOT"
+print_info "安装目录: $HY2_INSTALL_ROOT"
 mkdir -p "$HY2_INSTALL_ROOT"
 # 旧布局迁移 (程序目录先迁, 随即被新程序文件覆盖; 客户端数据迁入 client/)
 hy2_migrate_legacy "$HY2_LEGACY_ROOT" "$HY2_INSTALL_ROOT"
@@ -260,7 +260,7 @@ _hy2_shim_target="$HY2_INSTALL_ROOT/hy2-panel-b.sh"
 if [[ -d "$HY2_SHIM" && ! -L "$HY2_SHIM" ]]; then
     print_warn "命令路径 $HY2_SHIM 是目录, 跳过软链 (未改动)"
 elif [[ -L "$HY2_SHIM" && "$(readlink -f "$HY2_SHIM" 2>/dev/null)" == "$(readlink -f "$_hy2_shim_target" 2>/dev/null)" ]]; then
-    print_info "shortcut $HY2_SHIM -> $_hy2_shim_target (已就位)"
+    print_info "快捷命令 $HY2_SHIM -> $_hy2_shim_target (已就位)"
 elif [[ -e "$HY2_SHIM" || -L "$HY2_SHIM" ]]; then
     _hy2_shim_bak="${HY2_SHIM}.bak-$(date +%Y%m%d%H%M%S)"
     if cp -a "$HY2_SHIM" "$_hy2_shim_bak" 2>/dev/null; then
@@ -271,7 +271,7 @@ elif [[ -e "$HY2_SHIM" || -L "$HY2_SHIM" ]]; then
     fi
 else
     ln -s "$_hy2_shim_target" "$HY2_SHIM"
-    print_info "shortcut $HY2_SHIM -> $_hy2_shim_target"
+    print_info "快捷命令 $HY2_SHIM -> $_hy2_shim_target"
 fi
 # 权限: 安装根含节点产物/客户端配置/中继认证, root-only; 脚本可执行。
 chmod 0700 "$HY2_INSTALL_ROOT" 2>/dev/null; chmod g-s "$HY2_INSTALL_ROOT" 2>/dev/null || true
@@ -306,10 +306,10 @@ export INSTALL_DIR="$HY2_INSTALL_ROOT" CLIENT_DIR="$HY2_INSTALL_ROOT/client"
 
 if [[ "$SKIP_KERNEL" -eq 0 ]]; then
     if [[ ! -x /usr/local/bin/hysteria ]]; then
-        print_info "installing Hysteria 2 kernel (official installer)"
-        { bash <(curl -fsSL https://get.hy2.sh/) || bash <(curl --noproxy '*' -fsSL https://get.hy2.sh/); } 2>&1 | tail -5 || print_warn "kernel install failed; install manually"
+        print_info "正在安装 Hysteria 2 内核 (官方安装器)"
+        { bash <(curl -fsSL https://get.hy2.sh/) || bash <(curl --noproxy '*' -fsSL https://get.hy2.sh/); } 2>&1 | tail -5 || print_warn "内核安装失败, 请手动安装"
     else
-        print_info "kernel already present, skip"
+        print_info "内核已存在, 跳过"
     fi
 fi
 # 无论内核新装/已存在/跳过: 样本占位残留一律隔离自愈(真节点不动)
@@ -331,7 +331,7 @@ if [[ -f "$HY2_INSTALL_ROOT/warp.json" ]] && { { [[ "$HY2_UNIT_DIR" == "/etc/sys
         || print_warn "WARP 标记自动恢复未完成, 进面板 WARP 管理看实际出口, 或手动: catmihy2 warp reconcile"
 fi
 
-print_info "install done"
+print_info "安装完成"
 # 角色记忆: 显式参数覆盖并更新记录; 无参先读记录直达, 无记录按资产推断
 # 并写入, 都无才表格问一次并保存 (之后更新重跑不再问)。
 if [[ -n "$ROLE" ]]; then
@@ -387,7 +387,7 @@ ROLEART
         hy2_role_save "$ROLE" || true
     else
         # 非交互 (ssh 无 tty / 脚本调用): 安装已经成功, 别用 exit 2 冒充失败
-        echo "usage: bash install.sh [server|client] [--skip-kernel]"
+        echo "用法: bash install.sh [server|client] [--skip-kernel]"
         echo "面板入口: $HY2_SHIM [server|client]"
         exit 0
     fi

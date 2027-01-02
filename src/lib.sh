@@ -27,10 +27,10 @@ MAGENTA="$(_hy2_esc '\e[95m')"
 BOLD="$(_hy2_esc '\e[1m')"
 RESET="$(_hy2_esc '\e[0m')"
 
-print_info()  { printf "${CYAN}[Info]${RESET} %s\n" "$1" >&2; }
-print_ok()    { printf "${GREEN}[OK]${RESET} %s\n" "$1" >&2; }
-print_warn()  { printf "${YELLOW}[Warn]${RESET} %s\n" "$1" >&2; }
-print_error() { printf "${RED}[Error]${RESET} %s\n" "$1" >&2; }
+print_info()  { printf "${CYAN}[提示]${RESET} %s\n" "$1" >&2; }
+print_ok()    { printf "${GREEN}[成功]${RESET} %s\n" "$1" >&2; }
+print_warn()  { printf "${YELLOW}[警告]${RESET} %s\n" "$1" >&2; }
+print_error() { printf "${RED}[错误]${RESET} %s\n" "$1" >&2; }
 
 print_title() {
     printf "${MAGENTA}${BOLD}" >&2

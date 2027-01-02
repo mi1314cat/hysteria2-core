@@ -130,7 +130,7 @@ assert() {  # desc condition...
 }
 unchanged() { [[ "$(hash "$1")" == "$2" ]]; }
 
-[[ "$(cat "$REPO/VERSION")" == "2.5.1" ]] && ok "VERSION 2.5.1" || bad "VERSION 未 bump 到 2.5.1"
+[[ "$(cat "$REPO/VERSION")" == "2.5.3" ]] && ok "VERSION 2.5.3" || bad "VERSION 未 bump 到 2.5.3"
 
 # ================= 1. relay_add EOF/乱输/取消不死循环不落盘 =================
 rm -f "$TMP/relay.conf"
@@ -166,7 +166,7 @@ for spec in '0\n:选0返回' '9\n0\n:乱输重问后0返回' ':EOF取消' \
 done
 
 run_case '1\n10099\nnewpw123\nnewpw123\ny\n' modify_config
-assert "modify 改端口密码成功并重启确认" contains "已重启默认节点并确认 active"
+assert "modify 改端口密码成功并重启确认" contains "已重启默认节点并确认运行中"
 grep -q 'listen: ":10099"' "$ETC/config.yaml" && grep -q 'password: "newpw123"' "$ETC/config.yaml" \
   && ok "modify 服务端端口/密码真落盘" || bad "modify 服务端未落盘"
 grep -q 'port: 10099' "$INST/config.yaml" && grep -q 'hysteria2://newpw123@198.51.100.10:10099' "$INST/config.yaml" \
@@ -218,7 +218,7 @@ run_case '2\n1\n' node_auth_manage
 unchanged "$ETC/beta.yaml" "$H0" && ok "auth 添加用户名步 EOF 未落盘" || bad "auth 添加 EOF 落盘了"
 
 run_case '2\n1\ncarol\ntestpw-carol\ntestpw-carol\ny\n' node_auth_manage
-assert "auth 菜单添加用户并重启生效" contains "已重启 beta 并确认 active"
+assert "auth 菜单添加用户并重启生效" contains "已重启 beta 并确认运行中"
 grep -q '"carol": "testpw-carol"' "$ETC/beta.yaml" \
   && grep -q '# warp-marker: keep-me' "$ETC/beta.yaml" \
   && grep -q '^acl:' "$ETC/beta.yaml" \
