@@ -167,7 +167,7 @@ run_case() { # name inputs marker cmd...
 # ---- 静态: 分享入口显眼 + 版本 ----
 grep -q "12.*分享服务管理" "$PANEL" && grep -q "12. 分享服务管理" "$PANEL" \
   && ok "分享入口: 服务端12 + 多节点12" || bad "分享入口缺失"
-[[ "$(cat "$REPO/VERSION")" == "2.5.3" ]] && ok "VERSION 2.5.3" || bad "VERSION 未 bump"
+[[ "$(cat "$REPO/VERSION")" == "2.5.4" ]] && ok "VERSION 2.5.4" || bad "VERSION 未 bump"
 grep -q "src/share_client.py:644" "$PANEL" && ok "share_client.py 进分发清单" || bad "share_client.py 不在分发清单"
 
 # ---- 导出探测: 多源/手动校验单元 ----
@@ -241,7 +241,7 @@ run_case "多节点2 新增gamma全流程" \
   '2\ngamma\n1\n1\n10004\nn\nn\n1\nn\n\n\n0\n' "节点 gamma 出口" node_menu
 [[ -f "$ETC/gamma.yaml" ]] && ok "gamma 节点落盘" || bad "gamma 节点未落盘"
 run_case "多节点3 状态+配置验证" '3\n2\n5\n\n0\n' "配置验证通过" node_menu
-run_case "多节点4 删除gamma(DEL确认)" '4\n4\nDEL\n\n0\n' "节点 gamma 已删除" node_menu
+run_case "多节点4 删除gamma(Y确认)" '4\n4\nY\n\n0\n' "节点 gamma 已删除" node_menu
 run_case "多节点4 删除取消不删" '4\n2\nNO\n\n0\n' "多节点管理" node_menu
 [[ -f "$ETC/alpha.yaml" ]] && ok "删除取消 alpha 还在" || bad "删除取消误删 alpha"
 run_case "多节点7 修改菜单返回(无字面转义)" '7\n2\n0\n\n0\n' "修改节点 alpha" node_menu

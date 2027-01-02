@@ -5170,9 +5170,7 @@ node_menu() {
             4)
                 local n; n=$(node_pick) || continue
                 [[ "$n" == "default" ]] && { print_error "默认节点请用主菜单 2 (卸载)"; continue; }
-                printf "确认删除节点 %s? 输入大写 DEL 确认: " "$n"
-                read -r dc || dc=""
-                if [[ "$dc" == "DEL" ]]; then
+                if ask_yn "确认删除节点 $n?" false && [[ "$ASK_YN" == "true" ]]; then
                     node_delete_core "$n"
                     case $? in
                         0)
@@ -5186,7 +5184,7 @@ node_menu() {
                         2) print_error "节点名非法: $n" ;;
                         *) print_error "删除节点 $n 失败" ;;
                     esac
-                fi ;;
+                else print_info "已取消删除"; fi ;;
             5)
                 ensure_node_dirs
                 node_export_all
@@ -12005,9 +12003,7 @@ cli_parrot_toggle() {
 # 客户端 节点删除
 client_node_delete() {
     local n; n=$(client_node_pick) || { print_warning "没有可删除的节点"; return; }
-    printf "删除已导入的客户端节点 %s? 输入 DEL 确认: " "$n"
-    local dc; read -r dc || dc=""
-    if [[ "$dc" != "DEL" ]]; then print_info "已取消"; return; fi
+    if ! ask_yn "删除已导入的客户端节点 $n?" false || [[ "$ASK_YN" != "true" ]]; then print_info "已取消"; return; fi
     rm -f "${CLIENT_NODE_DIR}/${n}.yaml"
     print_ok "✓ 已删除 ${n}.yaml (如它正是当前使用的节点, 请重新导入或切换其它节点)"
 }
