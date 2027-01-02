@@ -78,11 +78,29 @@ def public_base(health=None, record=None, content=""):
     host = os.environ.get("HY2_SHARE_PUBLIC_HOST", "").strip()
     if not host and content:
         m = re.search(r"hysteria2://[^@\s]+@\[([^\]]+)\]", content) or \
-            re.search(r"hysteria2://[^@\s]+@([^:\s/?#]+)", content) or \
-            re.search(r"^\s*server:\s*([^\s]+)", content, re.M)
+            re.search(r"hysteria2://[^@\s]+@([^:\s/?#]+)", content)
         if m:
             host = m.group(1).strip("[]")
-    if host and host not in ("127.0.0.1", "localhost", "::1"):
+        else:
+            # Mihomo YAML: 真解析 proxies[0].server (字符串才算)。
+            # 旧正则 `server:\s*(\S+)` 在 server 是列表时跨行抓到 "-",
+            # 拼出 http://-:9443 这种没地址的链接 (陈平 2027-01-02 实测)。
+            try:
+                import yaml
+                frag = yaml.safe_load(content) or {}
+                proxies = frag.get("proxies") or []
+                if proxies and isinstance(proxies[0], dict):
+                    srv = proxies[0].get("server")
+                    if isinstance(srv, str):
+                        host = srv.strip().strip("[]")
+            except Exception:
+                pass
+            if not host:
+                m = re.search(r"^[^\S\n]*server:[^\S\n]*([^\s]+)", content, re.M)
+                if m and m.group(1) not in ("-", "[]"):
+                    host = m.group(1).strip("\"'[]")
+    if host and host not in ("127.0.0.1", "localhost", "::1", "-", "[]") \
+            and re.fullmatch(r"[A-Za-z0-9._:-]+", host):
         port = urllib.parse.urlparse(admin_base()).port or 9443
         shown = "[%s]" % host if ":" in host else host
         return "http://%s:%s" % (shown, port), "node-host"

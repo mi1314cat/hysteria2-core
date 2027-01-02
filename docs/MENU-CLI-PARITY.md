@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.4.5: 修 IPv6 导出整批拒绝（陈平实测）：Mihomo server 裸 IPv6 引号（[] 只属 URI）、gecko obfs 全格式导出不再丢失（xray 明说不支持）、分享 public_base 真解析 proxies server 不再拼 http://-:9443、新节点密码与已有节点查重重摇。回归 tests/test_ipv6_mihomo_export.sh。
 - 2.4.4: 修回退回执误报：xray 缺失 skipped 未抛错路径同样回退 sing-box，feeder_kernel_actual/status/顶层 feeder_kernel 只认真实运行进程（pid cmdline/systemd ExecStart），不一致明说 warning；sbcli 发现认 conf/sbcli.py。RN+CC 双机直验真连/Mihomo/api6 全过，RN 隔离复验回退 PASS。
 - 2.4.3: 修 xray feeder direct api6 IPv6 泄漏真根因：UseIPv4 对纯 AAAA 域名按官方口径回退 AsIs（Go 拨号优先 v6），改 ForceIPv4 硬失败（freedom settings + sockopt 双写兼容新旧 xray），warp 出站 targetStrategy ForceIPv4 与 sing-box 侧拒 v6 对齐；RN 真 xray 26.12.22 实测 api6 失败、IPv4 出口正常。
 - 2.4.2: CC 复测阻断修：xray feeder 两入站 sniffing(destOverride http/tls, routeOnly)+DNS 对象式 UseIPv4 堵 direct api6 IPv6 泄漏；拉取参数按内核分（xray --role server --non-interactive / sing-box server --noninteractive）；sbcli 调用 ensure 不带 config、run 带 --name hy2；回执加 feeder_kernel_requested/actual。

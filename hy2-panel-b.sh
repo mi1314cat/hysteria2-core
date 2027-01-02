@@ -2320,7 +2320,7 @@ install_hysteria() {
     gen_selfsigned_cert "$MASQ_DOMAIN"
 
     # 生成随机密码
-    AUTH_PASSWORD=$(openssl rand -base64 16)
+    AUTH_PASSWORD=$(hy2_gen_unique_password)
 
     # 提示输入监听端口号
     PORT=$(generate_port "Hysteria") || return 1
@@ -2408,6 +2408,24 @@ install_hysteria() {
 # 原生CLI 的非交互建节点复用它, 传入 $HY2_ETC/<name>.yaml (不重新实现配置生成)。
 # YAML 双引号标量 (JSON 字符串即合法 YAML): 自由文本含冒号/引号/井号也不生成坏配置
 yaml_scalar() { python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1], ensure_ascii=False))' "$1"; }
+
+# 新节点密码必须与已有节点 (auth+obfs) 全不相同: 连续建两个节点密码一样
+# (陈平 2027-01-02 实测) 不管根因是复用全局变量还是撞随机, 生成时查已有
+# 节点 yaml 撞了就重摇, 最多 20 次。
+hy2_gen_unique_password() {
+    local cand f tries=0
+    while (( tries < 20 )); do
+        cand=$(openssl rand -base64 16 | tr -d '\n')
+        local clash=0
+        for f in "${HY2_ETC:-/etc/hysteria}"/*.yaml; do
+            [[ -f "$f" ]] || continue
+            if grep -qF "password: $cand" "$f" 2>/dev/null; then clash=1; break; fi
+        done
+        [[ $clash -eq 0 && "$cand" != "${AUTH_PASSWORD:-}" && "$cand" != "${OBFS_PASSWORD:-}" ]] && { printf '%s' "$cand"; return 0; }
+        tries=$((tries+1))
+    done
+    printf '%s' "$cand"
+}
 
 create_server_config() {
     local _out="${1:-${HY2_ETC}/config.yaml}"
@@ -2597,10 +2615,13 @@ create_client_config() {
         bw_up_cl="${SRV_BW_DOWN% *}"; bw_dn_cl="${SRV_BW_UP% *}"
     }
 
+    # IPv6: Mihomo server 裸写引号、URI host 带 []，两处不能混 (混了整批拒绝/链接坏)
+    local _pub_bare="${PUBLIC_IP#[}"; _pub_bare="${_pub_bare%]}"
+    local _pub_uri="$_pub_bare"; [[ "$_pub_bare" == *:* ]] && _pub_uri="[$_pub_bare]"
     cat << EOF > "$INSTALL_DIR/config.yaml"
 
   - name: Hy2-Hysteria2
-    server: $PUBLIC_IP
+    server: $(yaml_scalar "$_pub_bare")
     port: $PORT
     type: hysteria2
     up: "$bw_up_cl Mbps"
@@ -2614,7 +2635,7 @@ $obfs_lines
       - h3
 
 **********************************************************************************************************************
-   hysteria2://$(uri_encode "$AUTH_PASSWORD")@$PUBLIC_IP:$PORT?$insecure&sni=${sni}&alpn=h3&$link_obfs&upmbps=$bw_up_cl&downmbps=$bw_dn_cl${PIN_PART}${ech_link}#HY2
+   hysteria2://$(uri_encode "$AUTH_PASSWORD")@$_pub_uri:$PORT?$insecure&sni=${sni}&alpn=h3&$link_obfs&upmbps=$bw_up_cl&downmbps=$bw_dn_cl${PIN_PART}${ech_link}#HY2
 $ech_note
 
 EOF
@@ -3574,7 +3595,7 @@ apply_adv_defaults() {
     MASQ_TYPE="$ADV_MASQ_TYPE"; MASQ_DIR="$ADV_MASQ_DIR"; MASQ_STRING="$ADV_MASQ_STRING"
     OBFS_TYPE="$ADV_OBFS_TYPE"
     if [[ "$ADV_OBFS_ENABLED" == "true" ]]; then
-        OBFS_PASSWORD="$(openssl rand -base64 16 | tr -d '\n')"
+        OBFS_PASSWORD="$(hy2_gen_unique_password)"
     else
         OBFS_PASSWORD=""
     fi
@@ -4060,7 +4081,7 @@ node_add() {
         local ktype; ktype=$(cert_key_type "$ncert")
         [[ "$ktype" == "ed25519" ]] && print_warning "证书为 Ed25519: 实测 v2.12.3 时开启 Chrome Parrot 会握手失败 (CRYPTO_ERROR 0x128); 关闭 Chrome Parrot 后可正常连接 — 请在客户端同步关闭 Chrome Parrot"
     fi
-    nauth=$(openssl rand -base64 16)
+    nauth=$(hy2_gen_unique_password)
     nport=$(generate_port "Hysteria") || { print_info "已取消新增节点 (未落盘)"; return 1; }
 
     # 端口跳跃 / ECH (复用现有交互函数; obfs 在高级配置里, 不再两段式误导)
@@ -4348,7 +4369,7 @@ node_add_noninteractive() {
     : "${MIMIC_ENABLED:=false}"
     PORT="$port"
     HOP_RANGE="$hop"
-    AUTH_PASSWORD=$(openssl rand -base64 16)
+    AUTH_PASSWORD=$(hy2_gen_unique_password)
     OBFS_PASSWORD="$obfs_pw"
     ECH_ENABLED=false; ECH_PEM=""
     SRV_BW_UP=""; SRV_BW_DOWN=""; SRV_IGNORE_CBW=false; SRV_DISABLE_LOSSCOMP=false
@@ -8644,13 +8665,13 @@ one_click_deploy() {  # [$1=--confirm 菜单入口先确认, 误点可取消; de
         print_info "创建默认节点 (端口 $port, 自签证书, salamander 随机密码, BBR, masquerade bing.com)"
         MASQ_DOMAIN="bing.com"
         MASQ_TYPE="proxy"
-        OBFS_PASSWORD="$(openssl rand -base64 16)"
+        OBFS_PASSWORD="$(hy2_gen_unique_password)"
         OBFS_TYPE="salamander"
         PORT="$port"
         HOP_RANGE=""; LISTEN_HOST=""
         SRV_CONGESTION="bbr"; SRV_BBR_PROFILE="standard"
         SRV_BW_UP=""; SRV_BW_DOWN=""; SRV_IGNORE_CBW=false; SRV_DISABLE_LOSSCOMP=false
-        AUTH_PASSWORD="$(openssl rand -base64 16)"
+        AUTH_PASSWORD="$(hy2_gen_unique_password)"
         ECH_ENABLED=false; ECH_PEM=""
         SPEED_TEST=false; REALM_URI=""; REALM_STUN=""; DISABLE_UDP=false
         UDP_IDLE_TIMEOUT=""; RESOLVER=""; SNIFF=false
@@ -8803,7 +8824,7 @@ realms_create_node() {
         CERT_PATH="$ncert"; KEY_PATH="$nkey"; CERT_TRUSTED=false
     fi
     local nauth
-    nauth=$(openssl rand -base64 16)
+    nauth=$(hy2_gen_unique_password)
 
     # 6. 全局设置
     REALM_URI="$realm_uri"
@@ -13680,7 +13701,7 @@ node_advanced_edit() {  # [$1=节点名] 改某节点高级配置 (Y/N 或数字
         ask_choice "选择混淆类型" 2 "$_od" || return
         [[ "$ASK_CHOICE" == "2" ]] && ot=gecko || ot=salamander
         obfspw=$(node_advanced_cur "$uf" obfs_pw)
-        [[ -z "$obfspw" ]] && obfspw="$(openssl rand -base64 16 | tr -d '\n')"
+        [[ -z "$obfspw" ]] && obfspw="$(hy2_gen_unique_password)"
         if [[ "$ot" == "gecko" ]]; then
             # 已是 gecko 时 padding 回车保持当前值, 不抹掉
             gmin=$(node_advanced_cur "$uf" gecko_min); gmax=$(node_advanced_cur "$uf" gecko_max)
@@ -19390,7 +19411,7 @@ else:
     auth_cred = auth_pw
 obfs_block = top_block("obfs")
 obfs_type = block_get(obfs_block, "type")
-obfs_pw = block_get(obfs_block, "password") if obfs_type == "salamander" else ""
+obfs_pw = block_get(obfs_block, "password") if obfs_type in ("salamander", "gecko") else ""
 ech_block = top_block("ech")
 ech_path = block_get(ech_block, "keyPath")
 bw_block = top_block("bandwidth")
@@ -19542,8 +19563,8 @@ def hysteria_yaml():
         L.append("  # 也接受 pem 文件路径，但 base64 更省事。ECHKeys 里的私钥只留在服务端）")
     if obfs_pw:
         L.append("obfs:")
-        L.append("  type: salamander")
-        L.append("  salamander:")
+        L.append("  type: %s" % obfs_type)
+        L.append("  %s:" % obfs_type)
         L.append("    password: \"%s\"" % obfs_disp)
     if is_hop:
         L.append("transport:")
@@ -19559,7 +19580,9 @@ def hysteria_yaml():
 def mihomo_yaml():
     L = ["# mihomo(Clash.Meta) proxies 片段 — 节点 %s" % dname, "proxies:", "  - name: %s" % dname,
          "    type: hysteria2",
-         "    server: %s" % host_disp,
+         # Mihomo server 字段是裸主机名/IP: IPv6 不能带 [] (带了 YAML 解析成
+         # 列表, 内核整批拒绝 provider; [] 只属于 URI 的 host 部分)
+         "    server: %s" % json.dumps(host),
          "    port: %d" % first_port,
          "    password: \"%s\"" % auth_disp,
          "    sni: %s" % (sni or host),
@@ -19567,7 +19590,7 @@ def mihomo_yaml():
     if insecure and pin:
         L.append("    fingerprint: %s" % pin)
     if obfs_pw:
-        L.append("    obfs: salamander")
+        L.append("    obfs: %s" % obfs_type)
         L.append("    obfs-password: \"%s\"" % obfs_disp)
     if is_hop:
         L.append("    ports: %s" % port_spec)
@@ -19609,7 +19632,7 @@ def singbox_json():
         except Exception:
             pass
     if obfs_pw:
-        ob["obfs"] = {"type": "salamander", "password": obfs_disp}
+        ob["obfs"] = {"type": obfs_type, "password": obfs_disp}
     tls = {"enabled": True, "server_name": sni or host, "insecure": bool(insecure),
            "alpn": ["h3"]}
     if insecure and pin:
@@ -19715,9 +19738,13 @@ def xray_json():
         qp["udpHop"] = {"ports": port_spec, "interval": XRAY_HOP_INTERVAL}
     if qp:
         fm["quicParams"] = qp
-    if obfs_pw:
+    if obfs_pw and obfs_type == "salamander":
         # 全小写 finalmask.udp；节点开了 salamander 而客户端不带 = 握手一定失败
         fm["udp"] = [{"type": "salamander", "settings": {"password": obfs_disp}}]
+    elif obfs_pw:
+        warnings.append("节点 obfs 是 %s: xray finalmask 只认 salamander, xray 配置未带混淆、"
+                        "连不上该节点; 请用 hysteria/mihomo/sing-box 格式或把节点 obfs 改回 salamander"
+                        % obfs_type)
     if fm:
         ss["finalmask"] = fm
     outbound = {
@@ -19745,7 +19772,7 @@ def share_uri():
     if insecure and pin:  # T-047: URI 带 pin 锁证书, 与面板/旧单节点路径对齐
         q.append("pin=%s" % pin)
     if obfs_pw:
-        q.append("obfs=salamander")
+        q.append("obfs=%s" % obfs_type)
         q.append("obfs-password=%s" % urllib.parse.quote(obfs_pw, safe=""))
     else:
         q.append("obfs=none")
@@ -25756,7 +25783,7 @@ _hy2x_node_advanced() {  # show|set --name N [...]
     v=$(_hy2x_arg --quic-disable-pmtu "$@"); if [[ -n "$v" ]]; then qp=$(_hy2x_bool "$v"); [[ -n "$qp" ]] || { _json_fail INVALID_ARGUMENT "--quic-disable-pmtu 只允许 on|off" null 2; return 2; }; fi
     case "$mt" in proxy|file|string) ;; *) _json_fail INVALID_ARGUMENT "--masq-type 只允许 proxy|file|string" null 2; return 2;; esac
     case "$ot" in ""|off) ot="__off__";; salamander|gecko) ;; *) _json_fail INVALID_ARGUMENT "--obfs-type 只允许 off|salamander|gecko" null 2; return 2;; esac
-    if [[ "$ot" != "__off__" && -z "$pw" ]]; then pw="$(openssl rand -base64 16 | tr -d '\n')"; fi
+    if [[ "$ot" != "__off__" && -z "$pw" ]]; then pw="$(hy2_gen_unique_password)"; fi
     if [[ "$ot" == "gecko" ]]; then gmin="${gmin:-0}"; gmax="${gmax:-800}"
       [[ "$gmin" =~ ^[0-9]+$ && "$gmax" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "--gecko-min/--gecko-max 须为数字" null 2; return 2; }; fi
     mi="${mi:-eth0}"; qidle="${qidle:-30s}"
