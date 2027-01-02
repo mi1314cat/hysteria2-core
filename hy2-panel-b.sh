@@ -87,6 +87,95 @@ else
 fi
 
 # =========================================================
+# 角色记忆 (2027-01-02 陈平): 首次选服务端/客户端后记住, 之后直达不再问。
+# 记录 $INSTALL_DIR/role.txt (更新重装不覆盖: install.sh 覆盖清单不含它)。
+# 无记录先按现有资产推断 (有服务端节点→server, 有客户端配置→client) 并写入;
+# 都无才问一次 (表格选择) 并保存。显式参数 server/client 覆盖并更新记录;
+# 菜单里「切换角色」同一样式, 切换后更新记录并直达新角色菜单。
+# =========================================================
+HY2_ROLE_NEXT=""
+hy2_role_file() { printf '%s' "${HY2_ROLE_FILE:-$INSTALL_DIR/role.txt}"; }
+hy2_role_read() {  # → stdout server|client, 无/非法记录返回 1
+    local f v; f="$(hy2_role_file)"
+    [[ -f "$f" ]] || return 1
+    v=$(tr -d '[:space:]' < "$f" 2>/dev/null)
+    case "$v" in server|client) printf '%s' "$v" ;; *) return 1 ;; esac
+}
+hy2_role_save() {  # $1=server|client; 写失败只警告不挡面板
+    local f; f="$(hy2_role_file)"
+    case "${1:-}" in server|client) ;; *) return 1 ;; esac
+    mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+    printf '%s\n' "$1" > "$f" 2>/dev/null || return 1
+    chmod 600 "$f" 2>/dev/null || true
+}
+hy2_role_infer() {  # 按现有资产推断 → stdout server|client, 都无返回 1
+    local f b
+    if [[ -f "$HY2_ETC/config.yaml" ]] \
+       && ! grep -vE '^[[:space:]]*#' "$HY2_ETC/config.yaml" 2>/dev/null \
+            | grep -qE 'your\.domain\.net|your@email\.com'; then
+        printf 'server'; return 0
+    fi
+    shopt -s nullglob
+    for f in "$HY2_ETC"/*.yaml; do
+        b=$(basename "$f" .yaml)
+        [[ "$b" == config ]] && continue
+        shopt -u nullglob; printf 'server'; return 0
+    done
+    local cdir="${CLIENT_DIR:-$INSTALL_DIR/client}"
+    if [[ -f "$cdir/current.yaml" ]]; then
+        shopt -u nullglob; printf 'client'; return 0
+    fi
+    for f in "$cdir"/nodes/*.yaml; do
+        shopt -u nullglob; printf 'client'; return 0
+    done
+    shopt -u nullglob
+    return 1
+}
+hy2_role_resolve() {  # 记录 → 推断(写入) → 空 (调用方决定问不问)
+    local r
+    if r=$(hy2_role_read); then printf '%s' "$r"; return 0; fi
+    if r=$(hy2_role_infer); then hy2_role_save "$r" || true; printf '%s' "$r"; return 0; fi
+    return 1
+}
+# 角色表格选择 (风格插件: 横幅/标题+表头+定宽行+0退出/返回, 回车默认明示)
+# $1=0 档文案 (退出|返回); 选中置 HY2_ROLE_PICKED 并返回 0, 选 0/EOF 返回 1
+HY2_ROLE_PICKED=""
+hy2_role_pick() {
+    local zero_label="${1:-退出}" sel
+    HY2_ROLE_PICKED=""
+    while true; do
+        clear 2>/dev/null || true
+        declare -F hy2_banner >/dev/null 2>&1 && hy2_banner "选择角色"
+        echo -e "----------------------
+  ${GREEN}选择角色${PLAIN} (只问第一次, 之后直达; 菜单里可切换)
+  ----------------------------------------------------------------------
+  编号 角色       说明
+  ----------------------------------------------------------------------
+  ${GREEN}01)${PLAIN} 服务端     这台开放入口给别人连
+  ${GREEN}02)${PLAIN} 客户端     这台连别人的节点
+  ----------------------------------------------------------------------
+  0) ${zero_label}"
+        if ! read -p "选择角色 [1-2, 回车=1, 0=${zero_label}]: " sel; then
+            echo "输入流已结束 (EOF), 已取消"; return 1
+        fi
+        case "$sel" in
+            ""|1) HY2_ROLE_PICKED=server; return 0 ;;
+            2)    HY2_ROLE_PICKED=client; return 0 ;;
+            0)    return 1 ;;
+            *)    echo -e "${RED}无效的选项 ${sel}${PLAIN} (输 1/2, 回车=1, 0=${zero_label})" ;;
+        esac
+    done
+}
+# 菜单「切换角色」: 表格选 → 保存 → 置 HY2_ROLE_NEXT, 调用菜单 return 后
+# 由 main 调度循环直达新角色 (不嵌套菜单)。选 0 返回不切换。
+hy2_role_switch() {
+    hy2_role_pick "返回" || return 1
+    hy2_role_save "$HY2_ROLE_PICKED" || true
+    HY2_ROLE_NEXT="$HY2_ROLE_PICKED"
+    print_ok "已切换角色: $([[ "$HY2_ROLE_PICKED" == server ]] && echo 服务端 || echo 客户端) (已记住, 下次直达)"
+}
+
+# =========================================================
 # 带宽参数 (唯一持久化默认值源; 单位 Mbps, 数值型)
 # 语义: CLIENT_BW_(UP|DOWN) = 客户端角度
 #   CLIENT_BW_UP   = 客户端 → 服务端   (官方: client.up; 同时 = server.down)
@@ -9292,10 +9381,11 @@ server_menu() {
   ${GREEN}10.${PLAIN} Realms P2P 中转 (无公网 IP 场景)
   ${GREEN}11.${PLAIN} WARP 管理 (warp-core 可选增强: 标记/域名/落地出口)
   ${GREEN}12.${PLAIN} 分享服务管理 (生成链接转交客户端 / 查看 / 撤销)
+  ${GREEN}13.${PLAIN} 切换角色 (服务端 / 客户端, 记住后直达)
   ${GREEN}0.${PLAIN} 返回
   ----------------------
   (整机初始化 / 重装 默认节点 在 4.系统与内核 → 3)"
-        read -p "请输入选项 [0-12]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-13]: " sm || { echo "输入被中断, 安全退出"; exit 130; }
         case "$sm" in
             0) return ;;
             1) node_menu ;;
@@ -9310,6 +9400,7 @@ server_menu() {
             10) realms_menu ;;
             11) warp_menu ;;
             12) share_service_menu ;;
+            13) hy2_role_switch; [[ -n "$HY2_ROLE_NEXT" ]] && return ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键返回..." && echo
@@ -11694,9 +11785,10 @@ client_dashboard() {
   ${GREEN}7.${PLAIN} 内核管理
   ${GREEN}8.${PLAIN} 带宽默认值
   ${GREEN}9.${PLAIN} 中继管理
+  ${GREEN}10.${PLAIN} 切换角色 (服务端 / 客户端, 记住后直达)
   ${GREEN}0.${PLAIN} 返回
   ----------------------"
-        read -p "请输入选项 [0-9]: " cd || { echo "输入被中断, 安全退出"; exit 130; }
+        read -p "请输入选项 [0-10]: " cd || { echo "输入被中断, 安全退出"; exit 130; }
         case "$cd" in
             0) return ;;
             1) cli_node_menu ;;
@@ -11708,6 +11800,7 @@ client_dashboard() {
             7) cli_kernel_menu ;;
             8) bw_menu ;;
             9) relay_menu ;;
+            10) hy2_role_switch; [[ -n "$HY2_ROLE_NEXT" ]] && return ;;
             *) print_error "无效的选项" ;;
         esac
         echo && read -p "按回车键返回..." && echo
@@ -12462,6 +12555,7 @@ ${GREEN}1.${PLAIN} 服务端        (多节点 / 分流 / 日志)
 ${GREEN}2.${PLAIN} 客户端        (节点 / 当前节点设置 / 中继)
 ${GREEN}3.${PLAIN} 状态与诊断
 ${GREEN}4.${PLAIN} 系统与内核    (内核更新 / 整机初始化)
+${GREEN}5.${PLAIN} 切换角色      (服务端 / 客户端, 记住后直达)
 ${GREEN}0.${PLAIN} 退出
 ----------------------
 服务端状态:     ${hysteria_server_status_text}
@@ -12471,18 +12565,21 @@ ${GREEN}0.${PLAIN} 退出
 节点数:         ${GREEN}${#NODE_NAMES[@]}${PLAIN}
 ----------------------
 (快捷兼容: s=总状态 c=客户端面板 b=带宽默认值)"
-    read -p "请输入选项 [0-4]: " choice || { clear;echo;echo "输入流被中断, 已安全退出"; exit 130; }
+    read -p "请输入选项 [0-5]: " choice || { clear;echo;echo "输入流被中断, 已安全退出"; exit 130; }
     case "$choice" in
         0) clear;exit 0 ;;
-        1) server_menu ;;
-        2) client_dashboard ;;
+        1) hy2_role_save server || true; server_menu ;;
+        2) hy2_role_save client || true; client_dashboard ;;
         3) diag_menu ;;
         4) sys_kernel_menu ;;
+        5) hy2_role_switch; [[ -n "$HY2_ROLE_NEXT" ]] && return ;;
         s|S) show_status_overview ;;
-        c|C) client_dashboard ;;
+        c|C) hy2_role_save client || true; client_dashboard ;;
         b|B) bw_menu ;;
         *) echo -e "${RED}无效的选项 ${choice}${PLAIN}" ;;
     esac
+    # 子菜单里切换了角色: 交回 main 调度直达新角色, 不再停主菜单
+    [[ -n "$HY2_ROLE_NEXT" ]] && return
 
     echo && read -p "按回车键返回主菜单..." && echo
 }
@@ -13948,15 +14045,41 @@ main() {
         create_shortcut
     fi
 
-    # >>> HY2_ARGV_ROUTE_BEGIN
+    # 角色记忆: 显式 server/client 覆盖并更新记录; 无参先读记录/按资产推断
+    # 直达, 都无才表格问一次并保存。未知参数保持旧行为进主菜单。
     case "$_role" in
-        server) server_menu ;;   # 自带 while 循环; 返回即退出面板
-        client) client_dashboard ;;
-        deploy) one_click_deploy ;;
-        status) sys_status 2>/dev/null; echo "节点:"; node_list 2>/dev/null ;;
-        check)  scan_nodes; for n in ${NODE_NAMES[@]+"${NODE_NAMES[@]}"}; do uf="$(node_file "$n")"; echo "== $n"; if validate_node_cfg "$uf" 2>/dev/null; then echo "  OK"; else echo "  FAIL"; fi; done ;;
-        *)      while true; do show_menu; done ;;
+        server|client) hy2_role_save "$_role" || true ;;
+        menu)
+            if [[ $# -eq 0 ]]; then
+                local _saved=""
+                if _saved=$(hy2_role_resolve); then
+                    _role="$_saved"
+                elif hy2_role_pick "退出"; then
+                    _role="$HY2_ROLE_PICKED"; hy2_role_save "$_role" || true
+                else
+                    return 0
+                fi
+            fi
+            ;;
     esac
+
+    # >>> HY2_ARGV_ROUTE_BEGIN
+    # 调度循环: 菜单里切换角色置 HY2_ROLE_NEXT 并 return, 这里直达新角色
+    # (不嵌套菜单); server/client 菜单选 0 返回即退出面板, 主菜单循环。
+    while true; do
+        case "$_role" in
+            server) server_menu ;;   # 自带 while 循环; 返回即退出面板
+            client) client_dashboard ;;
+            deploy) one_click_deploy ;;
+            status) sys_status 2>/dev/null; echo "节点:"; node_list 2>/dev/null ;;
+            check)  scan_nodes; for n in ${NODE_NAMES[@]+"${NODE_NAMES[@]}"}; do uf="$(node_file "$n")"; echo "== $n"; if validate_node_cfg "$uf" 2>/dev/null; then echo "  OK"; else echo "  FAIL"; fi; done ;;
+            *)      show_menu ;;
+        esac
+        if [[ -n "$HY2_ROLE_NEXT" ]]; then
+            _role="$HY2_ROLE_NEXT"; HY2_ROLE_NEXT=""; continue
+        fi
+        [[ "$_role" == "menu" ]] || break
+    done
     # <<< HY2_ARGV_ROUTE_END
 }
 

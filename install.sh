@@ -67,6 +67,45 @@ print_info() { echo -e "${GREEN}[Info]${PLAIN} $1"; }
 print_warn() { echo -e "${YELLOW}[Warn]${PLAIN} $1"; }
 print_error() { echo -e "${RED}[Error]${PLAIN} $1"; }
 
+# 角色记忆 (与面板 hy2_role_* 同一文件/语义): $HY2_INSTALL_ROOT/role.txt
+# 更新重装覆盖清单不含 role.txt, 记录保留。无记录按资产推断, 都无才问一次。
+hy2_role_file() { printf '%s' "${HY2_ROLE_FILE:-$HY2_INSTALL_ROOT/role.txt}"; }
+hy2_role_read() {
+    local f v; f="$(hy2_role_file)"
+    [[ -f "$f" ]] || return 1
+    v=$(tr -d '[:space:]' < "$f" 2>/dev/null)
+    case "$v" in server|client) printf '%s' "$v" ;; *) return 1 ;; esac
+}
+hy2_role_save() {
+    local f; f="$(hy2_role_file)"
+    case "${1:-}" in server|client) ;; *) return 1 ;; esac
+    mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+    printf '%s\n' "$1" > "$f" 2>/dev/null || return 1
+    chmod 600 "$f" 2>/dev/null || true
+}
+hy2_role_infer() {  # 有服务端节点→server, 有客户端配置→client, 都无返回 1
+    local f b
+    if [[ -f "$HY2_ETC/config.yaml" ]] \
+       && ! grep -vE '^[[:space:]]*#' "$HY2_ETC/config.yaml" 2>/dev/null \
+            | grep -qE 'your\.domain\.net|your@email\.com'; then
+        printf 'server'; return 0
+    fi
+    shopt -s nullglob
+    for f in "$HY2_ETC"/*.yaml; do
+        b=$(basename "$f" .yaml)
+        [[ "$b" == config ]] && continue
+        shopt -u nullglob; printf 'server'; return 0
+    done
+    if [[ -f "$HY2_INSTALL_ROOT/client/current.yaml" ]]; then
+        shopt -u nullglob; printf 'client'; return 0
+    fi
+    for f in "$HY2_INSTALL_ROOT"/client/nodes/*.yaml; do
+        shopt -u nullglob; printf 'client'; return 0
+    done
+    shopt -u nullglob
+    return 1
+}
+
 # 旧目录 -> 新目录: 内容合并 (新目录已有文件不覆盖, 数据以新为准),
 # 成功后旧路径换成指向新目录的软链, 旧脚本/旧 unit/肌肉记忆继续可用。
 # 守卫: 旧路径不能是 /、不能是新目录本身或其祖先, 防误删。
@@ -293,13 +332,59 @@ if [[ -f "$HY2_INSTALL_ROOT/warp.json" ]] && { { [[ "$HY2_UNIT_DIR" == "/etc/sys
 fi
 
 print_info "install done"
-if [[ -z "$ROLE" ]]; then
+# 角色记忆: 显式参数覆盖并更新记录; 无参先读记录直达, 无记录按资产推断
+# 并写入, 都无才表格问一次并保存 (之后更新重跑不再问)。
+if [[ -n "$ROLE" ]]; then
+    hy2_role_save "$ROLE" || true
+elif ROLE=$(hy2_role_read); then
+    print_info "已记住角色: $([[ "$ROLE" == server ]] && echo 服务端 || echo 客户端), 直接进入 (菜单里可切换)"
+    # 非交互 (无 tty): 安装已成功, 不进菜单冒充失败, 给入口提示退出
+    if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+        echo "面板入口: $HY2_SHIM (已记住角色, 直达$([[ "$ROLE" == server ]] && echo 服务端 || echo 客户端)菜单)"
+        exit 0
+    fi
+    exec 3>&- 3<&-
+elif ROLE=$(hy2_role_infer); then
+    hy2_role_save "$ROLE" || true
+    print_info "按现有资产推断角色: $([[ "$ROLE" == server ]] && echo 服务端 || echo 客户端), 已记住, 直接进入 (菜单里可切换)"
+    if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+        echo "面板入口: $HY2_SHIM (已记住角色, 直达$([[ "$ROLE" == server ]] && echo 服务端 || echo 客户端)菜单)"
+        exit 0
+    fi
+    exec 3>&- 3<&-
+else
+    ROLE=""
     # -r /dev/tty 不够: 无控制终端时文件可读但 open 报 ENXIO, set -e 直接带走
     if { exec 3<>/dev/tty; } 2>/dev/null; then
-        echo "请选择角色: 1) 服务端  2) 客户端  0) 退出" >&3
-        read -r _sel <&3 || _sel=0
+        while [[ -z "$ROLE" ]]; do
+            cat >&3 <<'ROLEART'
+                       |\__/,|   (\
+                     _.|o o  |_   ) )
+   -------------(((---(((-------------------
+                   catmi.hysteria2
+   -----------------------------------------
+HY2-Panel — Hysteria2 管理脚本   [ 选择角色 ]
+----------------------
+  选择角色 (只问第一次, 之后直达; 菜单里可切换)
+  ----------------------------------------------------------------------
+  编号 角色       说明
+  ----------------------------------------------------------------------
+  01) 服务端     这台开放入口给别人连
+  02) 客户端     这台连别人的节点
+  ----------------------------------------------------------------------
+  0) 退出
+ROLEART
+            printf '选择角色 [1-2, 回车=1, 0=退出]: ' >&3
+            read -r _sel <&3 || _sel=0
+            case "$_sel" in
+                ""|1) ROLE=server ;;
+                2)    ROLE=client ;;
+                0)    exec 3>&- 3<&-; exit 0 ;;
+                *)    echo -e "${RED}无效的选项 ${_sel}${PLAIN} (输 1/2, 回车=1, 0=退出)" >&3 ;;
+            esac
+        done
         exec 3>&- 3<&-
-        case "$_sel" in 1) ROLE=server;; 2) ROLE=client;; 0) exit 0;; *) echo "无效选择" >&2; exit 2;; esac
+        hy2_role_save "$ROLE" || true
     else
         # 非交互 (ssh 无 tty / 脚本调用): 安装已经成功, 别用 exit 2 冒充失败
         echo "usage: bash install.sh [server|client] [--skip-kernel]"

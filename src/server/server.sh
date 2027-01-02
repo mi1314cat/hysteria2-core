@@ -18,9 +18,18 @@ if [[ -n "${HY2_NONINTERACTIVE:-}" ]]; then
 fi
 
 hy2_status_bar 2>/dev/null || true
-if declare -F server_menu >/dev/null 2>&1; then
-    server_menu
-else
-    print_error "引擎未提供 server_menu ($ENGINE)"
-    exit 1
-fi
+# 角色记忆: 进服务端即记 server; 菜单里切换角色后直达新角色菜单
+declare -F hy2_role_save >/dev/null 2>&1 && { hy2_role_save server || true; }
+_role=server
+while true; do
+    case "$_role" in
+        server)
+            if declare -F server_menu >/dev/null 2>&1; then server_menu
+            else print_error "引擎未提供 server_menu ($ENGINE)"; exit 1; fi ;;
+        client)
+            if declare -F client_dashboard >/dev/null 2>&1; then client_dashboard
+            else print_error "引擎未提供 client_dashboard ($ENGINE)"; exit 1; fi ;;
+    esac
+    [[ -n "${HY2_ROLE_NEXT:-}" ]] || break
+    _role="$HY2_ROLE_NEXT"; HY2_ROLE_NEXT=""
+done
