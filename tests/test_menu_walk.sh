@@ -167,7 +167,7 @@ run_case() { # name inputs marker cmd...
 # ---- 静态: 分享入口显眼 + 版本 ----
 grep -q "12.*分享服务管理" "$PANEL" && grep -q "12. 分享服务管理" "$PANEL" \
   && ok "分享入口: 服务端12 + 多节点12" || bad "分享入口缺失"
-[[ "$(cat "$REPO/VERSION")" == "2.4.4" ]] && ok "VERSION 2.4.4" || bad "VERSION 未 bump"
+[[ "$(cat "$REPO/VERSION")" == "2.5.0" ]] && ok "VERSION 2.5.0" || bad "VERSION 未 bump"
 grep -q "src/share_client.py:644" "$PANEL" && ok "share_client.py 进分发清单" || bad "share_client.py 不在分发清单"
 
 # ---- 导出探测: 多源/手动校验单元 ----
@@ -236,8 +236,9 @@ out=$(timeout 15 bash "$PANEL" --json capabilities 2>/dev/null)
 # ---- 多节点菜单 1-12 ----
 run_case "多节点1 列表" '1\n\n0\n' "01) default" node_menu
 run_case "多节点2 新增取消" '2\n0\n\n0\n' "已取消新增节点" node_menu
+CASE_ENV='export HY2_EXPORT_IPV4=198.51.100.10 HY2_EXPORT_NO_PROBE=1'
 run_case "多节点2 新增gamma全流程" \
-  '2\ngamma\n1\n1\n10004\nn\nn\n1\nn\nn\n\n0\n' "节点 gamma 出口" node_menu
+  '2\ngamma\n1\n1\n10004\nn\nn\n1\nn\n\n\n0\n' "节点 gamma 出口" node_menu
 [[ -f "$ETC/gamma.yaml" ]] && ok "gamma 节点落盘" || bad "gamma 节点未落盘"
 run_case "多节点3 状态+配置验证" '3\n2\n5\n\n0\n' "配置验证通过" node_menu
 run_case "多节点4 删除gamma(DEL确认)" '4\n4\nDEL\n\n0\n' "节点 gamma 已删除" node_menu

@@ -392,10 +392,11 @@ generate_port() {
 }
 
 # 选择伪装域名 (内置列表 / 自定义 / 回车随机) -> 全局 MASQ_DOMAIN
-select_masq_domain() {
+select_masq_domain() {  # [$1=标题] 默认伪装域名; 自签流程传 "域名 (SNI 与伪装共用)"
     # 0 返回 1; EOF 返回 2 (取消); 非法重问, 不随机替用户选 (T-046)
+    local _title="${1:-选择伪装域名}"
     while true; do
-        echo -e "${GREEN}选择伪装域名${PLAIN} (客户端 SNI / 伪装目标)"
+        echo -e "${GREEN}${_title}${PLAIN} (客户端 SNI / 伪装目标)"
         echo "----------------------------------------------------------------------"
         printf '  %-4s %-28s %s\n' "编号" "伪装域名" "说明"
         echo "----------------------------------------------------------------------"
@@ -1299,10 +1300,22 @@ ask_cert() {
     CERT_TRUSTED=false
     CERT_MODE=""; CERT_INSTALL_NOTE=""; CERT_INSTALL_WARN=""
     CERT_PATH=""; KEY_PATH=""; CERT_DOMAIN=""
+    # 伪装域名与 SNI/证书域名是同一概念, 只问一次 (陈平 2027-01-02):
+    # 真证书 -> SNI=证书域名, 伪装默认同域名不再问 (高级配置可改);
+    # 自签 -> 只问一个域名, SNI 与伪装共用。$1=预置域名时自签直接用不问。
+    MASQ_DOMAIN="${1:-}"
     local choice f pair lbl
     _ask_cert_selfsigned() {
+        if [[ -z "$MASQ_DOMAIN" ]]; then
+            select_masq_domain "选择域名 (SNI 与伪装共用)" || return $?
+        fi
         CERT_PATH="${HY2_ETC:-/etc/hysteria}/server.crt"; KEY_PATH="${HY2_ETC:-/etc/hysteria}/server.key"
         CERT_DOMAIN="$MASQ_DOMAIN"; CERT_TRUSTED=false
+        print_info "域名: ${MASQ_DOMAIN} (SNI 与伪装共用)"
+    }
+    _ask_cert_trusted_done() {  # 真证书选定后: 伪装默认=证书域名, 不再单独问
+        MASQ_DOMAIN="$CERT_DOMAIN"
+        print_info "SNI / 伪装域名: ${CERT_DOMAIN} (跟随证书, 高级配置可改伪装)"
     }
     while true; do
         echo -e "  ${GREEN}证书方案${PLAIN}" >&2
@@ -1320,13 +1333,13 @@ ask_cert() {
         fi
         choice=$(clean_input2 "$choice")
         case "$choice" in
-            ""|1) _ask_cert_selfsigned; return 0 ;;
+            ""|1) _ask_cert_selfsigned; return $? ;;
             0|q|Q) print_info "已取消证书选择, 返回上一层" >&2; return 1 ;;
             2)
                 scan_certs
                 if ((${#FOUND_CERTS[@]} == 0)); then
                     print_warning "未扫描到可用证书, 退回自签"
-                    _ask_cert_selfsigned; return 0
+                    _ask_cert_selfsigned; return $?
                 fi
                 echo -e "  ${GREEN}检测到已有证书${PLAIN}" >&2
                 echo "  ----------------------------------------------------------------------" >&2
@@ -1366,7 +1379,7 @@ ask_cert() {
                         choice=3; break   # 转手动路径分支
                     fi
                     if [[ "$choice" == "$((i+1))" ]]; then
-                        _ask_cert_selfsigned; return 0
+                        _ask_cert_selfsigned; return $?
                     fi
                     local matched="" pp
                     for pp in "${usable[@]}"; do
@@ -1390,6 +1403,7 @@ ask_cert() {
                         else
                             cert_fix_inplace_perms "$CERT_PATH" "$KEY_PATH" || true
                         fi
+                        _ask_cert_trusted_done
                         print_ok "使用证书: $CERT_DOMAIN (crt=$CERT_PATH key=$KEY_PATH mode=${CERT_MODE:-in-place})"
                         return 0
                     fi
@@ -1435,6 +1449,7 @@ ask_cert() {
                     else
                         cert_fix_inplace_perms "$CERT_PATH" "$KEY_PATH" || true
                     fi
+                    _ask_cert_trusted_done
                     print_ok "使用手动证书: $CERT_DOMAIN (mode=${CERT_MODE:-in-place})"
                     return 0
                 fi
@@ -2326,13 +2341,12 @@ install_hysteria() {
     # 官方安装器会留样本 config.yaml + 裸单元: 先隔离, 后面生成真配置再启用。
     hy2_quarantine_placeholder_default || true
 
-    # 选择伪装域名
-    select_masq_domain || return 1
-
-    # 证书方案 (默认自签; 真证书/手动路径可选)
-    ask_cert "$MASQ_DOMAIN" || { print_info "已取消安装配置 (未生成)"; return 1; }
-    # 生成自签证书 (CN = 伪装域名)
-    gen_selfsigned_cert "$MASQ_DOMAIN"
+    # 证书方案先问 (伪装/SNI 域名合并只问一次, 见 ask_cert)
+    ask_cert || { print_info "已取消安装配置 (未生成)"; return 1; }
+    # 只有自签才生成证书 (CN = 域名); 真证书绝不覆盖
+    if [[ "$CERT_TRUSTED" != "true" ]]; then
+        gen_selfsigned_cert "$MASQ_DOMAIN"
+    fi
 
     # 生成随机密码
     AUTH_PASSWORD=$(hy2_gen_unique_password)
@@ -2347,33 +2361,12 @@ install_hysteria() {
     echo ""
     ask_srv_congestion || { print_info "已取消安装 (未落盘)"; return 1; }  # 拥塞/bandwidth
 
-    # 获取公网 IP 地址
-    PUBLIC_IP_V4=$(curl -s https://api.ipify.org)
-    PUBLIC_IP_V6=$(curl -s https://api64.ipify.org)
-    echo "公网 IPv4 地址: $PUBLIC_IP_V4"
-    echo "公网 IPv6 地址: $PUBLIC_IP_V6"
-
-    # 选择使用哪个公网 IP 地址
-    echo "请选择要使用的公网 IP 地址:"
-    echo "1. $PUBLIC_IP_V4 (默认)"
-    echo "2. $PUBLIC_IP_V6"
-    echo "3. 自定义 IP"
-    read -p "请输入对应的数字选择: " IP_CHOICE
-
-    case "$IP_CHOICE" in
-        1)
-            PUBLIC_IP=$PUBLIC_IP_V4
-            ;;
-        2)
-            PUBLIC_IP=$PUBLIC_IP_V6
-            ;;
-        3)
-            read -p "请输入自定义的公网 IP 地址: " PUBLIC_IP
-            ;;
-        *)
-            PUBLIC_IP=$PUBLIC_IP_V4
-            ;;
-    esac
+    # 客户端连接地址必问 (表格实测项, 存 default 节点导出沿用)
+    local _ch_dom=""
+    [[ "$CERT_TRUSTED" == "true" ]] && _ch_dom="$CERT_DOMAIN"
+    ask_client_host "$_ch_dom" || { print_info "已取消安装配置 (未生成)"; return 1; }
+    PUBLIC_IP="$CLIENT_HOST"
+    node_save_client_host default "$PUBLIC_IP"
 
     # ECH 密钥生成 (hysteria >= 2.12.3 官方 'hysteria ech' 子命令, 唯一实现 ech_gen_pem)
     ECH_PEM=""; ECH_CONFIG=""; ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-$MASQ_DOMAIN}"
@@ -2815,6 +2808,72 @@ detect_public_ip() {
     return 1
 }
 
+# ---- 客户端连接地址 (陈平 2027-01-02: 生成客户端必须问 IPv4/IPv6/域名) ----
+# 选择存节点导出目录 client_host.txt, 导出/分享/交付页沿用, 不再自动乱选;
+# 老节点无记录时导出走原自动探测逻辑。
+node_client_host_file() { printf '%s/%s/client_host.txt' "$NODES_OUT_DIR" "$1"; }
+node_saved_client_host() {  # $1=节点 → 已存地址 (无/非法输出空)
+    local f h; f=$(node_client_host_file "$1")
+    [[ -f "$f" ]] || return 0
+    h=$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')
+    [[ -n "$h" ]] && validate_export_host_manual "$h" 2>/dev/null
+}
+node_save_client_host() {  # $1=节点 $2=地址
+    local f; f=$(node_client_host_file "$1")
+    mkdir -p "$(dirname "$f")" 2>/dev/null
+    printf '%s\n' "$2" > "$f" && chmod 600 "$f" 2>/dev/null
+}
+host_uri_form() {  # URI/原生 server: IPv6 带 []
+    if [[ "$1" == *:* && "$1" != \[* ]]; then printf '[%s]' "$1"; else printf '%s' "$1"; fi
+}
+host_mihomo_form() {  # Mihomo server: 字段: IPv6 裸地址加引号 (带 [] 会被 YAML 解析成列表整组拒绝)
+    local h="${1#[}"; h="${h%]}"
+    if [[ "$h" == *:* ]]; then printf '"%s"' "$h"; else printf '%s' "$h"; fi
+}
+
+# 表格问客户端地址: 本机实测可用项才列 (IPv4/IPv6/真证书域名/自定义),
+# 编号选择明示回车默认 (默认 IPv4, 无 v4 则 v6, 再无则域名/自定义)。
+# $1=真证书域名 (可空) → CLIENT_HOST; 0/EOF 返回 1。
+ask_client_host() {
+    local cert_dom="${1:-}" v4="" v6=""
+    v4=$(detect_export_host 4 2>/dev/null) || v4=""
+    v6=$(detect_export_host 6 2>/dev/null) || v6=""
+    local -a kinds=() vals=() notes=()
+    [[ -n "$v4" ]] && { kinds+=("IPv4"); vals+=("$v4"); notes+=("本机公网 IPv4 (实测)"); }
+    [[ -n "$v6" ]] && { kinds+=("IPv6"); vals+=("$v6"); notes+=("本机公网 IPv6 (实测)"); }
+    [[ -n "$cert_dom" ]] && { kinds+=("域名"); vals+=("$cert_dom"); notes+=("真证书域名 (需解析到本机)"); }
+    kinds+=("自定义"); vals+=(""); notes+=("手动输入公网 IP / 域名")
+    local def=1 i
+    echo -e "  ${GREEN}客户端连接地址${PLAIN} (生成客户端配置/分享链接用哪个地址连这台机器?)" >&2
+    echo "  ----------------------------------------------------------------------" >&2
+    printf '  %-4s %-10s %-34s %s\n' "编号" "类型" "地址" "说明" >&2
+    echo "  ----------------------------------------------------------------------" >&2
+    for i in "${!kinds[@]}"; do
+        printf '  %s%02d)%s %-10s %-34s %s\n' "$GREEN" "$((i+1))" "$PLAIN" "${kinds[$i]}" "${vals[$i]:--}" "${notes[$i]}" >&2
+    done
+    echo "  ----------------------------------------------------------------------" >&2
+    echo "  0) 返回" >&2
+    while true; do
+        printf "  选择客户端地址 [1-%d, 回车=%d, 0=返回]: " "${#kinds[@]}" "$def" >&2
+        local c
+        if ! read -r c; then print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 1; fi
+        c=$(clean_input2 "$c")
+        [[ -z "$c" ]] && c="$def"
+        [[ "$c" == "0" || "$c" == "q" || "$c" == "Q" ]] && { print_info "已取消, 返回上一层" >&2; return 1; }
+        if [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#kinds[@]} )); then
+            if [[ "${kinds[$((c-1))]}" == "自定义" ]]; then
+                ask_export_manual_host || return 1
+                CLIENT_HOST="$EXPORT_HOST"
+            else
+                CLIENT_HOST="${vals[$((c-1))]}"
+            fi
+            print_info "客户端地址: ${CLIENT_HOST} (${kinds[$((c-1))]})" >&2
+            return 0
+        fi
+        print_error "无效选择: '$c' (输 1-${#kinds[@]} 编号, 回车=${def}, 0=返回)" >&2
+    done
+}
+
 # 生成节点客户端配置 + 分享链接 (服务端唯一来源)
 # ---- 节点显示名国家旗帜前缀 (陈平 2027-01-01, 对齐 SB/X: 旗帜是服务器属性) ----
 # 内部节点名/systemd 实例名不变; 只给导出/Mihomo/分享链接的显示名加前缀。
@@ -2860,10 +2919,19 @@ node_export_client() {
     local sf; sf=$(node_file "$name")
     [[ -f "$sf" ]] || { print_error "节点 $name 不存在, 无法导出"; return 1; }
     ensure_node_dirs
-    if ! detect_public_ip; then
+    # 客户端地址: 节点已存选择优先 (创建时问过); 老节点无记录走原自动探测
+    local client_host; client_host=$(node_saved_client_host "$name")
+    if [[ -n "$client_host" ]]; then
+        NODE_PUBLIC_IP="$client_host"
+    elif ! detect_public_ip; then
         print_error "探测不到本机公网 IPv4 地址, 拒绝导出 (不拿私网地址冒充公网); 检查网络或用导出菜单选 IPv6"
         return 1
+    else
+        client_host="$NODE_PUBLIC_IP"
     fi
+    local host_mihomo host_uri
+    host_mihomo=$(host_mihomo_form "$client_host")
+    host_uri=$(host_uri_form "$client_host")
 
     local obfs_pw obfs_type ech_pem sni pinhex port_start rest
     listen=$(node_get "$sf" listen)
@@ -2986,7 +3054,7 @@ node_export_client() {
 # ---------- mihomo / Clash.Meta 用这一段 ----------
 proxies:
   - name: ${dname}
-    server: ${NODE_PUBLIC_IP}
+    server: ${host_mihomo}
     port: ${port_start}
     type: hysteria2
     sni: ${sni}
@@ -3000,7 +3068,7 @@ ${bw_lines_mihomo}
       - h3
 
 # ---------- 官方 hysteria 内核客户端 (支持 ECH/socks5+http 同口) ----------
-server: ${NODE_PUBLIC_IP}:${rest}
+server: ${host_uri}:${rest}
 auth: ${authp}
 
 tls:
@@ -3029,7 +3097,7 @@ EOF
     {
         echo "proxies:"
         echo "  - name: ${dname}"
-        echo "    server: ${NODE_PUBLIC_IP}"
+        echo "    server: ${host_mihomo}"
         echo "    port: ${port_start}"
         echo "    type: hysteria2"
         [[ -n "$bw_lines_mihomo" ]] && printf '%s\n' "$bw_lines_mihomo"
@@ -3052,7 +3120,7 @@ EOF
 
     # ---------- share link ----------
     local link
-    link="hysteria2://$(uri_encode "$authp")@${NODE_PUBLIC_IP}:${port_start}?${link_insec}&sni=${sni}&alpn=h3${link_pin}"
+    link="hysteria2://$(uri_encode "$authp")@${host_uri}:${port_start}?${link_insec}&sni=${sni}&alpn=h3${link_pin}"
     if [[ -n "$obfs_pw" ]]; then
         link="${link}&obfs=${obfs_type}&obfs-password=$(uri_encode "$obfs_pw")"
     else
@@ -3373,6 +3441,8 @@ print_node_delivery() {
     echo ""
     echo "==================== 节点 $n 客户端交付 (直接复制给客户端) ===================="
     printf '  %-12s %s\n' "节点" "$n"
+    local _ch; _ch=$(node_saved_client_host "$n")
+    [[ -n "$_ch" ]] && printf '  %-12s %s\n' "客户端地址" "$_ch"
     printf '  %-12s %s\n' "文件目录" "${d}/"
     echo "----------------------------------------------------------------------"
     if [[ -f "${d}/share.txt" ]]; then
@@ -3381,7 +3451,7 @@ print_node_delivery() {
     else
         print_warning "分享链接尚未生成 (先执行导出)"
     fi
-    print_share_service_delivery "$n" "$_mode" "${NODE_PUBLIC_IP:-}"
+    print_share_service_delivery "$n" "$_mode" "${_ch:-${NODE_PUBLIC_IP:-}}"
     if [[ -f "${d}/mihomo.yaml" ]]; then
         echo ""
         echo "【Mihomo(M内核)客户端】「添加节点」整段粘贴下面这段 (或选文件导入):"
@@ -3405,14 +3475,20 @@ node_export_all() {
     scan_nodes
     ((${#NODE_NAMES[@]} == 0)) && { print_warning "无节点可导出"; return; }
     echo "导出全部 ${#NODE_NAMES[@]} 个节点 (链接 + 三类配置, 完整凭据)"
-    ask_export_family_host || return
+    # 全部节点都有已存地址就不问; 有老节点无记录才问一次共用
+    local _need_ask=0 _nn
+    for _nn in "${NODE_NAMES[@]}"; do
+        [[ -n "$(node_saved_client_host "$_nn")" ]] || _need_ask=1
+    done
+    if (( _need_ask )); then ask_export_family_host || return; else EXPORT_HOST=""; fi
     local n st okc=0 failc=0
     for n in "${NODE_NAMES[@]}"; do
         st=$(node_unit_state "$n")
         [[ "$st" != "active" ]] && print_warning "节点 $n 当前未运行, 导出的配置现在连不上"
         echo "==================== 节点 $n ===================="
+        local _h; _h=$(node_saved_client_host "$n"); [[ -n "$_h" ]] || _h="$EXPORT_HOST"
         # 单节点导出/分享交付失败只记账跳过, 不卡住其余节点 (陈平实测)
-        if node_export_one "$n" "$EXPORT_HOST"; then
+        if node_export_one "$n" "$_h"; then
             okc=$((okc+1))
         else
             failc=$((failc+1))
@@ -3676,6 +3752,11 @@ ask_adv_items() {
         3) ADV_MASQ_TYPE=string; ask_text "  返回字符串内容" "$ADV_MASQ_STRING" || return 1; ADV_MASQ_STRING="$ASK_TEXT" ;;
         *) ADV_MASQ_TYPE=proxy ;;
     esac
+    if [[ "$mode" != "defaults" && "$ADV_MASQ_TYPE" == "proxy" ]]; then
+        # 伪装域名默认=SNI/证书域名 (创建时只问一次); 想分开在这里改
+        ask_text "  伪装域名 (默认同 SNI: ${MASQ_DOMAIN})" "$MASQ_DOMAIN" || return 1
+        [[ "$ASK_TEXT" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && MASQ_DOMAIN="$ASK_TEXT"             || print_warning "伪装域名非法, 保持 ${MASQ_DOMAIN}"
+    fi
     ask_yn "开启 mimic 伪装 TCP (实验功能, 需另装 mimic 程序)?" "$ADV_MIMIC_ENABLED" || return 1
     ADV_MIMIC_ENABLED="$ASK_YN"
     if [[ "$ADV_MIMIC_ENABLED" == "true" ]]; then
@@ -4089,12 +4170,10 @@ node_add() {
     local sf; sf=$(node_file "$name")
     [[ -f "$sf" ]] && { print_error "节点 $name 已存在 ($sf), 先删除或换名"; return 1; }
 
-    # —— 伪装域名
-    select_masq_domain || { print_info "已取消新增节点 (未落盘)"; return 1; }
-
-    # —— 证书方案 (真证书走副本; 自签延后到全部问题答完再生成, 取消不留孤儿)
+    # —— 证书方案先问 (伪装/SNI 域名合并只问一次, 见 ask_cert;
+    #    真证书走副本; 自签延后到全部问题答完再生成, 取消不留孤儿)
     CERT_INSTALL_NAME="$name"
-    ask_cert "$MASQ_DOMAIN" || { print_info "已取消新增节点 (未落盘)"; return 1; }
+    ask_cert || { print_info "已取消新增节点 (未落盘)"; return 1; }
     local ncert="$CERT_PATH" nkey="$KEY_PATH" need_selfsigned=false
     if [[ "$CERT_TRUSTED" != "true" ]]; then
         need_selfsigned=true
@@ -4142,6 +4221,12 @@ node_add() {
     else
         print_info "高级配置按默认值走 (想改默认去 多节点管理→9 高级设置默认值)"
     fi
+    # —— 客户端连接地址必问 (IPv4/IPv6/域名/自定义, 存节点导出沿用) ——
+    local client_host_dom=""
+    [[ "$CERT_TRUSTED" == "true" ]] && client_host_dom="$CERT_DOMAIN"
+    ask_client_host "$client_host_dom" || { print_info "已取消新增节点 (未落盘)"; return 1; }
+    local client_host="$CLIENT_HOST"
+
     if [[ "$MIMIC_ENABLED" == "true" ]]; then
         # 默认值里开了 mimic 也要过门禁, 不带坏配置启动
         mimic_gate_interactive "$MIMIC_INTERFACE" || return 1
@@ -4174,6 +4259,7 @@ node_add() {
     ECH_PEM="$nech_pem"
     create_server_config "$(node_file "$name")" || { print_error "配置写入失败: $(node_file "$name")"; return 1; }
 
+    node_save_client_host "$name" "$client_host"
     SERVER_PUBLIC_IP_CUSTOM=""
     node_export_client "$name" >/dev/null
 
@@ -8749,7 +8835,13 @@ node_export_unified() {  # [$1=节点名]
         [[ "$ASK_YN" == "true" ]] || { print_info "已取消导出"; return; }
     fi
     echo "导出节点 ${n} (链接 + hysteria/mihomo/sing-box 三类配置, 完整凭据)"
-    ask_export_family_host || return
+    local _saved; _saved=$(node_saved_client_host "$n")
+    if [[ -n "$_saved" ]]; then
+        EXPORT_HOST="$_saved"
+        print_info "客户端地址: ${EXPORT_HOST} (节点已存选择, 创建时定的)"
+    else
+        ask_export_family_host || return
+    fi
     node_export_one "$n" "$EXPORT_HOST"
 }
 
@@ -8974,9 +9066,7 @@ realms_create_node() {
     [[ -f "$sf" ]] && { print_error "节点 $name 已存在"; return; }
 
     # 5. 证书 (自签推荐)
-    MASQ_DOMAIN="bing.com"
-    select_masq_domain || return
-    ask_cert "$MASQ_DOMAIN" || { print_info "已取消新增节点 (未落盘)"; return; }
+    ask_cert || { print_info "已取消新增节点 (未落盘)"; return; }
     local ncert="$CERT_PATH" nkey="$KEY_PATH"
     if [[ "$CERT_TRUSTED" != "true" ]]; then
         ncert="${HY2_ETC}/server-${name}.crt"

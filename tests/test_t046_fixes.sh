@@ -25,6 +25,7 @@ ln -s "$REPO/hy2-panel-b.sh" "$INSTALL_DIR/hy2-panel-b.sh"
 ln -s "$REPO/src" "$INSTALL_DIR/src"
 export INSTALL_DIR HY2_ETC="$ETC" HY2_SERVICE_USER=root
 export HY2_WARP_FEEDER_MODE=off
+export HY2_EXPORT_IPV4=198.51.100.10 HY2_EXPORT_NO_PROBE=1
 unset HY2_WARP_CORE_BIN HY2_ADV_DEFAULTS_FILE HY2_MIMIC_BIN || true
 
 cat > "$TMP/bin/systemctl" <<'FAKE'
@@ -185,7 +186,7 @@ eq "同名重建不继承 ghost pending" "$(hy2_egress_label delta)" "直连"
 # 新建选直连清残留: epsilon ghost marked, node_add 全流程选直连
 set_warp '{"version":1,"marked_nodes":["epsilon"],"pending_nodes":[],"domains":[],"landing_nodes":{}}'
 export NODE_PUBLIC_IP="198.51.100.10" FAKE_UNIT_STATE=active
-out=$(printf 'epsilon\n1\n1\n\nN\nN\n1\nN\nN\n' | node_add 2>&1)
+out=$(printf 'epsilon\n1\n1\n\nN\nN\n1\nN\n\n' | node_add 2>&1)
 [[ -f "$ETC/epsilon.yaml" ]] && ok "epsilon 已创建" || bad "epsilon 没创建: $out"
 eq "新建选直连清 ghost marked" "$(hy2_egress_label epsilon)" "直连"
 
