@@ -944,6 +944,12 @@ def build_feeder_config_xray(data, provider):
     if not isinstance(ob_frag, dict) or ob_frag.get("protocol") != "wireguard":
         raise WarpError("INTERNAL", "warp-core xray outbound 片段缺 wireguard")
     warp_ob = json.loads(json.dumps(ob_frag)); warp_ob["tag"] = "warp"
+    # IPv4-only 护栏 (与 sing-box 侧 ip_version=6 reject 对齐): 目标域名
+    # 本地强制只解析 IPv4, 纯 AAAA 域名直接失败不回退 AsIs 泄漏 v6。
+    # 官方口径: Use* 解析不到目标族会回退 AsIs (Go 拨号优先 v6),
+    # 只有 Force* 才硬失败。RN 真 xray 26.12.22 实测 UseIPv4 泄漏、
+    # ForceIPv4 堵住 (api6 失败/IPv4 正常)。
+    warp_ob["targetStrategy"] = "ForceIPv4"
     n, r = _validate_hy2_fragments(data, provider, fail_mode)
     notes += n; requires += r
     cfg = {
@@ -966,8 +972,15 @@ def build_feeder_config_xray(data, provider):
                           "routeOnly": True}},
         ],
         "outbounds": [warp_ob,
+                      # direct 必须 ForceIPv4 不能 UseIPv4: Use* 在域名
+                      # 无 A 记录 (如 api6 纯 AAAA) 时回退 AsIs, Go 拨号
+                      # 优先 IPv6 直接泄漏 (2.4.2 RN 实测复现)。settings
+                      # 兼容旧版 freedom, sockopt 为新版 Direct 官方口径,
+                      # 双写保两代 xray 都生效。
                       {"tag": "direct", "protocol": "freedom",
-                       "settings": {"domainStrategy": "UseIPv4"}},
+                       "settings": {"domainStrategy": "ForceIPv4"},
+                       "streamSettings": {"sockopt": {
+                           "domainStrategy": "ForceIPv4"}}},
                       {"tag": "block", "protocol": "blackhole"}],
         "routing": {"domainStrategy": "IPOnDemand", "rules": [
             {"type": "field", "ip": ["::/0"], "outboundTag": "block"},

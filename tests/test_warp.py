@@ -219,10 +219,10 @@ class WarpTest(unittest.TestCase):
         dtext = (self.etc / "config.yaml").read_text()
         self.assertIn("warp_feeder(suffix:example.com)", dtext)
         self.assertNotIn("warp_feeder(all)", dtext)
-        # 无原 acl/outbounds 的 nodeB: 域名规则 + direct(all) 兜底
+        # 无原 acl/outbounds 的 nodeB: 域名规则 + warp_direct_v4(all) IPv4 护栏兜底
         btext = (self.etc / "nodeB.yaml").read_text()
         self.assertLess(btext.index("warp_feeder(suffix:example.com)"),
-                        btext.index("direct(all)"))
+                        btext.index("warp_direct_v4(all)"))
 
     def test_strip_owned_roundtrip_preserves_blank_lines(self):
         orig = 'listen: ":443"\n\n\n\n\nquic:\n  maxIdleTimeout: 30s\n'

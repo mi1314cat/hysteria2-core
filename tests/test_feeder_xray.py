@@ -57,7 +57,8 @@ class FeederXrayTest(unittest.TestCase):
         self.assertEqual(rules[0]["outboundTag"], "block")
         self.assertEqual(rules[1]["outboundTag"], "warp")  # probe
         direct = [o for o in cfg["outbounds"] if o["tag"] == "direct"][0]
-        self.assertEqual(direct["settings"]["domainStrategy"], "UseIPv4")
+        self.assertEqual(direct["settings"]["domainStrategy"], "ForceIPv4")
+        self.assertEqual(direct["streamSettings"]["sockopt"]["domainStrategy"], "ForceIPv4")
         cfg2, rep2 = warp.build_feeder_config_xray(
             self.data(feeder_mode_outbound="direct"), provider)
         self.assertEqual(rep2["target"], "direct")  # fail-open 重启切换态
@@ -251,3 +252,18 @@ class CcFix242Test(unittest.TestCase):
         src = pathlib.Path(warp.__file__).read_text()
         self.assertIn('"feeder_kernel_requested": feeder_kernel_requested', src)
         self.assertIn('"feeder_kernel_actual": feeder_kernel_actual', src)
+
+
+class CcFix243Test(unittest.TestCase):
+    def test_force_ipv4_no_asis_fallback(self):
+        # 2.4.2 RN 实测: UseIPv4 对纯 AAAA 域名回退 AsIs 泄漏 IPv6;
+        # 必须 ForceIPv4 (settings+ sockopt 双写), warp 目标同样强制 v4
+        d = warp.default_state(); d["marked_nodes"] = ["n"]; d["feeder_kernel"] = "xray"
+        cfg, _ = warp.build_feeder_config_xray(d, provider)
+        obs = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertEqual(obs["direct"]["settings"]["domainStrategy"], "ForceIPv4")
+        self.assertEqual(obs["direct"]["streamSettings"]["sockopt"]["domainStrategy"],
+                         "ForceIPv4")
+        self.assertEqual(obs["warp"]["targetStrategy"], "ForceIPv4")
+        self.assertNotIn("UseIPv4", json.dumps(
+            [obs["direct"], obs["warp"]]))
