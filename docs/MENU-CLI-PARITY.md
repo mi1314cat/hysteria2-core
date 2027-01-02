@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.4.2: CC 复测阻断修：xray feeder 两入站 sniffing(destOverride http/tls, routeOnly)+DNS 对象式 UseIPv4 堵 direct api6 IPv6 泄漏；拉取参数按内核分（xray --role server --non-interactive / sing-box server --noninteractive）；sbcli 调用 ensure 不带 config、run 带 --name hy2；回执加 feeder_kernel_requested/actual。
 - 2.4.1: CC 复测三硬伤修：拉取仓名改 xray-panel/sb-panel；xray feeder routing IPOnDemand 堵 direct IPv6 泄漏；未标记 plain 节点加 warp_direct_v4 mode:4 直连 IPv4 护栏（自定义 acl/outbounds 不覆盖）。
 - 2.4.0: feeder 转化器可选 Xray（HY2_WARP_FEEDER_KERNEL=xray|singbox，默认 sing-box 本版，SB 保留一版回退）；Xray 配置生成（socks UDP/probe/WG/UseIPv4/::/0 block）、同机已有 Xray 二进制复用探测、端口占用自动顺延、fail-open 自带 watchdog 重启切换、xray run -test 门禁、菜单14列表选内核、CLI warp feeder-kernel/feeder-switch。验证矩阵补多内核同机/UDP/IPv6 护栏/fail-open/rotate/迁移回退（RN+CC 双队验过再翻默认）。
 - 2.3.17: 删 feeder direct 出站错字段 network_strategy（sing-box 1.14 check 失败、feeder 起不来 P0）；直连 IPv4 靠 domain_resolver ipv4_only + 全局 ip_version=6 reject；加真 sing-box check 门禁测试（有二进制才跑、无则跳过明说）。

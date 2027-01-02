@@ -948,14 +948,22 @@ def build_feeder_config_xray(data, provider):
     notes += n; requires += r
     cfg = {
         "log": {"loglevel": "warning"},
-        "dns": {"servers": ["localhost"], "queryStrategy": "UseIPv4"},
+        "dns": {"servers": [{"address": "localhost",
+                              "queryStrategy": "UseIPv4"}],
+                "queryStrategy": "UseIPv4"},
         "inbounds": [
             {"tag": "warp-feeder", "listen": "127.0.0.1",
              "port": data["feeder_port"], "protocol": "socks",
-             "settings": {"auth": "noauth", "udp": True}},
+             "settings": {"auth": "noauth", "udp": True},
+             "sniffing": {"enabled": True,
+                          "destOverride": ["http", "tls"],
+                          "routeOnly": True}},
             {"tag": "warp-probe", "listen": "127.0.0.1",
              "port": data["probe_port"], "protocol": "socks",
-             "settings": {"auth": "noauth", "udp": True}},
+             "settings": {"auth": "noauth", "udp": True},
+             "sniffing": {"enabled": True,
+                          "destOverride": ["http", "tls"],
+                          "routeOnly": True}},
         ],
         "outbounds": [warp_ob,
                       {"tag": "direct", "protocol": "freedom",
@@ -1063,9 +1071,13 @@ def ensure_feeder_binary(env, kernel, data):
            else "HY2_FEEDER_SINGBOX_INSTALL_URL")
     url = env.e.get(var) or FEEDER_INSTALL_URLS[kernel]
     local = (env.e.get("HY2_FEEDER_INSTALLER") or "").strip()
-    cmd = (["bash", local, "server"] if local else
-           ["bash", "-c", 'set -o pipefail; curl -fsSL "$1" | bash -s -- server',
-            "bash", url])
+    # 各内核项目 install.sh 参数不同: xray-panel 只认 --role, sb-panel 认位置参数
+    args = (["--role", "server", "--non-interactive"] if kernel == "xray"
+            else ["server", "--noninteractive"])
+    cmd = (["bash", local, *args] if local else
+           ["bash", "-c",
+            'set -o pipefail; url="$1"; shift; curl -fsSL "$url" | bash -s -- "$@"',
+            "bash", url, *args])
     r = _run(env, cmd, 300)
     if r.returncode != 0:
         raise WarpError("MISSING_DEPENDENCY",
@@ -1151,8 +1163,10 @@ def _feeder_start(env, data):
     binary, _src = ensure_feeder_binary(env, kernel, data)
     if kernel == "sing-box" and sbcli_binary(env):
         cli = sbcli_binary(env)
-        for sub in ("check", "ensure", "run"):
-            r = subprocess.run([cli, "feeder", sub, "--config", str(cfg),
+        for sub, extra in (("check", ["--config", str(cfg)]),
+                           ("ensure", []),
+                           ("run", ["--config", str(cfg), "--name", "hy2"])):
+            r = subprocess.run([cli, "feeder", sub, *extra,
                                 "--json"], capture_output=True,
                                stdin=subprocess.DEVNULL, text=True, timeout=60)
             if r.returncode != 0:
@@ -1420,6 +1434,7 @@ def apply_state(env, data, provider=None, no_restart=False):
         if new != old:
             new_texts[name] = new
     feeder_report, feeder_st = {}, None
+    feeder_kernel_requested = data.get("feeder_kernel") or "sing-box"
     old_configs = {k: (env.feeder_config_for(k).read_bytes()
                        if env.feeder_config_for(k).is_file() else None)
                    for k in ("sing-box", "xray")}
@@ -1492,8 +1507,15 @@ def apply_state(env, data, provider=None, no_restart=False):
                 _write_0600(path, old.decode("utf-8", "replace"))
         raise
     save_state(env, data)
+    feeder_kernel_actual = data.get("feeder_kernel") or "sing-box"
+    feeder_report = {**feeder_report,
+                     "feeder_kernel_requested": feeder_kernel_requested,
+                     "feeder_kernel_actual": feeder_kernel_actual,
+                     "feeder_kernel": feeder_kernel_actual}
     return {"applied": active, "nodes_touched": sorted(new_texts),
             "restarted": restarted, "restart_skipped": skipped,
+            "feeder_kernel_requested": feeder_kernel_requested,
+            "feeder_kernel_actual": feeder_kernel_actual,
             "feeder": feeder_st or feeder_status(env, data),
             "feeder_report": feeder_report, "watchdog": watchdog}
 

@@ -227,3 +227,27 @@ class CcFix241Test(unittest.TestCase):
         text = 'listen: ":8443"\nacl:\n  inline:\n    - direct(all)\n'
         out = warp.apply_to_node_text(text, "nodeB", d)
         self.assertNotIn("warp_direct_v4", out)
+
+class CcFix242Test(unittest.TestCase):
+    def test_xray_sniffing_and_dns_object(self):
+        d = warp.default_state(); d["marked_nodes"] = ["n"]; d["feeder_kernel"] = "xray"
+        cfg, _ = warp.build_feeder_config_xray(d, provider)
+        for ib in cfg["inbounds"]:
+            self.assertTrue(ib["sniffing"]["enabled"])
+            self.assertEqual(ib["sniffing"]["destOverride"], ["http", "tls"])
+            self.assertTrue(ib["sniffing"]["routeOnly"])
+        self.assertIsInstance(cfg["dns"]["servers"][0], dict)
+        self.assertEqual(cfg["dns"]["servers"][0]["queryStrategy"], "UseIPv4")
+        self.assertEqual(cfg["routing"]["rules"][0]["ip"], ["::/0"])
+    def test_install_args_per_kernel(self):
+        src = pathlib.Path(warp.__file__).read_text()
+        self.assertIn('"--role", "server", "--non-interactive"', src)
+        self.assertIn('"server", "--noninteractive"', src)
+    def test_sbcli_args(self):
+        src = pathlib.Path(warp.__file__).read_text()
+        self.assertIn('("ensure", [])', src)
+        self.assertIn('"--name", "hy2"', src)
+    def test_receipt_requested_actual(self):
+        src = pathlib.Path(warp.__file__).read_text()
+        self.assertIn('"feeder_kernel_requested": feeder_kernel_requested', src)
+        self.assertIn('"feeder_kernel_actual": feeder_kernel_actual', src)
