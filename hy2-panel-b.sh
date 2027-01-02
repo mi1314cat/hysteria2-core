@@ -4779,21 +4779,35 @@ node_show_client() {
 #   备份目录固定 /tmp/hy2-node-del-bak (与旧菜单一致); 幂等: 不存在不算错误
 #   $1=节点名
 #   输出全局: HY2_DEL_EXISTED(true|false) HY2_DEL_BACKUP(备份|空) HY2_DEL_FILES(逗号分隔)
-#   退出码: 0=已删除或本就不存在 / 1=备份失败(拒绝删除) / 2=节点名非法 / 4=default 不走这里
+#   退出码: 0=已删除或本就不存在 / 1=备份失败(拒绝删除) / 2=节点名非法
+#   default 同样可删 (config.yaml + hysteria-server.service, 陈平 2027-01-02)
 # =====================================================================
 node_delete_core() {
     local n="${1:-}"
     HY2_DEL_EXISTED=false; HY2_DEL_BACKUP=""; HY2_DEL_FILES=""
-    [[ "$n" == "default" ]] && return 4
-    n=$(sanitize_node_name "$n")
+    [[ "$n" != "default" ]] && n=$(sanitize_node_name "$n")
     [[ "$n" == "__illegal__" ]] && return 2
 
     local -a pres=()
     local f
-    for f in "${HY2_ETC}/${n}.yaml" "${HY2_ETC}/hy2-${n}.yaml" \
-             "${HY2_ETC}/server-${n}.crt" "${HY2_ETC}/server-${n}.key" "${HY2_ETC}/ech-${n}.pem"; do
-        [[ -e "$f" ]] && pres+=("$f")
-    done
+    if [[ "$n" == "default" ]]; then
+        for f in "${HY2_ETC}/config.yaml" "${HY2_ETC}/ech.pem"; do
+            [[ -e "$f" ]] && pres+=("$f")
+        done
+        # server.crt/key 只在无其他节点引用时才删, 防误删共用证书
+        for f in "${HY2_ETC}/server.crt" "${HY2_ETC}/server.key"; do
+            [[ -e "$f" ]] || continue
+            if ! grep -lF "$f" "${HY2_ETC}"/*.yaml >/dev/null 2>&1 || \
+               ! grep -lF "$f" "${HY2_ETC}"/*.yaml 2>/dev/null | grep -qv '/config.yaml$'; then
+                pres+=("$f")
+            fi
+        done
+    else
+        for f in "${HY2_ETC}/${n}.yaml" "${HY2_ETC}/hy2-${n}.yaml" \
+                 "${HY2_ETC}/server-${n}.crt" "${HY2_ETC}/server-${n}.key" "${HY2_ETC}/ech-${n}.pem"; do
+            [[ -e "$f" ]] && pres+=("$f")
+        done
+    fi
     [[ -d "${NODES_OUT_DIR}/${n}" ]] && pres+=("${NODES_OUT_DIR}/${n}")
     if ((${#pres[@]} == 0)); then
         hy2_warp_prune_node "$n"   # 幂等: 文件没了也要摘 WARP 引用
@@ -4816,11 +4830,15 @@ node_delete_core() {
 
     # 系统单元操作只对真机 /etc/hysteria 生效; 伪根 (原生CLI 回归测试) 不碰 systemd
     if [[ "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; then
-        systemctl stop "hysteria-server@${n}.service" 2>/dev/null
-        systemctl disable "hysteria-server@${n}.service" 2>/dev/null
+        local _unit="hysteria-server@${n}.service"
+        [[ "$n" == "default" ]] && _unit="hysteria-server.service"
+        systemctl stop "$_unit" 2>/dev/null
+        systemctl disable "$_unit" 2>/dev/null
     fi
-    rm -f "${HY2_ETC}/${n}.yaml" "${HY2_ETC}/hy2-${n}.yaml" \
-          "${HY2_ETC}/server-${n}.crt" "${HY2_ETC}/server-${n}.key" "${HY2_ETC}/ech-${n}.pem"
+    local _pf
+    for _pf in "${pres[@]}"; do
+        [[ "$_pf" == "${NODES_OUT_DIR}/${n}" ]] || rm -f "$_pf"
+    done
     rm -rf "${NODES_OUT_DIR:?}/${n}"
     if [[ "$HY2_ETC" == "/etc/hysteria" ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null
@@ -4888,19 +4906,12 @@ node_pick_multi() {  # $1=标题
 # 批量删除节点: 表格确认 + 逐个走 node_delete_core (与单删同一实现:
 # 停服务/删配置/备份/摘 WARP 出口标记; 分享记录随导出目录删除联动)
 node_batch_delete() {
-    node_pick_multi "批量删除节点" || return
-    local -a targets=() n
-    for n in "${BATCH_NODE_NAMES[@]}"; do
-        if [[ "$n" == "default" ]]; then
-            print_warning "默认节点 default 不在批量删除范围, 已跳过 (请用主菜单卸载)"
-        else
-            targets+=("$n")
-        fi
-    done
+    node_pick_multi "删除节点 (可多选)" || return
+    local -a targets=("${BATCH_NODE_NAMES[@]}") n
     ((${#targets[@]})) || { print_info "没有可删的节点, 已取消"; return; }
     echo -e "${YELLOW}待删除节点 (${#targets[@]} 个):${PLAIN}"
     node_table_render "${targets[@]}"
-    ask_yn "确认批量删除以上 ${#targets[@]} 个节点? (删前自动备份配置)" false || { print_info "已取消, 未删除任何节点"; return; }
+    ask_yn "确认删除以上 ${#targets[@]} 个节点? (删前自动备份配置)" false || { print_info "已取消, 未删除任何节点"; return; }
     [[ "$ASK_YN" == "true" ]] || { print_info "已取消, 未删除任何节点"; return; }
     local ok=0 fail=0
     for n in "${targets[@]}"; do
@@ -4916,7 +4927,7 @@ node_batch_delete() {
             *) print_error "节点 $n 删除失败"; fail=$((fail+1)) ;;
         esac
     done
-    print_info "批量删除完成: 成功 $ok 个, 失败 $fail 个"
+    print_info "删除完成: 成功 $ok 个, 失败 $fail 个"
 }
 
 # 批量启停: 选动作 + 多选 + 确认, 逐个走 node_ctl_core
@@ -5116,7 +5127,7 @@ node_menu() {
   1. 列出节点 / 状态
   2. 新增节点
   3. 节点 启动/停止/重启/状态
-  4. 删除节点
+  4. 删除节点 (可多选: 输 1 或 1,2,3 或 1-3)
   5. 导出全部客户端配置 (选 IPv4/IPv6/手动地址)
   6. 导出某节点配置 + 分享链接 (选 IPv4/IPv6/手动地址, 其余默认全给)
   7. 修改节点配置 (改出口 / 改高级配置)
@@ -5167,24 +5178,7 @@ node_menu() {
                     4) systemctl status "${un}" --no-pager | head -12 ;;
                     5) validate_node_cfg "$uf" && print_ok "配置验证通过" ;;
                 esac ;;
-            4)
-                local n; n=$(node_pick) || continue
-                [[ "$n" == "default" ]] && { print_error "默认节点请用主菜单 2 (卸载)"; continue; }
-                if ask_yn "确认删除节点 $n?" false && [[ "$ASK_YN" == "true" ]]; then
-                    node_delete_core "$n"
-                    case $? in
-                        0)
-                            if [[ "$HY2_DEL_EXISTED" == "true" ]]; then
-                                print_info "已把该节点配置备份到 ${HY2_DEL_BACKUP} (防止误删后找不回)"
-                                print_ok "节点 $n 已删除 (配置已备份到 /tmp/hy2-node-del-bak/)"
-                            else
-                                print_warning "节点 $n 不存在 (可能已被删除), 无需操作"
-                            fi ;;
-                        1) print_error "备份失败, 已中止删除 (先检查 /tmp/hy2-node-del-bak 可写)" ;;
-                        2) print_error "节点名非法: $n" ;;
-                        *) print_error "删除节点 $n 失败" ;;
-                    esac
-                else print_info "已取消删除"; fi ;;
+            4) node_batch_delete ;;
             5)
                 ensure_node_dirs
                 node_export_all
@@ -12770,7 +12764,6 @@ hy2_machine_node_delete() {
     if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
         hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2; return 2
     fi
-    [[ "$name" == "default" ]] && { hy2_machine_err CONFLICT "default 节点不通过 原生CLI 删除 (走面板卸载流程)" 5; return 5; }
 
     node_delete_core "$name"
     local rc=$?
@@ -12782,7 +12775,6 @@ hy2_machine_node_delete() {
                 hy2_machine_emit "{\"ok\":true,\"removed\":false,\"name\":$(hy2_json_str "$name"),\"reason\":\"not_found\"}"
             fi ;;
         2) hy2_machine_err INVALID_ARGUMENT "节点名非法: '$name'" 2 ;;
-        4) hy2_machine_err CONFLICT "default 节点不通过 原生CLI 删除" 5 ;;
         *) hy2_machine_err INTERNAL "删除失败 (备份失败或无权限)" 1 ;;
     esac
     return "$rc"

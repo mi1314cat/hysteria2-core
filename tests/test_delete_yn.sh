@@ -11,7 +11,7 @@ bad() { FAIL=$((FAIL+1)); printf '[FAIL] %s\n' "$*"; }
 if grep -rn '输入大写 DEL\|输入 DEL 确认\|== "DEL"\|!= "DEL"' "$REPO/hy2-panel-b.sh" "$REPO/install.sh" "$REPO/src" >/dev/null 2>&1; then
     bad "仍有 DEL 打字确认残留"
 else ok "无 DEL 打字确认残留"; fi
-grep -q 'ask_yn "确认删除节点' "$REPO/hy2-panel-b.sh" && ok "服务端删节点 Y/N" || bad "服务端删节点非 Y/N"
+grep -q 'ask_yn "确认删除以上' "$REPO/hy2-panel-b.sh" && ok "服务端删节点 Y/N" || bad "服务端删节点非 Y/N"
 grep -q 'ask_yn "删除已导入的客户端节点' "$REPO/hy2-panel-b.sh" && ok "客户端删节点 Y/N" || bad "客户端删节点非 Y/N"
 
 # ask_yn 行为: 回车=N(危险默认), y=Y, 输错重问, EOF 取消(rc2)

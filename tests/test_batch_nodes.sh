@@ -35,7 +35,7 @@ EOF
     mkdir -p "$NODES_OUT_DIR/$n"
     echo "share-$n" > "$NODES_OUT_DIR/$n/share.txt"
 done
-# default 节点 (config.yaml) 不应被批量删除
+# default 节点 (config.yaml) 同样可删 (陈平 2027-01-02)
 cp "$HY2_ETC/alpha.yaml" "$HY2_ETC/config.yaml"
 
 # --- 多选解析 ---
@@ -68,16 +68,23 @@ printf '3,4\ny\n' | node_batch_delete > "$TMP/del.out" 2>&1
 [[ -f "$HY2_ETC/alpha.yaml" && -f "$HY2_ETC/gamma.yaml" && -f "$HY2_ETC/config.yaml" ]] \
   && ok "未选/default 保留" || bad "未选/default 保留"
 [[ ! -d "$NODES_OUT_DIR/beta" ]] && ok "导出目录联动删除" || bad "导出目录联动删除"
-has "批量删除报结果" "$(cat "$TMP/del.out")" "批量删除完成: 成功 2 个"
+has "批量删除报结果" "$(cat "$TMP/del.out")" "删除完成: 成功 2 个"
 
 # --- 批量删除: 回车=N 不删 ---
 printf '2\n\n' | node_batch_delete > "$TMP/del2.out" 2>&1
 [[ -f "$HY2_ETC/alpha.yaml" ]] && ok "回车=N 不删除" || bad "回车=N 不删除"
 
-# --- 批量删除: 选 default 被跳过 ---
-printf '1\ny\n' | node_batch_delete > "$TMP/del3.out" 2>&1
-[[ -f "$HY2_ETC/config.yaml" ]] && ok "default 跳过不删" || bad "default 跳过不删"
-has "default 跳过明说" "$(cat "$TMP/del3.out")" "不在批量删除范围"
+# --- 删除 default: 回车=N 不删, Y 删且备份明示, 其他节点保留 ---
+mkdir -p "$NODES_OUT_DIR/default"; echo share-default > "$NODES_OUT_DIR/default/share.txt"
+printf '1\n\n' | node_batch_delete > "$TMP/del3.out" 2>&1
+[[ -f "$HY2_ETC/config.yaml" ]] && ok "default 回车=N 不删" || bad "default 回车=N 不删"
+printf '1\ny\n' | node_batch_delete > "$TMP/del4.out" 2>&1
+[[ ! -f "$HY2_ETC/config.yaml" ]] && ok "default 可删除" || bad "default 可删除"
+[[ ! -d "$NODES_OUT_DIR/default" ]] && ok "default 导出目录联动删除" || bad "default 导出目录联动删除"
+[[ -f "$HY2_ETC/alpha.yaml" && -f "$HY2_ETC/gamma.yaml" ]] && ok "删 default 不误伤其他节点" || bad "删 default 不误伤其他节点"
+has "default 删除备份明示" "$(cat "$TMP/del4.out")" "备份:"
+scan_nodes
+[[ " ${NODE_NAMES[*]} " != *" default "* ]] && ok "删后列表无 default" || bad "删后列表无 default"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
