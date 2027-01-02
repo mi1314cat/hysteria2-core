@@ -199,7 +199,7 @@ if u or d:
 open(p,"w").write(t)
 PYEOF
     print_ok "✓ 已把默认带宽应用到当前节点 (${CLIENT_BW_UP}/${CLIENT_BW_DOWN} Mbps)"
-    read -p "是否立即重启客户端使生效? (y/N): " ap || ap="n"
+    read -p "是否立即重启客户端使生效? (y/N, 回车=N): " ap || ap="n"
     case "$(echo "${ap:-n}" | xargs | tr 'A-Z' 'a-z')" in
         y) systemctl restart hysteria-client.service && print_ok "✓ 客户端已重启, 带宽已生效" ;;
         *) print_info "未重启; 带宽已写入 current.yaml, 请自行在客户端→4 重启" ;;
@@ -1989,7 +1989,7 @@ ask_srv_congestion() {
         [[ -z "$SRV_BW_UP" ]] && { print_warning "bandwidth 需同时设置 up/down, 已跳过"; return 0; }
         SRV_BW_DOWN=$(bw_read_field "下载 (服务端 down, 注意: 与客户端上传方向相对)") || { print_info "已取消带宽设置"; return 1; }
         [[ -z "$SRV_BW_DOWN" ]] && { print_warning "bandwidth 需同时设置 up/down, 已跳过"; return 0; }
-        printf "  ignoreClientBandwidth (忽略客户端带宽提示)? (y/N): " >&2
+        printf "  ignoreClientBandwidth (忽略客户端带宽提示)? (y/N, 回车=N): " >&2
         read -r yn || return 0
         case "$(clean_input2 "$yn")" in y|Y) SRV_IGNORE_CBW=true; print_info "已设置: 客户端 bandwidth 提示将被忽略 (BTW: 官方语义 server_bw.down 决定客户端 down)";;
             *) SRV_IGNORE_CBW=false;; esac
@@ -3464,9 +3464,9 @@ print_node_start_failure() {
 ASK_YN=false
 ask_yn() {  # $1=问题 $2=默认 true|false → ASK_YN=true|false; 0/q 返回 1; EOF 返回 2 (取消, 不当回车)
     local q="$1" def="${2:-false}" hint ans
-    [[ "$def" == "true" ]] && hint="Y/n" || hint="y/N"
+    [[ "$def" == "true" ]] && hint="Y/n, 回车=Y" || hint="y/N, 回车=N"
     while true; do
-        printf "%s (%s, 回车=默认): " "$q" "$hint"
+        printf "%s (%s): " "$q" "$hint"
         if ! read -r ans; then print_error "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 2; fi
         ans=$(clean_input2 "$ans")
         case "$ans" in
@@ -3474,7 +3474,7 @@ ask_yn() {  # $1=问题 $2=默认 true|false → ASK_YN=true|false; 0/q 返回 1
             y|Y|yes|YES|1) ASK_YN=true; return 0 ;;
             n|N|no|NO|2) ASK_YN=false; return 0 ;;
             0|q|Q) return 1 ;;
-            *) print_error "只输入 Y 或 N (回车=默认, 0=返回)" ;;
+            *) print_error "只输入 Y 或 N (回车=$([[ "$def" == "true" ]] && echo Y || echo N), 0=返回)" ;;
         esac
     done
 }
@@ -4163,13 +4163,12 @@ node_add() {
         fi
     fi
 
-    printf "立即启动此节点? (y/N): "
-    read -r runyn || runyn="n"
+    # 建完直接启动, 不问 (陈平 2027-01-02 明确: 创建节点自己直接启动)
     local PRECHECK_FAILED=false
     if ! validate_node_cfg "$(node_file "$name")"; then
         PRECHECK_FAILED=true
         print_error "✗ 配置未通过预检, 已阻止启动 (上面列出的原因); 文件仍保留在 ${NODES_OUT_DIR}/"
-    elif [[ "$(clean_input2 "${runyn:-n}")" =~ ^[Yy] ]]; then
+    else
         # 与多节点启停同一实现 node_ctl_core: 轮询稳定 active, 失败带 journal 尾部
         node_ctl_core start "$name"
         if [[ "${NODE_CTL_OK:-}" == "true" ]]; then
@@ -4178,8 +4177,6 @@ node_add() {
             print_error "✗ ${NODE_CTL_ERR:-启动失败}"
             print_node_start_failure "$name" "$(node_unit "$name")"
         fi
-    else
-        print_info "暂不启动 (之后可在 多节点管理 3 里启动)"
     fi
     firewall_node_check "$name" "$nport" "${HOP_RANGE:-}"
     if [[ "$FW_CHECK_STATUS" == "blocked" ]]; then
@@ -5563,7 +5560,7 @@ PYEOF
             print_ok "节点 $name 已导入 -> ${CLIENT_NODE_DIR}/${name}.yaml"
             # 若本机还没有"当前节点", 引导一步到位: 询问是否立刻切换到这个节点
             if [[ ! -f "${CLIENT_DIR}/current.yaml" ]]; then
-                printf "本机还没有在用的节点, 是否把 %s 设为当前节点并重启客户端? (Y/n): " "$name"
+                printf "本机还没有在用的节点, 是否把 %s 设为当前节点并重启客户端? (Y/n, 回车=Y): " "$name"
                 read -r sc || sc=""
                 case "$(echo "${sc:-y}" | xargs | tr 'A-Z' 'a-z')" in
                     n|no) print_info "已保留; 之后请在『节点管理→3.切换当前节点』自行切换" ;;
@@ -6079,18 +6076,18 @@ client_ports_edit() {
     if ! cc_addr_free "$s5"; then
         local alt=$(cc_find_free "$s5")
         print_warning "socks5 $s5 已被其他进程占用"
-        read -p "改用候选空闲端口 ${alt:-无} 吗? (y/N): " sw
+        read -p "改用候选空闲端口 ${alt:-无} 吗? (y/N, 回车=N): " sw
         [[ "$(clean_input2 "${sw:-n}")" =~ ^[Yy] && -n "$alt" ]] && s5="$alt"
     fi
     if ! cc_addr_free "$hp"; then
         local alt2=$(cc_find_free "$hp")
         print_warning "http $hp 已被其他进程占用"
-        read -p "改用候选空闲端口 ${alt2:-无} 吗? (y/N): " sw2
+        read -p "改用候选空闲端口 ${alt2:-无} 吗? (y/N, 回车=N): " sw2
         [[ "$(clean_input2 "${sw2:-n}")" =~ ^[Yy] && -n "$alt2" ]] && hp="$alt2"
     fi
     if [[ "$s5" == 0.0.0.0:* || "$hp" == 0.0.0.0:* ]]; then
         print_warning "!!! 监听 0.0.0.0 = 代理暴露给整个局域网/公网, 无认证将成为开放代理, 请确认!"
-        read -p "确认继续? (y/N): " cc
+        read -p "确认继续? (y/N, 回车=N): " cc
         [[ "$(clean_input2 "${cc:-n}")" =~ ^[Yy] ]] || { print_error "已取消"; return 1; }
     fi
     # ★ 写 + 重启 + 复核**只有一份实现**（原生CLI `client lan` 走同一个 core）：
@@ -6882,7 +6879,7 @@ uninstall_hysteria() {
 !!  会删除: /etc/hysteria (所有自签证书/节点配置) 和程序本体
 !!  不会删除: 你自己的 nginx / CF Origin CA 等外部证书 (只引用过路径)${PLAIN}"
     echo -e "${RED}!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!${PLAIN}"
-    printf "确认要继续? (y/N): "
+    printf "确认要继续? (y/N, 回车=N): "
     local confirm
     read -r confirm
     confirm=$(echo "$confirm" | xargs | tr '[:upper:]' '[:lower:]')
@@ -7305,7 +7302,7 @@ relay_gen_config() {
         fi
         if [[ "$mode" != "force" ]]; then
             local ans=""
-            printf "用内核模板覆盖? (y/N): "
+            printf "用内核模板覆盖? (y/N, 回车=N): "
             read -r ans || ans="n"
             case "$ans" in
                 [Yy]*) ;;

@@ -371,3 +371,14 @@ class RnFallbackReceiptTest(FeederXrayTest):
         self.assertEqual(warp.sbcli_binary(self.env), str(py))
         import sys
         self.assertEqual(warp._sbcli_cmd(str(py)), [sys.executable, str(py)])
+
+    def test_old_sbcli_without_feeder_not_usable(self):
+        # 陈平 RN 实测: 旧 sbcli 无 feeder 子命令, 硬调整单失败。
+        # 探能力后应判不可用, 走 sing-box 直启/自动拉取新版。
+        d = pathlib.Path(tempfile.mkdtemp())
+        old = d / "sbcli.py"
+        old.write_text("import sys; sys.exit(2)\n")
+        self.assertFalse(warp.sbcli_supports_feeder(str(old)))
+        new = d / "sbcli2.py"
+        new.write_text("import sys; sys.exit(0 if sys.argv[1:2]==['feeder'] else 2)\n")
+        self.assertTrue(warp.sbcli_supports_feeder(str(new)))

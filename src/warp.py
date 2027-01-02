@@ -1082,14 +1082,40 @@ def _sbcli_cmd(cli):
     return [sys.executable, cli] if str(cli).endswith(".py") else [cli]
 
 
+_SBCLI_FEEDER_CACHE = {}
+
+
+def sbcli_supports_feeder(cli):
+    """旧版 sbcli 没有 feeder 子命令 (陈平 RN 实测 invalid choice: 'feeder')。
+    先探能力, 不支持就当 sbcli 不存在, 走 sing-box 二进制直启/自动拉取新版,
+    不许拿旧 sbcli 硬调 feeder 然后整单失败。"""
+    if cli in _SBCLI_FEEDER_CACHE:
+        return _SBCLI_FEEDER_CACHE[cli]
+    ok = False
+    try:
+        r = subprocess.run([*_sbcli_cmd(cli), "feeder", "--help"],
+                           capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, timeout=15)
+        ok = r.returncode == 0
+    except Exception:
+        ok = False
+    _SBCLI_FEEDER_CACHE[cli] = ok
+    return ok
+
+
+def usable_sbcli(env):
+    cli = sbcli_binary(env)
+    return cli if cli and sbcli_supports_feeder(cli) else None
+
+
 def ensure_feeder_binary(env, kernel, data):
     """探测已有 -> 缺失从对应内核项目 GitHub 一键非交互安装 -> 再探测。
     HY2 不 vendoring/不打包转化器二进制。隔离/非生产不自动拉取。"""
     binary = feeder_binary(env, kernel)
     if binary:
         return binary, "reuse"
-    if kernel == "sing-box" and sbcli_binary(env):
-        return sbcli_binary(env), "sbcli"
+    if kernel == "sing-box" and usable_sbcli(env):
+        return usable_sbcli(env), "sbcli"
     auto = env.e.get("HY2_FEEDER_AUTO_FETCH")
     if auto == "0" or not effective_auto_install(env, data):
         return None, None
@@ -1114,7 +1140,7 @@ def ensure_feeder_binary(env, kernel, data):
                         EXIT_MISSING)
     binary = feeder_binary(env, kernel)
     if not binary and kernel == "sing-box":
-        binary = sbcli_binary(env)
+        binary = usable_sbcli(env)
     return binary, "github-fetch" if binary else None
 
 
@@ -1259,8 +1285,8 @@ def _feeder_start(env, data):
     kernel = data.get("feeder_kernel") or "sing-box"
     cfg = env.feeder_config_for(kernel)
     binary, _src = ensure_feeder_binary(env, kernel, data)
-    if kernel == "sing-box" and sbcli_binary(env):
-        cli = sbcli_binary(env)
+    if kernel == "sing-box" and usable_sbcli(env):
+        cli = usable_sbcli(env)
         for sub, extra in (("check", ["--config", str(cfg)]),
                            ("ensure", []),
                            ("run", ["--config", str(cfg), "--name", "hy2"])):
