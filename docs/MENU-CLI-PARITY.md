@@ -46,6 +46,7 @@
 - share create/ensure 缺失默认自动安装（`--no-auto-install`/`HY2_SHARE_AUTO_INSTALL=0` 禁用）；
   list/revoke 不自动安装，缺失明确 MISSING_DEPENDENCY/exit 7。
 
+- 2.4.7: 提示文案统一明示回车结果（端口回车=随机、跳跃/混淆/ECH/bandwidth 回车=N）；清装验收主路径全过，分享服务 401 根因在 Share-Service 1.5.5 修。
 - 2.4.6: 修旧 sbcli 无 feeder 子命令整单失败（陈平 RN 实测）：先探 sbcli feeder 能力，不支持走 sing-box 二进制直启/自动拉取新版；所有 Y/N 提示明示回车默认值（回车=Y/N）；创建节点建完直接启动不再问。
 - 2.4.5: 修 IPv6 导出整批拒绝（陈平实测）：Mihomo server 裸 IPv6 引号（[] 只属 URI）、gecko obfs 全格式导出不再丢失（xray 明说不支持）、分享 public_base 真解析 proxies server 不再拼 http://-:9443、新节点密码与已有节点查重重摇。回归 tests/test_ipv6_mihomo_export.sh。
 - 2.4.4: 修回退回执误报：xray 缺失 skipped 未抛错路径同样回退 sing-box，feeder_kernel_actual/status/顶层 feeder_kernel 只认真实运行进程（pid cmdline/systemd ExecStart），不一致明说 warning；sbcli 发现认 conf/sbcli.py。RN+CC 双机直验真连/Mihomo/api6 全过，RN 隔离复验回退 PASS。

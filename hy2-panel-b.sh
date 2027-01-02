@@ -366,7 +366,7 @@ generate_port() {
     tcp_used=$(ss -tlHn 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un)
     while :; do
         port=$((RANDOM % 10001 + 10000))
-        if ! read -p "请为 ${protocol} 输入监听端口(默认为随机生成): " user_input; then
+        if ! read -p "请为 ${protocol} 输入监听端口 (回车=随机生成): " user_input; then
             echo "输入流已结束 (EOF), 已取消, 未做任何修改" >&2; return 1
         fi
         port=$(echo "${user_input:-$port}" | xargs | tr -d '"')
@@ -1794,7 +1794,7 @@ ech_public_verify() {
 ask_port_hopping() {
     HOP_RANGE=""
     local yn range used_ports conflicts pick_err
-    printf "是否开启 UDP 端口跳跃? (默认: 否, y/N): " >&2
+    printf "是否开启 UDP 端口跳跃? (y/N, 回车=N): " >&2
     if ! read -r yn; then print_error "输入流已结束 (EOF), 已取消" >&2; return 2; fi
     case "$(clean_input2 "$yn")" in
         y|Y) ;;
@@ -1861,7 +1861,7 @@ ask_port_hopping() {
 ask_obfs() {
     OBFS_PASSWORD=""
     local yn
-    printf "是否开启 salamander 流量混淆? (默认: 否, y/N): " >&2
+    printf "是否开启 salamander 流量混淆? (y/N, 回车=N): " >&2
     if ! read -r yn; then print_error "输入流已结束 (EOF), 已取消" >&2; return 2; fi
     case "$(clean_input2 "$yn")" in
         y|Y) ;;
@@ -1879,7 +1879,7 @@ ask_obfs() {
 ask_ech() {
     ECH_ENABLED=false
     local yn pn
-    printf "是否开启 ECH (加密 SNI)? (默认: 否, y/N): " >&2
+    printf "是否开启 ECH (加密 SNI)? (y/N, 回车=N): " >&2
     if ! read -r yn; then print_error "输入流已结束 (EOF), 已取消" >&2; return 2; fi
     case "$(clean_input2 "$yn")" in
         y|Y) ;;
@@ -1982,7 +1982,7 @@ ask_srv_congestion() {
         *) SRV_CONGESTION="default" ;;
     esac
     local yn
-    printf "  设置服务端 bandwidth (up/down)? (默认: 否, y/N): " >&2
+    printf "  设置服务端 bandwidth (up/down)? (y/N, 回车=N): " >&2
     read -r yn || return 0
     case "$(clean_input2 "$yn")" in y|Y)
         SRV_BW_UP=$(bw_read_field "  上传 (服务端 up, 即客户端的上传方向)") || { print_info "已取消带宽设置"; return 1; }
@@ -5517,7 +5517,7 @@ client_node_import_menu() {
                 print_warning "监听 0.0.0.0 = 本机全接口暴露, 请自行确认!"
             # —— 高级客户端流量设置 (bandwidth/congestion/Chrome Parrot), 空回车=保持链接默认 (parrot on) ——
             local atvb=""
-            printf "进阶: 拥塞/带宽/ChromeParrot? (默认: 否, y/N): " >&2
+            printf "进阶: 拥塞/带宽/ChromeParrot? (y/N, 回车=N): " >&2
             if ! read -r adv || [[ "$adv" == "" ]]; then adv=""; fi
             adv=$(clean_input2 "$adv")
             case "$adv" in y|Y)
